@@ -1,0 +1,316 @@
+#include "hip/hip_runtime.h"
+// src/core/vmm.cpp - the driver's virtual memory functions through the runtime's entry points (no link against the
+// driver library).  Read the header first.
+#include <hip/hip_runtime.h>
+#if CUDA_VERSION >= 13000
+#define BASALT_CU_HOST_NUMA_VMM CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED
+#else  // basalt-volta: CUDA 12.8 has no such attribute; ask with a value the driver refuses
+#define BASALT_CU_HOST_NUMA_VMM ((hipDeviceAttribute_t) 0x7fffffff)  // an attribute the driver refuses: reads as unsupported
+#endif
+#include "basalt/core/vmm.hpp"
+#include "basalt/log.hpp"
+
+#include <hip/hip_runtime.h>
+#include <hip/hip_runtime.h>
+#include <algorithm>
+#include <vector>
+
+namespace basalt::core::vmm {
+namespace {
+struct Fns {
+    hipError_t (CUDAAPI* device_get)(hipDevice_t*, int) = nullptr;
+    hipError_t (CUDAAPI* attribute)(int*, hipDeviceAttribute_t, hipDevice_t) = nullptr;
+    hipError_t (CUDAAPI* granularity)(size_t*, const hipMemAllocationProp*, hipMemAllocationGranularity_flags) = nullptr;
+    hipError_t (CUDAAPI* reserve)(hipDeviceptr_t*, size_t, size_t, hipDeviceptr_t, unsigned long long) = nullptr;
+    hipError_t (CUDAAPI* address_free)(hipDeviceptr_t, size_t) = nullptr;
+    hipError_t (CUDAAPI* create)(hipMemGenericAllocationHandle_t*, size_t, const hipMemAllocationProp*,
+                               unsigned long long) = nullptr;
+    hipError_t (CUDAAPI* release)(hipMemGenericAllocationHandle_t) = nullptr;
+    hipError_t (CUDAAPI* map)(hipDeviceptr_t, size_t, size_t, hipMemGenericAllocationHandle_t, unsigned long long) = nullptr;
+    hipError_t (CUDAAPI* unmap)(hipDeviceptr_t, size_t) = nullptr;
+    hipError_t (CUDAAPI* set_access)(hipDeviceptr_t, size_t, const hipMemAccessDesc*, size_t) = nullptr;
+    hipError_t (CUDAAPI* error_name)(hipError_t, const char**) = nullptr;   // optional: only the warnings use it
+    bool ok = false;
+};
+
+const Fns& fns() {
+    static const Fns v = [] {
+        Fns x;
+        x.ok = driver_entry("hipDeviceGet", x.device_get) && driver_entry("hipDeviceGetAttribute", x.attribute) &&
+               driver_entry("hipMemGetAllocationGranularity", x.granularity) &&
+               driver_entry("hipMemAddressReserve", x.reserve) && driver_entry("hipMemAddressFree", x.address_free) &&
+               driver_entry("hipMemCreate", x.create) && driver_entry("hipMemRelease", x.release) &&
+               driver_entry("hipMemMap", x.map) && driver_entry("hipMemUnmap", x.unmap) &&
+               driver_entry("hipMemSetAccess", x.set_access);
+        (void) driver_entry("hipDrvGetErrorName", x.error_name);
+        return x;
+    }();
+    return v;
+}
+
+/// The driver's name for `r` (hipErrorOutOfMemory), or "unknown" when the driver gives none.
+const char* error_name(hipError_t r) {
+    const char* s = nullptr;
+    const Fns& v = fns();
+    return v.error_name && v.error_name(r, &s) == hipSuccess && s ? s : "unknown";
+}
+
+int current_device() {
+    int dev = 0;
+    hipGetDevice(&dev);
+    return dev;
+}
+
+hipMemAllocationProp device_prop(int dev) {
+    hipMemAllocationProp prop{};
+    prop.type = hipMemAllocationTypePinned;
+    prop.location.type = hipMemLocationTypeDevice;
+    prop.location.id = dev;
+    return prop;
+}
+}  // namespace
+
+bool supported() {
+    const Fns& v = fns();
+    int supported = 0;
+    hipDevice_t cu = 0;
+    return v.ok && v.device_get(&cu, current_device()) == hipSuccess &&
+           v.attribute(&supported, hipDeviceAttributeVirtualMemoryManagementSupported, cu) == hipSuccess &&
+           supported != 0;
+}
+
+uint64_t granularity() {
+    const Fns& v = fns();
+    if (!v.ok) return 0;
+    const hipMemAllocationProp prop = device_prop(current_device());
+    size_t g = 0;
+    if (v.granularity(&g, &prop, hipMemAllocationGranularityRecommended) != hipSuccess) return 0;
+    return (uint64_t) g;
+}
+
+namespace {
+// Separate backing allocations avoid the driver's single-allocation limit while preserving one address range.
+constexpr uint64_t kHostPieceBytes = 2ull << 30;
+
+bool host_prop(hipMemAllocationProp& prop, size_t& g) {
+#if defined(BASALT_ROCM)
+    // HIP exposes no HOST_NUMA device attribute (a CUDA driver concept), so the host-numa VMM path is unavailable;
+    // callers fall back to the ordinary device-resident allocation.
+    (void) prop;
+    (void) g;
+    return false;
+#else
+    const Fns& v = fns();
+    int dev = 0, supported = 0, node = -1;
+    hipDevice_t cu;
+    if (!v.ok || hipGetDevice(&dev) != hipSuccess || v.device_get(&cu, dev) != hipSuccess ||
+        v.attribute(&supported, BASALT_CU_HOST_NUMA_VMM, cu) != hipSuccess ||
+        !supported || v.attribute(&node, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, cu) != hipSuccess) return false;
+    prop.type = hipMemAllocationTypePinned;
+    prop.location = {hipMemLocationTypeHostNuma, node < 0 ? 0 : node};
+    return v.granularity(&g, &prop, hipMemAllocationGranularityMinimum) == hipSuccess && g;
+#endif
+}
+}
+
+uint64_t host_granularity() {
+    hipMemAllocationProp prop{};
+    size_t g = 0;
+    return host_prop(prop, g) ? g : 0;
+}
+
+bool host_mappable(int dev) {
+    const Fns& v = fns();
+    hipDevice_t cu = 0;
+    int can = 0;
+    return v.ok && v.device_get(&cu, dev) == hipSuccess &&
+           v.attribute(&can, BASALT_CU_HOST_NUMA_VMM, cu) == hipSuccess &&
+           can != 0;
+}
+
+namespace {
+// Who may read and write a host VMM piece: the host, the current card, and every other card that can map host VMM
+// memory.  The device aliases of a host VMM range are read by more than the card that made it: a layer split's later
+// stage with experts out of VRAM stages its PCIe groups out of the experts' RAM copy with a copy kernel on its own
+// card, and a card left out of the access list faults on that read (an illegal memory access that ends the engine).
+std::vector<hipMemAccessDesc> host_access(const hipMemLocation& host, int dev, bool all_devices) {
+    std::vector<hipMemAccessDesc> a = {{host, hipMemAccessFlagsProtReadWrite},
+                                      {{hipMemLocationTypeDevice, dev}, hipMemAccessFlagsProtReadWrite}};
+    if (!all_devices) return a;
+    int count = 0;
+    if (hipGetDeviceCount(&count) != hipSuccess) { (void) hipGetLastError(); return a; }
+    for (int d = 0; d < count; ++d)
+        if (d != dev && host_mappable(d))
+            a.push_back({{hipMemLocationTypeDevice, d}, hipMemAccessFlagsProtReadWrite});
+    return a;
+}
+}  // namespace
+
+uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
+    mapped = 0;
+    const Fns& v = fns();
+    hipMemAllocationProp prop{};
+    size_t g = 0;
+    if (!bytes || !host_prop(prop, g) || kHostPieceBytes % g != 0) return nullptr;
+    const int dev = current_device();
+    if (bytes > SIZE_MAX - (g - 1)) return nullptr;
+    size_t n = (bytes + g - 1) / g * g;
+    hipDeviceptr_t p = 0;
+    const auto refused = [&](const char* op, hipError_t error, uint64_t off) {
+        basalt::log::warn("basalt memory", "host VMM %s at %.2f of %.2f GiB on CUDA%d failed: %s (%d)",
+                          op, off / 1073741824.0, n / 1073741824.0, dev, error_name(error), (int) error);
+    };
+    hipError_t error = v.reserve(&p, n, 0, 0, 0);
+    if (error != hipSuccess) { refused("reserve", error, 0); return nullptr; }
+    std::vector<hipMemAccessDesc> access = host_access(prop.location, dev, all_devices);
+    uint64_t off = 0;
+    for (; off < n;) {
+        const uint64_t piece = std::min<uint64_t>(kHostPieceBytes, n - off);
+        hipMemGenericAllocationHandle_t h;
+        const char* op = "create";
+        error = v.create(&h, piece, &prop, 0);
+        if (error == hipSuccess) {
+            op = "map";
+            error = v.map(p + off, piece, 0, h, 0);
+            v.release(h);   // a successful mapping owns the physical allocation
+            if (error == hipSuccess) {
+                op = "access";
+                error = v.set_access(p + off, piece, access.data(), access.size());
+                if (error == hipSuccess) { off += piece; continue; }
+                v.unmap(p + off, piece);
+            }
+        }
+        refused(op, error, off);
+        for (uint64_t at = 0; at < off; at += kHostPieceBytes)
+            v.unmap(p + at, std::min<uint64_t>(kHostPieceBytes, off - at));
+        v.address_free(p, n);
+        return nullptr;
+    }
+    mapped = n;
+    return reinterpret_cast<uint8_t*>(p);
+}
+
+void free_host(uint8_t* ptr, uint64_t mapped) {
+    if (!ptr) return;
+    auto p = reinterpret_cast<hipDeviceptr_t>(ptr);
+    for (uint64_t off = 0; off < mapped; off += kHostPieceBytes)
+        fns().unmap(p + off, std::min<uint64_t>(kHostPieceBytes, mapped - off));
+    fns().address_free(p, mapped);
+}
+
+uint8_t* reserve(uint64_t bytes, uint64_t align) {
+    const Fns& v = fns();
+    hipDeviceptr_t va = 0;
+    if (!v.ok || v.reserve(&va, (size_t) bytes, (size_t) align, 0, 0) != hipSuccess) return nullptr;
+    return reinterpret_cast<uint8_t*>(va);
+}
+
+bool release_range(uint8_t* va, uint64_t bytes) {
+    if (va == nullptr || bytes == 0) return true;
+    const Fns& v = fns();
+    if (!v.ok) return false;
+    const hipError_t r = v.address_free(reinterpret_cast<hipDeviceptr_t>(va), (size_t) bytes);
+    if (r == hipSuccess) return true;
+    basalt::log::error("basalt memory", "hipMemAddressFree failed: %s (%d) for %llu B",
+                       error_name(r), (int) r, (unsigned long long) bytes);
+    return false;
+}
+
+unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
+    if (out_of_memory) *out_of_memory = false;
+    const Fns& v = fns();
+    if (!v.ok) return 0;
+    const int dev = current_device();
+    const hipMemAllocationProp prop = device_prop(dev);
+    const hipDeviceptr_t p = reinterpret_cast<hipDeviceptr_t>(va);
+    hipMemGenericAllocationHandle_t h = 0;
+    if (const hipError_t r = v.create(&h, (size_t) bytes, &prop, 0); r != hipSuccess) {
+        if (out_of_memory) *out_of_memory = r == hipErrorOutOfMemory;
+        return 0;
+    }
+    if (const hipError_t r = v.map(p, (size_t) bytes, 0, h, 0); r != hipSuccess) {
+        if (out_of_memory) *out_of_memory = r == hipErrorOutOfMemory;
+        basalt::log::warn("basalt memory", "hipMemMap failed: %s (%d) for %llu B", error_name(r), (int) r,
+                          (unsigned long long) bytes);
+        v.release(h);
+        return 0;
+    }
+    hipMemAccessDesc access{};
+    access.location.type = hipMemLocationTypeDevice;
+    access.location.id = dev;
+    access.flags = hipMemAccessFlagsProtReadWrite;
+    if (const hipError_t r = v.set_access(p, (size_t) bytes, &access, 1); r != hipSuccess) {
+        if (out_of_memory) *out_of_memory = r == hipErrorOutOfMemory;
+        basalt::log::warn("basalt memory", "hipMemSetAccess failed: %s (%d) for %llu B", error_name(r), (int) r,
+                          (unsigned long long) bytes);
+        v.unmap(p, (size_t) bytes);
+        v.release(h);
+        return 0;
+    }
+    return (unsigned long long) h;
+}
+
+bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
+    const Fns& v = fns();
+    if (!v.ok || va == nullptr || bytes == 0 || handle == 0) return false;
+    const hipError_t ru = v.unmap(reinterpret_cast<hipDeviceptr_t>(va), (size_t) bytes);
+    if (ru != hipSuccess) {
+        basalt::log::warn("basalt memory", "hipMemUnmap failed: %s (%d) for %llu B", error_name(ru), (int) ru,
+                          (unsigned long long) bytes);
+        return false;
+    }
+    const hipError_t rr = v.release((hipMemGenericAllocationHandle_t) handle);
+    if (rr != hipSuccess) {
+        basalt::log::warn("basalt memory", "hipMemRelease failed: %s (%d) after unmapping %llu B", error_name(rr),
+                          (int) rr, (unsigned long long) bytes);
+    }
+    return true;
+}
+
+unsigned long long create(uint64_t bytes, bool* out_of_memory) {
+    if (out_of_memory) *out_of_memory = false;
+    const Fns& v = fns();
+    if (!v.ok) return 0;
+    const hipMemAllocationProp prop = device_prop(current_device());
+    hipMemGenericAllocationHandle_t h = 0;
+    const hipError_t r = v.create(&h, (size_t) bytes, &prop, 0);
+    if (out_of_memory) *out_of_memory = r == hipErrorOutOfMemory;
+    return r == hipSuccess ? (unsigned long long) h : 0;
+}
+
+bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {
+    const Fns& v = fns();
+    if (!v.ok || handle == 0) return false;
+    const hipDeviceptr_t p = reinterpret_cast<hipDeviceptr_t>(va);
+    if (v.map(p, (size_t) bytes, 0, (hipMemGenericAllocationHandle_t) handle, 0) != hipSuccess) return false;
+    hipMemAccessDesc access{};
+    access.location.type = hipMemLocationTypeDevice;
+    access.location.id = current_device();
+    access.flags = hipMemAccessFlagsProtReadWrite;
+    if (v.set_access(p, (size_t) bytes, &access, 1) == hipSuccess) return true;
+    v.unmap(p, (size_t) bytes);
+    return false;
+}
+
+bool unmap_only(uint8_t* va, uint64_t bytes) {
+    if (va == nullptr || bytes == 0) return true;
+    const Fns& v = fns();
+    if (!v.ok) return false;
+    const hipError_t r = v.unmap(reinterpret_cast<hipDeviceptr_t>(va), (size_t) bytes);
+    if (r == hipSuccess) return true;
+    basalt::log::error("basalt memory", "hipMemUnmap failed: %s (%d) for %llu B",
+                       error_name(r), (int) r, (unsigned long long) bytes);
+    return false;
+}
+
+bool release(unsigned long long handle) {
+    if (handle == 0) return true;
+    const Fns& v = fns();
+    if (!v.ok) return false;
+    const hipError_t r = v.release((hipMemGenericAllocationHandle_t) handle);
+    if (r == hipSuccess) return true;
+    basalt::log::error("basalt memory", "hipMemRelease failed: %s (%d)", error_name(r), (int) r);
+    return false;
+}
+
+}  // namespace basalt::core::vmm

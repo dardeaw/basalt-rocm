@@ -1,0 +1,465 @@
+#include "hip/hip_runtime.h"
+#include "basalt/kernels/moe_ffn.hpp"
+#include "basalt/core/device_copy.hpp"
+#include "common.hpp"
+#include "expert_plan.hpp"
+#include "basalt/core/load_progress.hpp"
+#include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/platform/compiler.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/kernels/pdl.hpp"
+#include "basalt/core/progress.hpp"
+#include "basalt/core/route_report.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "basalt/log.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace basalt::core {
+
+int Verifier::tile_type(int64_t l) const {
+    // NVFP4: CUDA0's groups run on the tiles whichever tier the window's other experts sit in (the CPU share runs the q8_1
+    // dot on its own rows). Beside a peer card or a layer split's stage, CUDA0 keeps the tiles for the all-resident graph.
+    const int t = tile_format(l);
+    const bool alone = peer_ == nullptr && xpeers_.empty() && lb_ == 0 && (le_ < 0 || le_ == g_->n_layers);
+    return t == 40 && !(ar_on() || alone) ? 0 : t;
+}
+
+int Verifier::tile_format(int64_t l) const {
+    if (g_ == nullptr || g_->dense() || l < 0) return 0;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    if (!lay.native || (size_t) l >= lay.fmt.size() || lay.has_per_expert(l)) return 0;
+    const auto& f = lay.fmt[(size_t) l];
+    if (f.n_embd != 2048 || f.n_ff != 512 || f.up_type != f.gu_type || f.d_type != f.gu_type) return 0;
+    const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
+    if (f.gu_type == 40 && L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16) return 40;
+    if (f.gu_type == 46 && L.bytes == lay.blob_bytes(l)) return 46;
+    return 0;
+}
+using namespace verify_detail;
+
+namespace {
+double env_num(const char* name, double def) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || *v == '\0') return def;
+    char* e = nullptr;
+    const double x = std::strtod(v, &e);
+    return e != v ? x : def;
+}
+}  // namespace
+
+// basalt-volta PCIe tier (dec_moe_pcie.cuh): BASALT_VOLTA_PCIE=1 lets the route send a share of each layer's missed
+// experts over the bus into the staging slots (computed by the VRAM tier's kernels), =test stages resident experts
+// beside their VRAM rows and counts any row that differs.  Off with a peer card or a layer split (one card only), an
+// expert source without device aliases, per-expert formats or no staging.  Tunables: BASALT_VOLTA_PCIE_CAP (blobs a
+// layer, 8), _CPU_US (the pool's time per missed expert, 85), _BUS_US (a blob over the link and its compute; default
+// from the blob size at 11 GB/s), _FIX_US (the card's VRAM work before the copies, 40), _MIN_MISS (0).
+static bool dm_pcie_init(DecMoe& d, ExpertSource* src, const ModelGeometry& g, int64_t slots, bool multi, int64_t entries,
+                         std::string& err) {
+    const char* mode = std::getenv("BASALT_VOLTA_PCIE");
+    if (mode == nullptr || *mode == '\0' || std::strcmp(mode, "0") == 0 || std::strcmp(mode, "off") == 0) return true;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const char* why = nullptr;
+    if (multi) why = "a peer card or a layer split";
+    else if (src == nullptr) why = "no expert source";
+    else if (slots <= 0) why = "no staging slots";
+    for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l)
+        if (lay.has_per_expert(l) || lay.blob_bytes(l) % 16 != 0 || lay.blob_bytes(l) > lay.max_blob) why = "an expert format it does not cover";
+    if (why != nullptr) {
+        basalt::log::warn("basalt verify", "PCIe tier off: %s", why);
+        return true;
+    }
+    const int64_t LE = g.n_layers * g.n_expert;
+    std::vector<unsigned long long> tab((size_t) LE, 0ull);
+    int64_t have = 0;
+    for (int64_t l = 0; l < g.n_layers; ++l)
+        for (int64_t e = 0; e < g.n_expert; ++e) {
+            const uint8_t* p = src->pinned(l, e) ? src->device_alias(l, e) : nullptr;
+            if (p != nullptr && ((uintptr_t) p & 15u) == 0) { tab[(size_t) (l * g.n_expert + e)] = (unsigned long long) p; ++have; }
+        }
+    if (have == 0) {
+        basalt::log::warn("basalt verify", "PCIe tier off: no expert has a device alias (pinned and mapped host copy)");
+        return true;
+    }
+    d.pcie_mode = std::strcmp(mode, "test") == 0 ? 2 : 1;
+    const double blob = (double) lay.blob_bytes(0);
+    const bool ok = hipMalloc((void**) &d.pcie_src, (size_t) LE * 8) == hipSuccess &&
+                    basalt::core::device_copy(d.pcie_src, tab.data(), (size_t) LE * 8, hipMemcpyHostToDevice) == hipSuccess &&
+                    hipMalloc((void**) &d.m_ppar, sizeof(basalt::kernels::DmPcieParams)) == hipSuccess &&
+                    hipMalloc((void**) &d.pcie, sizeof(basalt::kernels::DmPcie)) == hipSuccess &&
+                    hipMemset(d.pcie, 0, sizeof(basalt::kernels::DmPcie)) == hipSuccess &&
+                    hipMalloc((void**) &d.pcie_ctr, 64) == hipSuccess && hipMemset(d.pcie_ctr, 0, 64) == hipSuccess &&
+                    (d.pcie_mode != 2 ||
+                     hipMalloc((void**) &d.pcie_rows, (size_t) entries * (size_t) g.n_embd * 4) == hipSuccess);
+    if (!ok) { hipGetLastError(); err = "verify: PCIe tier buffers"; return false; }
+    // the overlap (default): the plan and the copies on a side stream from the route on, beside CUDA0's VRAM groups
+    const bool overlap = env_num("BASALT_VOLTA_PCIE_OVERLAP", 1.0) != 0.0;
+    if (overlap) {
+        if (hipStreamCreateWithFlags(&d.pcie_s, hipStreamNonBlocking) != hipSuccess ||
+            hipEventCreateWithFlags(&d.pcie_fork, hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&d.pcie_join, hipEventDisableTiming) != hipSuccess) {
+            hipGetLastError();
+            err = "verify: PCIe tier stream";
+            return false;
+        }
+        d.pcie_blocks = (int) std::clamp(env_num("BASALT_VOLTA_PCIE_BLOCKS", 16.0), 1.0, 640.0);
+        // the staged groups run there too, so their own scratch (sized as lifecycle.cpp sizes hit_scratch_)
+        uint64_t scr = basalt::kernels::native_expert_scratch_bytes(entries, g.n_ff);
+        for (const auto& f : lay.fmt)
+            scr = std::max<uint64_t>(scr, basalt::kernels::native_expert_scratch_bytes(
+                basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff), entries));
+        scr = std::max<uint64_t>(scr, basalt::kernels::moe_hit_grouped_scratch_bytes(entries, g.n_embd, g.n_ff));
+        scr = (scr + 255) & ~255ull;
+        if (hipMalloc(&d.pcie_scr, (size_t) scr + (size_t) entries * (size_t) g.n_embd * 2) != hipSuccess) {
+            hipGetLastError();
+            err = "verify: PCIe tier scratch";
+            return false;
+        }
+        d.pcie_xh = (uint16_t*) ((uint8_t*) d.pcie_scr + scr);
+    }
+    basalt::kernels::DmPcieParams p;
+    p.cap = (int) std::clamp(env_num("BASALT_VOLTA_PCIE_CAP", 8.0), 0.0, (double) std::min<int64_t>(slots, 64));
+    p.cpu_us = (float) env_num("BASALT_VOLTA_PCIE_CPU_US", 85.0);
+    p.bus_us = (float) env_num("BASALT_VOLTA_PCIE_BUS_US", blob / 11.0e3 + 10.0);
+    p.fix_us = (float) env_num("BASALT_VOLTA_PCIE_FIX_US", overlap ? 20.0 : 80.0);
+    p.min_miss = (int) env_num("BASALT_VOLTA_PCIE_MIN_MISS", 0.0);
+    p.test = d.pcie_mode == 2;
+    // BASALT_VOLTA_PCIE_PREFETCH=n: up to n of the next layer's predicted misses copied ahead into their own slots (the
+    // staging tail), so the route finds them landed; _PF_MIN: the least predicted rows to copy one (0)
+    const int pfn = (int) std::clamp(env_num("BASALT_VOLTA_PCIE_PREFETCH", 0.0), 0.0, (double) basalt::kernels::kDmPfMax);
+    if (pfn > 0 && d.pcie_mode == 1 && overlap && g.n_expert <= 512 && slots > 2 * basalt::kernels::kDmPfMax) {
+        p.pf = pfn;
+        p.pf_min = (float) env_num("BASALT_VOLTA_PCIE_PF_MIN", 0.0);
+        p.cap = std::min<int>(p.cap, (int) (slots - 2 * basalt::kernels::kDmPfMax));
+        d.pcie_pfn = pfn;
+        d.pcie_pf_off = (int64_t) (slots - 2 * basalt::kernels::kDmPfMax) * (int64_t) lay.max_blob;   // [parity][kDmPfMax]
+        if (hipMalloc((void**) &d.pcie_pf, 2 * sizeof(basalt::kernels::DmPcieFetch)) != hipSuccess ||
+            hipMemset(d.pcie_pf, 0, 2 * sizeof(basalt::kernels::DmPcieFetch)) != hipSuccess ||
+            hipStreamCreateWithFlags(&d.pcie_pf_s, hipStreamNonBlocking) != hipSuccess ||
+            hipEventCreateWithFlags(&d.pcie_pf_sel, hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&d.pcie_pf_fork, hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&d.pcie_pf_done, hipEventDisableTiming) != hipSuccess ||
+            hipMalloc((void**) &d.pcie_pfl, (size_t) entries * (size_t) g.n_expert * 4) != hipSuccess) {
+            hipGetLastError();
+            err = "verify: PCIe prefetch buffers";
+            return false;
+        }
+    } else if (pfn > 0) {
+        basalt::log::warn("basalt verify", "PCIe prefetch off: it needs BASALT_VOLTA_PCIE=1, the side stream, <= 512 experts and staging");
+    }
+    // device memory, not mapped: every route block reads them, and a mapped read there cost ~130 us a layer (nsys)
+    if (basalt::core::device_copy(d.m_ppar, &p, sizeof p, hipMemcpyHostToDevice) != hipSuccess) {
+        hipGetLastError();
+        err = "verify: PCIe tier parameters";
+        return false;
+    }
+    basalt::log::info("basalt verify", "PCIe tier %s: %lld of %lld experts have a host alias; up to %d blobs a layer, "
+                      "cpu %.0f us / bus %.0f us / fix %.0f us an expert, min %d misses, copies %s, prefetch %d",
+                      d.pcie_mode == 2 ? "TEST (resident experts staged and compared, no share)" : "on",
+                      (long long) have, (long long) LE, p.cap, p.cpu_us, p.bus_us, p.fix_us, p.min_miss,
+                      overlap ? "on a side stream" : "after the VRAM groups", p.pf);
+    return true;
+}
+
+// The staged copies of the last batch window, in ns: [layer * 2] the copy's start and [layer * 2 + 1] its end (0: none this window)
+bool Verifier::link_stamps(std::vector<unsigned long long>& out) {
+    if (link_st_ == nullptr) return false;
+    out.assign((size_t) (le_ - lb_) * 2, 0);
+    const OnDevice on_device(device_);
+    return hipMemcpy(out.data(), link_st_, out.size() * 8, hipMemcpyDeviceToHost) == hipSuccess;
+}
+
+bool Verifier::dm_init(std::string& err) {
+    using namespace basalt::kernels;
+    const ModelGeometry& g = *g_;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const char* why = nullptr;
+    bool fine = false;   // the planner is off because nothing needs it
+    const bool peers = peer_ != nullptr || !xpeers_.empty();
+    const int64_t layer_end = le_ < 0 ? g.n_layers : le_;
+    // a split stage's slot table covers its own cache, and the upload reads every layer's slot ids, so a width the
+    // grouped kernels take on one card stays off here. 640-wide layers still join, as they do on a peer.
+    const bool split = lb_ != 0 || layer_end != g.n_layers;
+    // a window's rows: the same on one card and beside a peer (the peer's groups run in tiles), kDmCap entries at most
+    const int rows = (std::min)((int) kVerifyDmMaxRows, (int) (kDmCap / (std::max)((int64_t) 1, ss_->k)));
+    // A model that starts with every expert of its card in VRAM runs the zero-doorbell graph and takes the tail once
+    // some leave (refresh_ar), so its tail is built here all the same; beside a peer card the experts that leave are the
+    // ones the peer holds copies of, and the tail brings the head and mixer splits with it.  A stage of a layer split
+    // keeps the host-planned doorbell graph for those windows, and a forced zero-doorbell graph never leaves.
+    const bool leaves = !split && !ar_forced_;
+    if (!lay.native) why = "the experts are not a native pack";
+    else if (all_resident_ && !leaves) { why = "every expert is resident"; fine = true; }
+    else if (hits_.h_res == nullptr) why = "no host residency table";
+    else if ((int64_t) std::min(max_t_, rows) * ss_->k > kDmCap) why = "the window is too large";   // (a batch window of more rows than a segment runs the host-planned tail)
+    for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
+        const auto& f = lay.fmt[(size_t) l];
+        if (!dec_moe_layer_ok(f, peers || split)) why = "an expert format the kernels do not cover";
+        // a split stage with no peer keeps the 640-wide tail: its slot table covers its own cache. NVFP4 2048 x 512
+        // joins when a peer card is present.
+        else if (split && !peers && f.n_ff != 640) why = "an expert format the kernels do not cover";
+    }
+    if (why != nullptr) {
+        if (fine) basalt::log::info("basalt verify", "the device-planned MoE tail is not needed: %s", why);
+        else if (all_resident_ && lay.native) basalt::log::info("basalt verify", "the device-planned MoE tail is off: %s (every expert is resident)", why);
+        else basalt::log::warn("basalt verify", "the device-planned MoE tail is off: %s", why);
+        if (route_tail_skip_ > 0) basalt::log::info("basalt verify", "route-tail-skip is off: it needs the device-planned MoE tail");
+        if (route_prior_ > 0.0f) basalt::log::info("basalt verify", "route-prior is off: it needs the device-planned MoE tail");
+        route_tail_skip_ = 0;
+        route_prior_ = 0.0f;
+        return true;
+    }
+    DecMoe* d = new DecMoe;
+    dm_ = d;
+    dm_rows_ = std::min(max_t_, rows);
+    const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = dm_rows_, K = ss_->k;
+    d->rings = le_ - lb_;
+    d->x_stride = (size_t) (T * N);
+    d->xq_stride = (size_t) (T * (N / 32) * 36);
+    d->xh_stride = basalt::kernels::dec_moe_xh_bytes((int) N) / (size_t) kVerifyDmMaxRows * (size_t) T;
+    bool ok = hipMalloc((void**) &d->res0, (size_t) LE * 4) == hipSuccess &&
+              hipMalloc((void**) &d->res1, (size_t) LE * 4) == hipSuccess &&
+              hipMalloc((void**) &d->plan, sizeof(DmPlan)) == hipSuccess &&
+              hipMalloc((void**) &d->ctr, 64) == hipSuccess && hipMemset(d->ctr, 0, 64) == hipSuccess &&
+              hipMemset(d->res1, 0xff, (size_t) LE * 4) == hipSuccess &&
+              mapped((size_t) d->rings * sizeof(DmRing), (void**) &d->h_ring, (void**) &d->m_ring) &&
+              mapped((size_t) d->rings * d->x_stride * 4, (void**) &d->h_x, (void**) &d->m_x) &&
+              mapped((size_t) d->rings * d->xq_stride, (void**) &d->h_xq, (void**) &d->m_xq) &&
+              mapped(256, (void**) &d->h_w, (void**) &d->m_w) &&
+              mapped((size_t) (T * K * N) * 4, (void**) &d->h_rows, (void**) &d->m_rows) &&
+              hipMalloc(&d->vscr, dec_moe_vram_scratch_bytes((int) lay.fmt[0].n_ff)) == hipSuccess &&
+              hipMalloc((void**) &d->vsync, (kDmCap + 1) * 4) == hipSuccess &&
+              hipMemset(d->vsync, 0, (kDmCap + 1) * 4) == hipSuccess &&
+              hipMalloc(&d->xq_pub, d->xq_stride) == hipSuccess &&
+              hipMalloc((void**) &d->pub, (size_t) d->rings * 16) == hipSuccess &&
+              hipMemset(d->pub, 0, (size_t) d->rings * 16) == hipSuccess &&
+              hipMalloc((void**) &d->cseen, 4) == hipSuccess && hipMemset(d->cseen, 0, 4) == hipSuccess &&
+              hipMalloc((void**) &d->landed, (size_t) (d->rings + 1) * 4) == hipSuccess &&
+              hipMemset(d->landed, 0, (size_t) (d->rings + 1) * 4) == hipSuccess;
+    if (ok && hipHostAlloc((void**) &d->landed_pin, DecMoe::kPinSlots * 4, hipHostMallocPortable) != hipSuccess) {
+        hipGetLastError();
+        d->landed_pin = nullptr;
+    }
+    d->vram = -1;
+    if (ok && hits_.slot_off != nullptr && hits_.n_slots > 0)
+        ok = hipMalloc((void**) &d->slot_off, (size_t) hits_.n_slots * 8) == hipSuccess &&
+             basalt::core::device_copy(d->slot_off, hits_.slot_off, (size_t) hits_.n_slots * 8, hipMemcpyHostToDevice) == hipSuccess;
+    if (ok)
+        ok = hipMalloc((void**) &d->ptab0, (size_t) LE * 8) == hipSuccess &&
+             hipMemset(d->ptab0, 0, (size_t) LE * 8) == hipSuccess &&
+             basalt::kernels::dec_moe_table_load(cs_);   // dm_sync's table puts on the window's stream
+    if (ok && diagnostics().wait_stats)
+        ok = hipMalloc((void**) &d->wstat, kDmStatWords * 8) == hipSuccess &&
+             hipMemset(d->wstat, 0, kDmStatWords * 8) == hipSuccess;
+    if (ok && (route_tail_skip_ > 0 || route_prior_ > 0.0f))
+        ok = hipMalloc((void**) &d->route_counts, 8 * 8) == hipSuccess && hipMemset(d->route_counts, 0, 8 * 8) == hipSuccess;
+    if (!ok) { err = "verify: device-planned MoE buffers"; return false; }
+    d->rows_words = (size_t) (T * K * N);
+    d->tags = d->wstat == nullptr;
+    d->shadow0.assign((size_t) LE, INT32_MIN);
+    d->shadow1.assign((size_t) LE, -1);
+    d->pin_stride = (size_t) LE * 24;   // [res0 | ptab0 | res1 | ptab1] per slot
+    if (hipHostAlloc((void**) &d->pin, d->pin_stride * DecMoe::kPinSlots, hipHostMallocPortable) != hipSuccess) {
+        hipGetLastError();
+        d->pin = nullptr;
+    }
+    if (!dm_pcie_init(*d, warm_src_, g, staging_ != nullptr ? kStagingHost : 0, peers || split, T * K, err)) return false;
+    // the warm-ups' predictors, quantized once: every layer's router in int8 for the peer's, in 4-bit for the CPU pool's
+    // the CPU warm-up is for layers with q8 activation rows
+    const bool float_rows = std::any_of(lay.fmt.begin(), lay.fmt.end(), [](const basalt::kernels::cpu::NativeFmt& f) {
+        return f.gu_act == basalt::kernels::cpu::kNativeActF32;
+    });
+    const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 && !float_rows &&
+                          std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const basalt::kernels::cpu::NativeFmt& f) {
+                              return f.bytes == lay.fmt[0].bytes && f.down_off == lay.fmt[0].down_off;
+                          });
+    std::vector<int8_t> rq_h;
+    std::vector<float> rs_h;
+    std::vector<uint8_t> rq4_h;
+    std::vector<float> rs4_h;
+    const bool peer_on = peer_ != nullptr && peer_->valid();
+    const bool codes_ok = (cpu_warm || peer_on) &&
+                          router_codes(*wt_, g, peer_on ? &rq_h : nullptr, peer_on ? &rs_h : nullptr,
+                                       cpu_warm ? &rq4_h : nullptr, cpu_warm ? &rs4_h : nullptr);
+    const bool router_ok = peer_on && codes_ok;
+    if (peer_ != nullptr && peer_->valid()) {
+        const OnDevice on(peer_->device());
+        d->pdev = peer_->device();
+        std::vector<NativeExpertLayout> ls((size_t) g.n_layers);
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const auto& f = lay.fmt[(size_t) l];
+            ls[(size_t) l] = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
+            d->pq2 |= f.gu_type == 42;
+        }
+        // the tensor-core experts: every layer NVFP4 2048 x 512 on the tiles (the main card's tile format), on every peer card
+        // that holds their kernel; the rows are then f16 for all of them
+        bool tile_all = !d->pq2 && dec_moe_peer_tile_ok();
+        for (int64_t l = 0; tile_all && l < g.n_layers; ++l) tile_all = tile_format(l) == 40;
+        for (PeerExperts* xpe : xpeers_) {
+            if (!tile_all || xpe == nullptr || !xpe->valid()) continue;
+            const OnDevice onx(xpe->device());
+            tile_all = dec_moe_peer_tile_ok();
+        }
+        d->ptile = tile_all;
+        d->pblocks = dec_moe_peer_blocks(d->pq2, d->ptile);
+        if (d->ptile && !mapped((size_t) d->rings * d->xh_stride, (void**) &d->h_xh, (void**) &d->m_xh)) {
+            err = "verify: device-planned MoE f16 rows";
+            return false;
+        }
+        ok = d->pblocks > 0 && hipStreamCreateWithFlags(&d->ps, hipStreamNonBlocking) == hipSuccess &&
+             basalt::kernels::dec_moe_table_load(d->ps) &&
+             hipMalloc((void**) &d->ptab, (size_t) LE * 8) == hipSuccess &&
+             hipMemset(d->ptab, 0, (size_t) LE * 8) == hipSuccess &&
+             hipMalloc((void**) &d->lay, ls.size() * sizeof(NativeExpertLayout)) == hipSuccess &&
+             basalt::core::device_copy(d->lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), hipMemcpyHostToDevice) == hipSuccess &&
+             hipMalloc(&d->pscr, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == hipSuccess &&
+             hipMemset(d->pscr, 0, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == hipSuccess &&
+             hipMalloc((void**) &d->parr, 64) == hipSuccess;
+        d->tag = true;
+        for (size_t i = 0; i < d->rows_words; ++i) ((volatile uint32_t*) d->h_rows)[i] = basalt::kernels::dec_moe_tag_word();
+        if (!ok) { err = "verify: device-planned MoE peer buffers"; return false; }
+        d->shadow1.assign((size_t) LE, INT32_MIN);
+        if (!router_ok || !warm_router(rq_h, rs_h, &d->rq, &d->rs))
+            basalt::log::warn("basalt verify", "the peer's L2 warm-up is off (a router the predictor does not cover)");
+        // further peers: a window, ring and doorbell each; cards that hold several peers split their blocks
+        std::vector<int> devs = {d->pdev};
+        for (PeerExperts* xpe : xpeers_)
+            if (xpe != nullptr && xpe->valid()) devs.push_back(xpe->device());
+        auto sharing = [&](int dev) { return (int) std::count(devs.begin(), devs.end(), dev); };
+        d->pblocks = std::max(1, d->pblocks / sharing(d->pdev));
+        for (PeerExperts* xpe : xpeers_) {
+            if (xpe == nullptr || !xpe->valid()) continue;
+            if ((int) d->xp.size() == kDmMaxX) {
+                basalt::log::warn("basalt verify", "the device plan serves %d further peers; the others' experts run on the CPU",
+                                  kDmMaxX);
+                break;
+            }
+            d->xp.emplace_back();
+            DecMoe::XPeer& x = d->xp.back();
+            x.peer = xpe;
+            x.dev = xpe->device();
+            {   // CUDA0 reads its residency
+                const OnDevice on0(device_);
+                ok = hipMalloc((void**) &x.res, (size_t) LE * 4) == hipSuccess &&
+                     hipMemset(x.res, 0xff, (size_t) LE * 4) == hipSuccess &&
+                     mapped((size_t) d->rings * sizeof(DmRing), (void**) &x.h_ring, (void**) &x.m_ring) &&
+                     mapped(256, (void**) &x.h_w, (void**) &x.m_w);
+            }
+            {
+                const OnDevice onx(x.dev);
+                x.pblocks = std::max(1, dec_moe_peer_blocks(d->pq2, d->ptile) / sharing(x.dev));
+                ok = ok && hipStreamCreateWithFlags(&x.ps, hipStreamNonBlocking) == hipSuccess &&
+                     basalt::kernels::dec_moe_table_load(x.ps) &&
+                     hipMalloc((void**) &x.ptab, (size_t) LE * 8) == hipSuccess &&
+                     hipMemset(x.ptab, 0, (size_t) LE * 8) == hipSuccess &&
+                     hipMalloc((void**) &x.lay, ls.size() * sizeof(NativeExpertLayout)) == hipSuccess &&
+                     basalt::core::device_copy(x.lay, ls.data(), ls.size() * sizeof(NativeExpertLayout), hipMemcpyHostToDevice) == hipSuccess &&
+                     hipMalloc(&x.pscr, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == hipSuccess &&
+                     hipMemset(x.pscr, 0, dec_moe_peer_scratch_bytes((int) N, (int) lay.fmt[0].n_ff)) == hipSuccess &&
+                     hipMalloc((void**) &x.parr, 64) == hipSuccess;
+                if (ok && router_ok && d->rq != nullptr) (void) warm_router(rq_h, rs_h, &x.rq, &x.rs);
+            }
+            x.shadow.assign((size_t) LE, INT32_MIN);
+            if (!ok) { err = "verify: device-planned MoE buffers of a further peer"; return false; }
+        }
+    }
+    if (d->pdev >= 0) {
+        hs_init();
+        gs_init();
+    }
+    if (cpu_warm && codes_ok) {
+        CpuWarm* w = new CpuWarm;
+        w->rq = std::move(rq4_h);
+        w->rs = std::move(rs4_h);
+        w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
+        w->bytes = lay.fmt[0].bytes;
+        w->down_off = lay.fmt[0].down_off;
+        w->logits.assign((size_t) kVerifyDmMaxRows * g.n_expert, 0.0f);
+        d->warm = w;
+    }
+    std::string served;
+    if (d->pdev >= 0) {
+        served = ", the peer card served by a persistent kernel (" + std::to_string(d->pblocks) + " blocks";
+        for (const DecMoe::XPeer& x : d->xp) served += ", then " + std::to_string(x.pblocks) + " on CUDA" + std::to_string(x.dev);
+        served += ")";
+        if (d->ptile) served += " on the 16-bit tiles";
+    }
+    basalt::log::info("basalt verify", "the MoE tail planned on the device%s%s", served.c_str(),
+                 all_resident_ ? ", for the windows with experts out of VRAM" : "");
+    if (d->warm != nullptr)
+        basalt::log::info("basalt verify", "the CPU pool warms its likeliest next-layer expert between doorbells");
+    return true;
+}
+
+void Verifier::dm_free() {
+    DecMoe* d = dm_;
+    if (d == nullptr) return;
+    hs_free();
+    gs_free();
+    if (d->warm != nullptr) {
+        warm_pool_->idle_stop();
+        delete d->warm;
+    }
+    if (d->pdev >= 0) {
+        const OnDevice on(d->pdev);
+        if (d->ps) { hipStreamSynchronize(d->ps); hipStreamDestroy(d->ps); }
+        for (void* p : {(void*) d->ptab, (void*) d->lay, d->pscr, (void*) d->parr, (void*) d->rq, (void*) d->rs})
+            if (p) hipFree(p);
+    }
+    for (DecMoe::XPeer& x : d->xp) {
+        {
+            const OnDevice on(x.dev);
+            if (x.ps) { hipStreamSynchronize(x.ps); hipStreamDestroy(x.ps); }
+            for (void* p : {(void*) x.ptab, (void*) x.lay, x.pscr, (void*) x.parr, (void*) x.rq, (void*) x.rs})
+                if (p) hipFree(p);
+        }
+        if (x.res) hipFree(x.res);
+        for (void* h : {(void*) x.h_ring, (void*) x.h_w})
+            if (h) hipHostFree(h);
+    }
+    for (void* p : {(void*) d->res0, (void*) d->res1, (void*) d->plan, (void*) d->ctr, (void*) d->slot_off, d->vscr,
+                    (void*) d->vsync, d->xq_pub, (void*) d->wstat,
+                    (void*) d->ptab0, (void*) d->pub, (void*) d->cseen, (void*) d->landed,
+                    (void*) d->route_counts, (void*) d->pcie_src, (void*) d->m_ppar, d->pcie_scr, (void*) d->pcie_pf, (void*) d->pcie_pfl, (void*) d->pcie, (void*) d->pcie_rows,
+                    (void*) d->pcie_ctr})
+        if (p) hipFree(p);
+    if (d->pin) hipHostFree(d->pin);
+    if (d->landed_pin) hipHostFree(d->landed_pin);
+    if (d->pcie_s) { hipStreamSynchronize(d->pcie_s); hipStreamDestroy(d->pcie_s); }
+    if (d->pcie_fork) hipEventDestroy(d->pcie_fork);
+    if (d->pcie_join) hipEventDestroy(d->pcie_join);
+    if (d->pcie_pf_s) { hipStreamSynchronize(d->pcie_pf_s); hipStreamDestroy(d->pcie_pf_s); }
+    for (hipEvent_t ev : {d->pcie_pf_sel, d->pcie_pf_fork, d->pcie_pf_done})
+        if (ev) hipEventDestroy(ev);
+    for (void* h : {(void*) d->h_ring, (void*) d->h_x, (void*) d->h_xq, (void*) d->h_xh, (void*) d->h_w, (void*) d->h_rows})
+        if (h) hipHostFree(h);
+    delete d;
+    dm_ = nullptr;
+}
+
+std::vector<std::string> Verifier::route_report() const {
+    if (dm_ == nullptr || dm_->route_counts == nullptr) return {};
+    const OnDevice on(device_);
+    unsigned long long c[8] = {};
+    if (basalt::core::device_copy(c, dm_->route_counts, sizeof c, hipMemcpyDeviceToHost) != hipSuccess) {
+        hipGetLastError();
+        return {};
+    }
+    return ::basalt::core::route_report(c, route_tail_skip_, route_prior_);
+}
+
+}  // namespace basalt::core
