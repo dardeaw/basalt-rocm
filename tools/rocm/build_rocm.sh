@@ -51,7 +51,12 @@ ROCMPERL="/opt/rocm/bin/hipify-perl"
 [[ -n "$ROCMPERL" ]] || die "hipify-perl not found (install ROCm, or pass a path)"
 HIPCC="$(command -v hipcc || echo /opt/rocm/bin/hipcc)"
 [[ -x "$HIPCC" ]] || die "hipcc not found at $HIPCC (install ROCm)"
+# CMake refuses the hipcc wrapper as CMAKE_HIP_COMPILER: hand it the clang behind it.
+HIPCLANG="$("$(dirname "$HIPCC")/hipconfig" --hipclangpath 2>/dev/null || true)/clang++"
+[[ -x "$HIPCLANG" ]] || HIPCLANG="${ROCM_PATH:-/opt/rocm}/lib/llvm/bin/clang++"
+[[ -x "$HIPCLANG" ]] || die "ROCm clang++ not found at $HIPCLANG (install ROCm)"
 say "hipcc: $HIPCC"
+say "hip clang: $HIPCLANG"
 say "hipify-perl: $ROCMPERL"
 say "gfx: $GFX"
 
@@ -61,7 +66,10 @@ say "gfx: $GFX"
 say "staging hipified tree into $STAGE"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
-cp -r "$HERE"/CMakeLists.txt "$HERE"/cmake "$HERE"/src "$HERE"/include "$STAGE"/
+cp -r "$HERE"/CMakeLists.txt "$HERE"/CMakePresets.json "$HERE"/cmake "$HERE"/src "$HERE"/include "$STAGE"/
+# The configure step also reads the flag table (data/, tools/) and makes the server's Python environment (pyproject.toml,
+# uv.lock); `basalt serve` runs from this tree (serve/, docs/).
+cp -r "$HERE"/data "$HERE"/tools "$HERE"/serve "$HERE"/docs "$HERE"/pyproject.toml "$HERE"/uv.lock "$STAGE"/
 # tools/rocm ships the ported compat headers (rocm_compat.cuh) under include/rocm; they are already in the copy.
 # One file per perl invocation: a single invocation over every file is quadratic in hipify-perl's output handling.
 # include/rocm/* and the native gfx12 WMMA header are already HIP and are staged verbatim.
@@ -76,7 +84,7 @@ say "staged $(find "$STAGE" -type f | wc -l) files"
 # ---- 3. configure ----
 CFG=(-S "$STAGE" -B "$BUILD" -G Ninja
      -DBASALT_ROCM=ON
-     -DCMAKE_HIP_COMPILER="$HIPCC"
+     -DCMAKE_HIP_COMPILER="$HIPCLANG"
      -DCMAKE_HIP_ARCHITECTURES="$GFX"
      "${EXTRA_ARGS[@]}")
 if [[ "$CORE_ONLY" == ON ]]; then
@@ -93,7 +101,7 @@ target_include_directories(basalt_rocm_core_objects PRIVATE "${STAGE}/include" "
 target_compile_definitions(basalt_rocm_core_objects PRIVATE BASALT_ROCM=1 BASALT_VOLTA=1)
 target_link_libraries(basalt_rocm_core_objects PRIVATE hip::host)
 EOF
-  cmake -S "$BUILD" -B "$BUILD" -G Ninja -DCMAKE_HIP_COMPILER="$HIPCC" -DCMAKE_HIP_ARCHITECTURES="$GFX"
+  cmake -S "$BUILD" -B "$BUILD" -G Ninja -DCMAKE_HIP_COMPILER="$HIPCLANG" -DCMAKE_HIP_ARCHITECTURES="$GFX"
 else
   say "cmake ${CFG[*]}"
   cmake "${CFG[@]}"
