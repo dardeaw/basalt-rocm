@@ -77,6 +77,20 @@ Not ported: `mid_chain` (the GDN layer's middle as one kernel). It asks for 1013
 
 Known: `elastic KV: the KV pools did not shrink` is logged after a conversation ends (HIP keeps a partly released mapping); the memory is reused.
 
+### Decode through `serve`, both models (RX 9070 16 GiB at 220 W, ROCm 7.2.4)
+
+`basalt serve MODEL --kv int8 --vision dynamic --vram-reserve-mib 1536 --max-context 36864` (the 35B also with `--ple-io ram`), one request at a time, tok/s at the client from the first to the last streamed token, 451 to 512 tokens an answer, two runs:
+
+| scenario | Qwen4-35B-A3B NVFP4 | Mistral 5 Nano MXFP4 |
+|---|---:|---:|
+| prose | 131.2 / 128.2 | 90.2 / 88.6 |
+| Fibonacci | 156.8 / 155.0 | 104.9 / 106.9 |
+| JSON | 164.2 / 172.8 | 112.5 / 111.8 |
+| code | 137.1 / 139.1 | 113.1 / 121.3 |
+| repeated sentence | 355.4 / 382.6 | 162.0 / 190.1 |
+
+The server's own `tg=` is lower for the same answers (35B prose 121.2 / 119.9, Mistral 5 prose 86.4 / 84.0). Answers of 11 to 28 tokens reached the client in one piece and give no rate, so the prompts here ask for long ones.
+
 ### Verified Baseline → Final (`Agent-Venus-35BA3B-NVFP4.basalt`, RX 9070 16 GiB, ROCm 7.2.4)
 - **16K PP**: `5,037.0` → **`6,767.5 tok/s`** (`+34.4%`, incl. MTP `4,821` → `6,382.9 tok/s`)
 - **32K PP**: `4,935.3` → **`6,772.8 tok/s`** (`+37.2%`, incl. MTP `6,431.0 tok/s`)

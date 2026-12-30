@@ -37,6 +37,19 @@ Measured on AMD Radeon RX 9070 (`gfx1201`, 56 CUs / 28 WGPs, 16 GiB VRAM), ROCm 
 
 Verified with Q&A accuracy and 4K Needle-in-a-Haystack (`NIAH-4K`).
 
+### Decode through `serve` (one request)
+
+Tokens per second at the client, first to last streamed token, 451 to 512 tokens an answer, two runs. RX 9070 16 GiB at 220 W, ROCm 7.2.4,
+`basalt serve MODEL --kv int8 --vision dynamic --vram-reserve-mib 1536 --max-context 36864` (the 35B also with `--ple-io ram`):
+
+| scenario | Qwen4-35B-A3B NVFP4 | Mistral 5 Nano MXFP4 |
+|---|---:|---:|
+| prose | 131.2 / 128.2 | 90.2 / 88.6 |
+| Fibonacci | 156.8 / 155.0 | 104.9 / 106.9 |
+| JSON | 164.2 / 172.8 | 112.5 / 111.8 |
+| code | 137.1 / 139.1 | 113.1 / 121.3 |
+| repeated sentence | 355.4 / 382.6 | 162.0 / 190.1 |
+
 ## Build
 
 Requirements:
