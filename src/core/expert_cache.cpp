@@ -174,6 +174,11 @@ ExpertCache::Segments ExpertCache::segments(uint64_t want, int64_t seg_bytes, in
     sg.total = (want + g - 1) / g * g;
     // uniform segments (--vram-elastic), or large head segments then granule-sized ones over the elastic tail
     const uint64_t seg = seg_bytes > 0 ? ((uint64_t) seg_bytes + g - 1) / g * g : g;
+    // HIP's hipMemSetAccess rejects a partial tail segment at a nonzero offset (ROCm 7.2, gfx1201: InvalidValue
+    // on the last segment whenever its size differs from the segment size, while full-size segments at the same
+    // offsets succeed), so a uniform-segment arena is rounded up to a whole number of segments. The CUDA driver
+    // accepts partial tails; rounding only widens the cache by less than one segment.
+    if (seg_bytes > 0 && seg > 0) sg.total = (sg.total + seg - 1) / seg * seg;
     const uint64_t tail = std::min<uint64_t>(sg.total, (uint64_t) std::max<int64_t>(tail_bytes, 0) / g * g);
     const uint64_t head_end = seg_bytes > 0 ? 0 : sg.total - tail;
     const uint64_t head_seg = std::max<uint64_t>(g, (1ull << 30) / g * g);

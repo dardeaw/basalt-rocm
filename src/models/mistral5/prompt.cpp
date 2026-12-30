@@ -14,7 +14,11 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#if defined(BASALT_ROCM)
 #include <hipblas/hipblas.h>
+#else
+#include <hipblas/hipblas.h>
+#endif
 
 #include <algorithm>
 

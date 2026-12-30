@@ -146,8 +146,36 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
 
 // m16n8k32 e4m3 x e4m3 -> f32 on the block-scaled MMA with both scales 2^0: the products exact, the sums the tensor core's.
 __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if defined(BASALT_ROCM)
+    // ROCm: the block-scale m16n8k32 product in software. Lane (g = lane / 4, t = lane % 4) holds A rows g and
+    // g + 8 at k = 4t..4t+3 (a[0], a[1]) and k = 16 + 4t..16 + 4t+3 (a[2], a[3]), and B column g at the same k in
+    // b0/b1; this lane's outputs are columns 2t and 2t + 1, whose B elements sit in lanes 9t and 9t + 4, fetched
+    // by shuffle. Scales are 2^0, so the products are the exact E4M3 values' products.
+    const int t = (int) (threadIdx.x & 3);
+    const uint32_t b00 = __shfl_sync(0xffffffffffffffffULL, b0, 9 * t);
+    const uint32_t b01 = __shfl_sync(0xffffffffffffffffULL, b0, 9 * t + 4);
+    const uint32_t b10 = __shfl_sync(0xffffffffffffffffULL, b1, 9 * t);
+    const uint32_t b11 = __shfl_sync(0xffffffffffffffffULL, b1, 9 * t + 4);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float a0 = from_e4m3((uint8_t) (a[0] >> (8 * i)));
+        const float a1 = from_e4m3((uint8_t) (a[1] >> (8 * i)));
+        const float a2 = from_e4m3((uint8_t) (a[2] >> (8 * i)));
+        const float a3 = from_e4m3((uint8_t) (a[3] >> (8 * i)));
+        const float x00 = from_e4m3((uint8_t) (b00 >> (8 * i)));
+        const float x01 = from_e4m3((uint8_t) (b01 >> (8 * i)));
+        const float x10 = from_e4m3((uint8_t) (b10 >> (8 * i)));
+        const float x11 = from_e4m3((uint8_t) (b11 >> (8 * i)));
+        c[0] = fmaf(a0, x00, fmaf(a2, x10, c[0]));
+        c[1] = fmaf(a0, x01, fmaf(a2, x11, c[1]));
+        c[2] = fmaf(a1, x00, fmaf(a3, x10, c[2]));
+        c[3] = fmaf(a1, x01, fmaf(a3, x11, c[3]));
+    }
+#else
     constexpr unsigned short z = 0;
+    (void) z;
     ::volta::unported(__FILE__, __LINE__);  /* basalt-volta: hand port: mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m1 */
+#endif
 }
 
 // grid (key tiles, row groups): kScoreRows rows (kIdxHeads A rows each, row-major (row, head)) against kScoreKeys keys,

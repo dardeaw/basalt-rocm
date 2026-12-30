@@ -4,7 +4,11 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 
+#if defined(BASALT_ROCM)
 #include <hipblas/hipblas.h>
+#else
+#include <hipblas/hipblas.h>
+#endif
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>

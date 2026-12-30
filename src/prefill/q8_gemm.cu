@@ -594,7 +594,13 @@ struct VArgs {
 // |c| <= 32 * 128 * 128 < 2^22: the int32 as fp32 exactly, on the FP32 / INT pipes instead of I2F
 __device__ __forceinline__ float v_i2f(int c) { return __int_as_float(c + 0x4B400000) - 12582912.0f; }
 
-__global__ void __launch_bounds__(VNT, 2) volta_q8_gemm_kernel(const __grid_constant__ VArgs p) {
+__global__ void
+#if defined(BASALT_ROCM)
+    __launch_bounds__(VNT)
+#else
+    __launch_bounds__(VNT, 2)
+#endif
+    volta_q8_gemm_kernel(const __grid_constant__ VArgs p) {
     __shared__ __align__(16) unsigned char sa[2][VBT * VLD];
     __shared__ __align__(16) unsigned char sw_[2][VBR * VLD];
     __shared__ float ssa[2][4][VBT];
@@ -967,6 +973,10 @@ int q8h_sm_count() {
 // the tensor-core kernel's products: K in whole 64-value stages, 96+ tokens, and 128 x 128 tiles for at least 0.6 of
 // the SMs (fewer: the dp4a kernel's 64 x 64 tiles fill the V100 better); BASALT_Q8_DP4A=1 keeps the dp4a kernel
 bool volta_q8_hmma_takes(const Segment* seg, int nseg, int64_t w_cols, int64_t rows) {
+#if defined(BASALT_ROCM)
+    (void) seg; (void) nseg; (void) w_cols; (void) rows;
+    return false;   // the HMMA kernel's shared-memory opt-in exceeds the 64 KiB LDS limit on gfx1201; the dp4a kernel runs
+#endif
     static const bool off = [] {
         const char* e = std::getenv("BASALT_Q8_DP4A");
         return e != nullptr && *e != '\0' && *e != '0';

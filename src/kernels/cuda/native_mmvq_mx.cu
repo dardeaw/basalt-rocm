@@ -97,10 +97,6 @@ __device__ __forceinline__ uint32_t ld_mx_u32(const void* p) {
 __device__ __forceinline__ uint4 ld_cs_u4(const void* p) { return basalt_ld_v4_u32(p); }
 template <int WPB>
 __device__ __forceinline__ uint32_t ld_mx_u32(const void* p) { (void)WPB; return basalt_ld_b32(p); }
-#else
-__device__ __forceinline__ uint4 ld_cs_u4(const void* p) { return *static_cast<const uint4*>(p); }
-template <int WPB>
-__device__ __forceinline__ uint32_t ld_mx_u32(const void* p) { return *static_cast<const uint32_t*>(p); }
 #endif
 
 /// Stage: rows [row0, row0 + RPB) of `w_base` times columns [col0, col0 + 8 CT) of `x_base` (column c at
@@ -113,7 +109,7 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
                                               float* __restrict__ y_base, int n_in, int ncols, int64_t x_col_words,
                                               int64_t y_col_stride, int row0, int col0, int tid, float* s_part,
                                               const int* __restrict__ gather = nullptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800) || defined(BASALT_ROCM)
     static_assert(WPB == 8 || WPB == 16 || WPB == 32);
     static_assert(RPB == 8 || RPB == 16);
     constexpr int kThreads = 32 * WPB;

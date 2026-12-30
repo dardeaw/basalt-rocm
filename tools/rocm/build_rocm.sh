@@ -15,11 +15,11 @@
 #   --no-build  stage + configure, do not compile.
 #
 # Requires: ROCm (hipcc, hipify-perl), cmake >= 3.24, ninja. On a machine without /dev/kfd the build still
-# compiles; it cannot run. The CUDA-only subsystems (CUDA Graphs, driver VMM/TMA, cuBLAS prefill, vision) are
-# disabled/guarded for this landing; see docs/rocm_port.md for exactly what remains.
+# compiles; it cannot run. cuBLAS calls go through the hipBLAS dynamic loader (src/platform/cublas_library.cpp,
+# BASALT_ROCM variant); CUDA Graphs go through hipGraph on a single stream. See docs/rocm_port.md.
 set -euo pipefail
 
-HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && cd .. && pwd)"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && cd ../.. && pwd)"
 GFX="gfx1201"
 STAGE="${HERE}/../basalt-rocm-hip"
 BUILD=""
@@ -63,14 +63,14 @@ rm -rf "$STAGE"
 mkdir -p "$STAGE"
 cp -r "$HERE"/CMakeLists.txt "$HERE"/cmake "$HERE"/src "$HERE"/include "$STAGE"/
 # tools/rocm ships the ported compat headers (rocm_compat.cuh) under include/rocm; they are already in the copy.
-find "$STAGE" -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.cpp' -o -name '*.hpp' \) -print0 |
-  xargs -0 -P "${HIPJobs:-8}" "$ROCMPERL" -inplace >/dev/null 2>/dev/null || {
-    # fall back to sequential if the parallel form is unavailable
-    say "parallel hipify fell back to sequential"
-    find "$STAGE" -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.cpp' -o -name '*.hpp' \) ! -name '*.prehip' -print0 |
-      xargs -0 -n1 "$ROCMPERL" -inplace >/dev/null 2>/dev/null
-  }
+# One file per perl invocation: a single invocation over every file is quadratic in hipify-perl's output handling.
+# include/rocm/* and the native gfx12 WMMA header are already HIP and are staged verbatim.
+find "$STAGE" -type f \( -name '*.cu' -o -name '*.cuh' -o -name '*.cpp' -o -name '*.hpp' -o -name '*.inc' \) \
+  ! -path '*/include/rocm/*' ! -name 'gfx12_wmma_q8_0.cuh' -print0 |
+  xargs -0 -P "${HIPJobs:-16}" -n 1 "$ROCMPERL" -inplace >/dev/null 2>/dev/null || true
 find "$STAGE" -name '*.prehip' -delete
+# Replay the ROCm deviations hipify-perl cannot express (tools/rocm/posthipify.py); fails loudly on drift.
+python3 "$HERE/tools/rocm/posthipify.py" "$STAGE"
 say "staged $(find "$STAGE" -type f | wc -l) files"
 
 # ---- 3. configure ----

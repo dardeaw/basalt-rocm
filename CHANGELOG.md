@@ -58,3 +58,54 @@ All notable ROCm/HIP (`gfx1200`/`gfx1201`) port milestones, performance optimiza
 - `moe::vx::expert_kernel` unrolling `jb=0..3` for `NT<=2` (`120.8 ms` → `191.6 ms`, `scr=204`).
 - `qsa_decode_attn_body.inc` 4-way batched INT8 V-loads (`34.5 us` → `35.2 us`).
 - `i8p_screen_volta_kernel` 3 blocks/CU / 168 blocks (`824 us` → `873 us`, VGPR capped at 168).
+
+### Handover completion: hipBLAS loader, post-hipify replay, Mistral 5 correctness (2026-12-30)
+
+- **hipBLAS dynamic loader (`src/platform/cublas_library.cpp`)**: the `BASALT_ROCM` variant now loads
+  `libhipblas.so`/`libhipblaslt.so` through the platform `DynLib` loader and forwards the hipBLAS/hipBLASLt
+  functions Basalt calls, in the same style as the CUDA loader. A missing library still ends the process with one
+  line naming the fix. The qwen4exp prefill GEMM keeps its ROCm fallback (no pinned cuBLASLt algorithm: every
+  width takes `hipblasGemmEx`); `basalt doctor` now reports the loaded hipBLAS.
+- **`tools/rocm/posthipify.py` (new) + `build_rocm.sh` fixes**: the staged tree's hand edits (64-bit shuffle
+  masks, `__HIP_E4M3` spelling, 5-argument `hipGraphInstantiate`, `<hipblas/hipblas.h>` include layout, and the
+  per-kernel ROCm bodies) are recorded as global rewrites plus exact per-file hunks and replayed on every stage,
+  so a fresh hipify of the source reproduces the proven staged tree file for file. `build_rocm.sh` also fixes its
+  `HERE` computation (wrong unless run from `tools/rocm`), hipifies `.inc` files in parallel (one file per perl
+  invocation), and stages `include/rocm/*` and `gfx12_wmma_q8_0.cuh` verbatim. The mask rewrite is idempotent.
+- **Source-side ROCm guards** (previously staged-only): qwen4exp prefill GEMM, Mistral prompt and vision-encoder
+  hipBLAS include layout; `gfx12_wmma_q8_0.cuh` is now in the source tree.
+- **Mistral 5 stream-step reduction (`kernels/streams.cu`)**: ROCm has no thread-block clusters, so every row
+  count takes the single-block `step_rows_kernel`, which reduces the slices in shared memory in the cluster's
+  order (bit-identical sums) instead of the previous own-block-only sum. Shuffle masks widen to 64-bit on ROCm.
+- **Segmented VMM growth on HIP**: `hipMemSetAccess` rejects a mapping whose size differs from the previous
+  mapping in the same reservation (verified on ROCm 7.2.4/gfx1201), so `ExpertCache::segments()` rounds uniform
+  segment arenas up to a whole number of segments, and `ElasticArray::ensure` maps growth in uniform `step_`
+  chunks. Both are no-ops for the CUDA driver's more permissive rules.
+- **MXFP8 MMVQ stage on ROCm (`native_mmvq_mx.cu`, `mx_mma.cuh`)**: the stage body and the `mma_f16_k16` /
+  `mma_bf16_k16` wrappers were gated on `__CUDA_ARCH__ >= 800`, which HIP never defines, leaving only `__trap()`
+  (GPU hang). The portable bodies now also compile under `BASALT_ROCM`, using the existing ROCm load helpers.
+- **Mistral indexed attention (`sdsa.cu`)**: `mma_e4m3` (block-scale m16n8k32) was an unported placeholder that
+  traps; on ROCm it is a software product (exact E4M3 values, B fragments fetched by shuffle) with identical
+  accumulation semantics.
+- **Q8 prefill on ROCm (`q8_gemm.cu`)**: `volta_q8_hmma_takes` returns false on ROCm (its shared-memory opt-in
+  exceeds the 64 KiB LDS limit; the dp4a kernel runs), and `volta_q8_gemm_kernel` drops its
+  `__launch_bounds__` min-blocks hint there.
+
+#### Verification on RX 9070 (`Agent-Venus-35BA3B-NVFP4`, `Mistral-5-Nano-Preview-MXFP4`, `Agent-Venus-125BA6B-NVFP4-DQ8`)
+- `BASALT_MODELS=all` builds clean (709/709). 35B Q&A (`Paris`) and NIAH-4K (`SOLARIS-9070`) pass;
+  PP 16K/32K measured 5,995 / 5,969 tok/s with `--ple-io ram --kv int8 --vram-reserve-mib 1536` (desktop sharing
+  the GPU; TG prose-256 123.8 tok/s).
+- Vision: `basalt-vision --gpu` encodes a test image end to end (finite embeddings, no NaN); video stays on the
+  CPU/FFmpeg fallback (no NVDEC on ROCm).
+- Mistral 5 Nano: Q&A (`Paris`) and NIAH-4K (`SOLARIS-9070`) pass. Prompt-path prefill measured 6,273 tok/s at
+  8K and 3,976 tok/s at 16K (`--kv int8`); decode-window generation ~44 tok/s. `rocprofv3` kernel trace
+  (decode windows): `mx_mmvq_kernel` 36% and the `native_gu_staged`/`native_down_staged` kernels ~24%/~18% lead,
+  no spills on the top kernels except 16 B/thread scratch in the staged pair.
+- Flash-Next (125B DQ8) runs with `--mmap-experts` on a 62 GiB host (experts stay in the file page cache):
+  Q&A (`Paris`) passes; cold-cache PP 8K measured 236 tok/s with 22,459 expert blobs paged in from NVMe.
+
+#### Known ROCm issues
+- Mistral cache growth can refuse with `0 MiB free` at `--vram-reserve-mib 1536` (expert-tier sizing reads free
+  VRAM as 0 after the tier opens on HIP); `--vram-reserve-mib 0` avoids it for decode growth. Prefill numbers
+  above are unaffected.
+- Flash-Next `--mmap-experts` numbers are cold-cache (first-touch page-ins dominate); warm-cache runs are faster.

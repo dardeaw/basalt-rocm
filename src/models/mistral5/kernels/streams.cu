@@ -26,6 +26,11 @@ constexpr int kSplit = 8;      // blocks a row: a cluster, their norms' sums thr
 constexpr int kThreads = 128;
 constexpr int kStepRowsFrom = 256;   // rows from which stream_step runs a block a row
 constexpr int kPer = 4;        // values a thread at most: rows of up to kSplit * kThreads * kPer = 4,096
+#if defined(BASALT_ROCM)
+constexpr unsigned long long kShflFullMask = 0xffffffffffffffffULL;   // a wave is 32 wide, the mask is 64-bit
+#else
+constexpr unsigned int kShflFullMask = 0xffffffffu;
+#endif
 
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 
@@ -101,8 +106,8 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
     // the row's sums: each block's in warp order, then the cluster's in block order
 #pragma unroll
     for (int o2 = 16; o2; o2 >>= 1) {
-        ss[0] += __shfl_xor_sync(0xffffffffffffffffULL, ss[0], o2);
-        ss[1] += __shfl_xor_sync(0xffffffffffffffffULL, ss[1], o2);
+        ss[0] += __shfl_xor_sync(kShflFullMask, ss[0], o2);
+        ss[1] += __shfl_xor_sync(kShflFullMask, ss[1], o2);
     }
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = make_float2(ss[0], ss[1]);
     __syncthreads();
@@ -112,7 +117,7 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
         slice_sum = t;
     }
 #if defined(BASALT_ROCM)
-    float2 tot = slice_sum;
+    float2 tot = slice_sum;   // never launched on ROCm (stream_step takes step_rows_kernel); kept to compile
 #else
     cg::cluster_group cl = cg::this_cluster();
     cl.sync();
@@ -199,8 +204,8 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
     }
 #pragma unroll
     for (int o2 = 16; o2; o2 >>= 1) {
-        ss[0] += __shfl_xor_sync(0xffffffffffffffffULL, ss[0], o2);
-        ss[1] += __shfl_xor_sync(0xffffffffffffffffULL, ss[1], o2);
+        ss[0] += __shfl_xor_sync(kShflFullMask, ss[0], o2);
+        ss[1] += __shfl_xor_sync(kShflFullMask, ss[1], o2);
     }
     if ((tt & 31) == 0) part[sl][tt >> 5] = make_float2(ss[0], ss[1]);
     __syncthreads();
@@ -258,10 +263,16 @@ void stream_step(float* streams, const float* update, const float* update2, cons
         throw std::runtime_error("mistral5 stream_step: width, reads or update");
     StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
+#if defined(BASALT_ROCM)
+    // ROCm has no thread-block clusters to add the slices' sums through (cg::cluster_group): every row count
+    // takes the single-block kernel, which reduces the slices in shared memory in the same order.
+    bk::launch_pdl(step_rows_kernel, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (hipStream_t) stream, a);
+#else
     if (rows >= kStepRowsFrom)   // a prompt chunk's rows: a block a row, the same sums in the same order
         bk::launch_pdl(step_rows_kernel, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (hipStream_t) stream, a);
     else
         bk::launch_pdl(step_kernel, dim3(kSplit, (unsigned) rows), dim3(kThreads), 0, (hipStream_t) stream, a);
+#endif
     if (const hipError_t e = hipGetLastError(); e != hipSuccess)
         throw std::runtime_error(std::string("mistral5 stream_step: ") + hipGetErrorString(e));
 }

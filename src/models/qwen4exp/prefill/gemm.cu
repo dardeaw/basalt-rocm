@@ -11,8 +11,13 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 
+#if defined(BASALT_ROCM)
 #include <hipblaslt/hipblaslt.h>
 #include <hipblas/hipblas.h>
+#else
+#include <hipblaslt.h>
+#include <hipblas.h>
+#endif
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -258,6 +263,7 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
     int got = 0;
     bool found = false;
 #if defined(BASALT_ROCM)
+    // The hipBLASLt loader has no AlgoCheck/AlgoConfigGetAttribute: no pinned algorithm, every width takes hipblasGemmEx.
     (void) rs; (void) got; (void) ws; ok = false;
 #else
     if (ok) ok = hipblasLtMatmulAlgoGetHeuristic(g_pin_lt, p.op, p.a, b, c, c, pref, 16, rs, &got) == HIPBLAS_STATUS_SUCCESS;

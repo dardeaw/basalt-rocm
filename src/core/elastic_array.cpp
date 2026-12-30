@@ -149,20 +149,46 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
             return false;
         }
     }
-    const unsigned long long h = vmm::map(base_ + backed_, n, &out_of_memory_);
-    if (!h) {   // any failure but a clean out-of-memory may leave the range mapped untracked
-        unusable_ = !out_of_memory_;
-        err = out_of_memory_ ? "out of device memory for the array" : "the array's new backing could not be mapped";
-        return false;
+    // Map in uniform step_-sized chunks: HIP's hipMemSetAccess rejects a mapping whose size differs from the
+    // previous mapping's in the same reservation (InvalidValue; equal sizes at any offset succeed, verified on
+    // ROCm 7.2/gfx1201), so a one-shot growth of a new size would fail here while the CUDA driver accepts it.
+    const uint64_t start = backed_;
+    size_t mapped = 0;
+    for (uint64_t off = start; off < want;) {
+        const uint64_t chunk = std::min(step_, want - off);
+        const unsigned long long h = vmm::map(base_ + off, chunk, &out_of_memory_);
+        if (!h) {   // any failure but a clean out-of-memory may leave the range mapped untracked
+            while (mapped > 0) {
+                const Extent& e = extents_.back();
+                unusable_ = !vmm::unmap(base_ + e.off, e.bytes, e.handle) || unusable_;
+                extents_.pop_back();
+                --mapped;
+            }
+            unusable_ = unusable_ || !out_of_memory_;
+            err = out_of_memory_ ? "out of device memory for the array" : "the array's new backing could not be mapped";
+            return false;
+        }
+        extents_.push_back({off, chunk, h});
+        ++mapped;
+        off += chunk;
     }
     bool idle = false;
-    if (!clear_extent(base_ + backed_, n, idle, (hipStream_t) stream)) {
-        if (!idle) extents_.push_back({backed_, n, h});
-        unusable_ = !idle || !vmm::unmap(base_ + backed_, n, h);
+    if (!clear_extent(base_ + start, n, idle, (hipStream_t) stream)) {
         err = "cannot initialize the array's new backing";
+        if (!idle) {
+            unusable_ = true;
+            backed_ = want;
+            return false;
+        }
+        while (mapped > 0) {
+            const Extent& e = extents_.back();
+            unusable_ = !vmm::unmap(base_ + e.off, e.bytes, e.handle) || unusable_;
+            extents_.pop_back();
+            --mapped;
+        }
+        unusable_ = true;
         return false;
     }
-    extents_.push_back({backed_, n, h});
     backed_ = want;
     return true;
 }
