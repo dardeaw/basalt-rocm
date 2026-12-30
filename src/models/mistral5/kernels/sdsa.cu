@@ -149,19 +149,24 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
 #if defined(BASALT_ROCM)
     // ROCm: the block-scale m16n8k32 product in software. Lane (g = lane / 4, t = lane % 4) holds A rows g and
     // g + 8 at k = 4t..4t+3 (a[0], a[1]) and k = 16 + 4t..16 + 4t+3 (a[2], a[3]), and B column g at the same k in
-    // b0/b1; this lane's outputs are columns 2t and 2t + 1, whose B elements sit in lanes 9t and 9t + 4, fetched
-    // by shuffle. Scales are 2^0, so the products are the exact E4M3 values' products.
+    // b0/b1; this lane's outputs are columns 2t and 2t + 1, whose B elements sit in lanes 8t + s and 8t + 4 + s, fetched
+    // by shuffle with the other three lanes' k of the same rows and columns. Scales are 2^0, so the products are the exact E4M3 values' products.
     const int t = (int) (threadIdx.x & 3);
-    const uint32_t b00 = __shfl_sync(0xffffffffffffffffULL, b0, 9 * t);
-    const uint32_t b01 = __shfl_sync(0xffffffffffffffffULL, b0, 9 * t + 4);
-    const uint32_t b10 = __shfl_sync(0xffffffffffffffffULL, b1, 9 * t);
-    const uint32_t b11 = __shfl_sync(0xffffffffffffffffULL, b1, 9 * t + 4);
+    const int g = (int) ((threadIdx.x & 31) >> 2);
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {   // the lanes that hold the other k of this lane's rows and columns
+    const uint32_t w0 = __shfl_sync(0xffffffffffffffffULL, a[0], 4 * g + s), w1 = __shfl_sync(0xffffffffffffffffULL, a[1], 4 * g + s);
+    const uint32_t w2 = __shfl_sync(0xffffffffffffffffULL, a[2], 4 * g + s), w3 = __shfl_sync(0xffffffffffffffffULL, a[3], 4 * g + s);
+    const uint32_t b00 = __shfl_sync(0xffffffffffffffffULL, b0, 8 * t + s);
+    const uint32_t b01 = __shfl_sync(0xffffffffffffffffULL, b0, 8 * t + 4 + s);
+    const uint32_t b10 = __shfl_sync(0xffffffffffffffffULL, b1, 8 * t + s);
+    const uint32_t b11 = __shfl_sync(0xffffffffffffffffULL, b1, 8 * t + 4 + s);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const float a0 = from_e4m3((uint8_t) (a[0] >> (8 * i)));
-        const float a1 = from_e4m3((uint8_t) (a[1] >> (8 * i)));
-        const float a2 = from_e4m3((uint8_t) (a[2] >> (8 * i)));
-        const float a3 = from_e4m3((uint8_t) (a[3] >> (8 * i)));
+        const float a0 = from_e4m3((uint8_t) (w0 >> (8 * i)));
+        const float a1 = from_e4m3((uint8_t) (w1 >> (8 * i)));
+        const float a2 = from_e4m3((uint8_t) (w2 >> (8 * i)));
+        const float a3 = from_e4m3((uint8_t) (w3 >> (8 * i)));
         const float x00 = from_e4m3((uint8_t) (b00 >> (8 * i)));
         const float x01 = from_e4m3((uint8_t) (b01 >> (8 * i)));
         const float x10 = from_e4m3((uint8_t) (b10 >> (8 * i)));
@@ -170,6 +175,7 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
         c[1] = fmaf(a0, x01, fmaf(a2, x11, c[1]));
         c[2] = fmaf(a1, x00, fmaf(a3, x10, c[2]));
         c[3] = fmaf(a1, x01, fmaf(a3, x11, c[3]));
+    }
     }
 #else
     constexpr unsigned short z = 0;
@@ -223,6 +229,40 @@ __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const floa
         else sks[kk] = __uint_as_float(w);
     }
     __syncthreads();
+#if defined(BASALT_ROCM) && (defined(__gfx1200__) || defined(__gfx1201__))
+    // RDNA4: the E4M3 products on the WMMA units, 16 A rows (four query rows' heads) x 16 keys a tile. Lane l holds row
+    // (key) l & 15's bytes 8 (l >> 4) .. + 7 of each 16, and gets key l & 15's sums with A rows 8 (l >> 4) .. + 7.
+    if (r0 + warp * (16 / kIdxHeads) >= rows) return;
+    using v8f_t = float __attribute__((ext_vector_type(8)));
+    using v2i_t = int __attribute__((vector_size(8)));
+    const int id16 = lane & 15, hi = lane >> 4;
+    v8f_t sum[kScoreKeys / 16];
+#pragma unroll
+    for (int j = 0; j < kScoreKeys / 16; ++j) sum[j] = v8f_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int k16 = 0; k16 < kIdxDim / 16; ++k16) {
+        const v2i_t af = *reinterpret_cast<const v2i_t*>(&sa[warp * 16 + id16][k16 * 16 + hi * 8]);
+#pragma unroll
+        for (int j = 0; j < kScoreKeys / 16; ++j)
+            sum[j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(
+                af, *reinterpret_cast<const v2i_t*>(&sb[j * 16 + id16][k16 * 16 + hi * 8]), sum[j]);
+    }
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int r = r0 + warp * (16 / kIdxHeads) + 2 * hi + half;
+        if (r >= rows || (int64_t) pos[r] + 1 <= top_k) continue;
+        const int64_t n = (int64_t) pos[r] + 1;
+        const float* qr = qw + (size_t) r * kIdxHeads;
+        const float w0 = qr[0], w1 = qr[1], w2 = qr[2], w3 = qr[3];
+#pragma unroll
+        for (int j = 0; j < kScoreKeys / 16; ++j) {
+            const int kk = j * 16 + id16;
+            const float v = (w0 * fmaxf(sum[j][4 * half], 0.0f) + w1 * fmaxf(sum[j][4 * half + 1], 0.0f)) +
+                            (w2 * fmaxf(sum[j][4 * half + 2], 0.0f) + w3 * fmaxf(sum[j][4 * half + 3], 0.0f));
+            if (key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
+        }
+    }
+#else
     const int g = lane >> 2, t = lane & 3;
     float acc[kScoreKeys / 8][4] = {};
 #pragma unroll
@@ -259,6 +299,7 @@ __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const floa
                 if (h == 0 && key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
             }
     }
+#endif
 }
 
 // An orderable key of a score: a larger score, a larger key.
@@ -286,6 +327,107 @@ struct TopShared {
 
 // The `take` elements of the n that rank first (a larger key first, the lower index on a tie): out(rank, i) for each, ranks
 // in index order. elem(i, key) gives an element's key, or false for a hole.
+#if defined(BASALT_ROCM)
+// RDNA4: a wave takes a run of the keys, so the output positions need one exchange between the waves instead of several a
+// 1024 keys; the bits every key shares are skipped, whose histogram pass would put all keys in one bin. Up to 16384 keys stay in
+// registers after one read.
+template <class Elem, class Out>
+__device__ __forceinline__ void top_select(TopShared& sm, int64_t n, uint32_t take, Elem elem, Out out) {
+    constexpr int kWaves = kTopThreads / 32;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int64_t per = (n + kTopThreads - 1) / kTopThreads * 32, lo = w * per, hi = min(lo + per, n);
+    constexpr int kHeld = 16;
+    const bool held = per <= 32 * kHeld;
+    uint32_t key[kHeld];
+    unsigned ok = 0;   // the keys of `key` that are there
+    const auto load = [&](int64_t b) {
+        ok = 0;
+#pragma unroll
+        for (int h = 0; h < kHeld; ++h) {
+            const int64_t i = b + lane + 32 * h;
+            if (i < hi && elem(i, key[h])) ok |= 1u << h;
+        }
+    };
+    uint32_t all = ~0u, any = 0;
+    for (int64_t b = lo; b < hi; b += 32 * kHeld) {
+        load(b);
+#pragma unroll
+        for (int h = 0; h < kHeld; ++h)
+            if (ok >> h & 1u) all &= key[h], any |= key[h];
+    }
+    for (int o = 16; o; o >>= 1) {
+        all &= __shfl_xor_sync(0xffffffffffffffffULL, all, o);
+        any |= __shfl_xor_sync(0xffffffffffffffffULL, any, o);
+    }
+    if (lane == 0) sm.hist[w] = all, sm.hist[kWaves + w] = any;
+    __syncthreads();
+    for (int j = 0; j < kWaves; ++j) all &= sm.hist[j], any |= sm.hist[kWaves + j];
+    __syncthreads();
+    int top = 32 - __clz(all ^ any);   // the bits below `top` differ among the keys
+    uint32_t mask = top == 32 ? 0u : ~0u << top, pre = any & mask;
+    uint32_t want = take;   // keys still to take at or below the prefix
+    while (top > 0) {
+        const int bits = min(8, top), shift = top - bits;
+        const uint32_t digit = (1u << bits) - 1u;
+        if (threadIdx.x < 256) sm.hist[threadIdx.x] = 0;
+        __syncthreads();
+        for (int64_t b = lo; b < hi; b += 32 * kHeld) {
+            if (!held) load(b);
+#pragma unroll
+            for (int h = 0; h < kHeld; ++h)
+                if ((ok >> h & 1u) && (key[h] & mask) == pre) atomicAdd(&sm.hist[(key[h] >> shift) & digit], 1u);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            uint32_t acc = 0;
+            int d = (int) digit;
+            for (; d > 0; --d) {
+                if (acc + sm.hist[d] >= want) break;
+                acc += sm.hist[d];
+            }
+            sm.prefix = pre | ((uint32_t) d << shift);
+            sm.want = want - acc;
+        }
+        __syncthreads();
+        pre = sm.prefix;
+        want = sm.want;
+        mask |= digit << shift;
+        top = shift;
+        __syncthreads();
+    }
+    // pre: the threshold key; want: the ties to take (the lowest indices first)
+    const uint32_t thr = pre;
+    int na = 0, nt = 0;
+    for (int64_t b = lo; b < hi; b += 32 * kHeld) {
+        if (!held) load(b);
+#pragma unroll
+        for (int h = 0; h < kHeld; ++h)
+            if (ok >> h & 1u) na += key[h] > thr, nt += key[h] == thr;
+    }
+    for (int o = 16; o; o >>= 1) {
+        na += __shfl_xor_sync(0xffffffffffffffffULL, na, o);
+        nt += __shfl_xor_sync(0xffffffffffffffffULL, nt, o);
+    }
+    if (lane == 0) sm.warp_cnt[w] = na, sm.wt[w] = nt;
+    __syncthreads();
+    int ba = 0, bt = 0;   // the keys above the threshold, and the ties, before this wave's next 32
+    for (int j = 0; j < w; ++j) ba += sm.warp_cnt[j], bt += sm.wt[j];
+    const unsigned lt = (1u << lane) - 1u;
+    for (int64_t b = lo; b < hi; b += 32 * kHeld) {
+        if (!held) load(b);
+#pragma unroll
+        for (int h = 0; h < kHeld; ++h) {
+            const bool there = ok >> h & 1u, above = there && key[h] > thr, tie = there && key[h] == thr;
+            const unsigned ab = __ballot_sync(0xffffffffu, above), tb = __ballot_sync(0xffffffffu, tie);
+            const int mt = bt + __popc(tb & lt);
+            if (above || (tie && mt < (int) want)) out(ba + __popc(ab & lt) + min(mt, (int) want), b + lane + 32 * h);
+            ba += __popc(ab);
+            bt += __popc(tb);
+        }
+    }
+    __syncthreads();
+}
+#else
 template <class Elem, class Out>
 __device__ __forceinline__ void top_select(TopShared& sm, int64_t n, uint32_t take, Elem elem, Out out) {
     uint32_t pre = 0, mask = 0;
@@ -353,6 +495,7 @@ __device__ __forceinline__ void top_select(TopShared& sm, int64_t n, uint32_t ta
         __syncthreads();
     }
 }
+#endif
 
 // Block per scored row, the row whole.
 __global__ void __launch_bounds__(kTopThreads) idx_topk_kernel(const float* __restrict__ scores, int64_t ld,
@@ -774,6 +917,147 @@ __global__ void __launch_bounds__(kAttnThreads) attend_rows_kernel(const float* 
     }
 }
 
+#if defined(BASALT_ROCM)
+// attend_rows_kernel on RDNA4's BF16 matrix units: a row is a block of two waves, wave g the dims of scale group g. Tiles of
+// 16 keys: each wave its group's dots, the two parts summed through shared memory, then both take the same online softmax
+// and each its group's output. A lane of the dots' product holds one key's dims; the output's sums run over keys, so the
+// values turn over in shared memory (rows 8 bytes past 128: the 16 lanes' writes fall on different banks).
+template <KvFmt FMT>
+__global__ void __launch_bounds__(64) attend_rows_wmma_kernel(const float* __restrict__ q, int64_t ld_q,
+                                                              const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
+                                                              int heads, int top_k, float scale,
+                                                              const uint8_t* __restrict__ cache, int64_t cs,
+                                                              float* __restrict__ out) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using F8 = float __attribute__((ext_vector_type(8)));
+    using B8 = __bf16 __attribute__((ext_vector_type(8)));
+    using U4 = uint32_t __attribute__((ext_vector_type(4)));
+    constexpr int kChunks = kSdsaHeadDim / 2 / 16;   // a group's dims in products of 16
+    const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31, id = lane & 15, hi = lane >> 4;
+    const int64_t n = (int64_t) pos[r] + 1;
+    const int nk = (int) (n > top_k ? top_k : n);
+    const int32_t* rsel = n > top_k ? sel + (size_t) r * top_k : nullptr;
+    __shared__ __align__(16) float ss[2][8][32];
+    __shared__ __align__(16) uint16_t sp[2][16][16];
+    __shared__ __align__(16) uint8_t sv[2][16][kSdsaHeadDim / 2 + 8];
+    const F8 zero{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    // the query: head `id`, 8 dims a chunk
+    B8 qa[kChunks];
+#pragma unroll
+    for (int c = 0; c < kChunks; ++c) {
+        const float* p = q + (size_t) r * ld_q + (size_t) id * kSdsaHeadDim + g * (kSdsaHeadDim / 2) + c * 16 + hi * 8;
+        U4 w{0u, 0u, 0u, 0u};
+        if (id < heads) {
+            const float4 a = *reinterpret_cast<const float4*>(p), b = *reinterpret_cast<const float4*>(p + 4);
+            w = U4{pack_bf16(a.x, a.y), pack_bf16(a.z, a.w), pack_bf16(b.x, b.y), pack_bf16(b.z, b.w)};
+        }
+        qa[c] = __builtin_bit_cast(B8, w);
+    }
+    struct Raw {
+        uint2 k[kChunks], v[kChunks];
+        float ks, vs;
+        bool on;
+    };
+    const auto key_at = [&](int t0) { return t0 + id < nk ? (rsel ? rsel[t0 + id] : t0 + id) : -1; };
+    const auto fetch = [&](Raw& w, int key) {
+        w.on = key >= 0;
+        w.ks = w.vs = 0.f;
+#pragma unroll
+        for (int c = 0; c < kChunks; ++c) w.k[c] = w.v[c] = make_uint2(0u, 0u);
+        if (key < 0) return;
+        const uint8_t* row = cache + (size_t) key * (size_t) cs;
+#pragma unroll
+        for (int c = 0; c < kChunks; ++c) {
+            const int e = g * (kSdsaHeadDim / 2) + c * 16 + hi * 8;
+            w.k[c] = *reinterpret_cast<const uint2*>(row + e);
+            w.v[c] = *reinterpret_cast<const uint2*>(row + kSdsaHeadDim + e);
+        }
+        const float* sc = reinterpret_cast<const float*>(row + 2 * kSdsaHeadDim);
+        w.ks = sc[g], w.vs = sc[2 + g];
+    };
+    const auto widen = [](uint32_t c) { return FMT == KvFmt::Fp8 ? from_e4m3((uint8_t) c) : (float) (int8_t) c; };
+    const auto max16 = [](float x) {
+#pragma unroll
+        for (int o = 8; o; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffffffffffULL, x, o));
+        return x;
+    };
+    const auto sum16 = [](float x) {
+#pragma unroll
+        for (int o = 8; o; o >>= 1) x += __shfl_xor_sync(0xffffffffffffffffULL, x, o);
+        return x;
+    };
+    F8 o[kChunks], m, l = zero;   // o[c][i]: head 8 hi + i, dim 16 c + id of the group
+#pragma unroll
+    for (int c = 0; c < kChunks; ++c) o[c] = zero;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) m[i] = -INFINITY;
+    Raw cur, next;
+    fetch(cur, key_at(0));
+    int ahead = key_at(16);
+    for (int t0 = 0; t0 < nk; t0 += 16) {
+        if (t0 + 16 < nk) {   // in flight while this tile computes
+            fetch(next, ahead);
+            ahead = key_at(t0 + 32);
+        }
+        F8 dot = zero;
+#pragma unroll
+        for (int c = 0; c < kChunks; ++c) {
+            const uint2 k = cur.k[c];
+            const U4 w{pack_bf16(widen(k.x & 0xffu), widen((k.x >> 8) & 0xffu)), pack_bf16(widen((k.x >> 16) & 0xffu), widen(k.x >> 24)),
+                       pack_bf16(widen(k.y & 0xffu), widen((k.y >> 8) & 0xffu)), pack_bf16(widen((k.y >> 16) & 0xffu), widen(k.y >> 24))};
+            dot = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa[c], __builtin_bit_cast(B8, w), dot);
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) ss[g][i][lane] = dot[i] *= cur.ks;
+#pragma unroll
+        for (int c = 0; c < kChunks; ++c) *reinterpret_cast<uint2*>(&sv[g][id][c * 16 + hi * 8]) = cur.v[c];
+        __syncthreads();
+        bool turn = false;
+        F8 a;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float other = ss[g ^ 1][i][lane];
+            const float s = cur.on && 8 * hi + i < heads ? (g ? other + dot[i] : dot[i] + other) * scale : -INFINITY;
+            const float mn = fmaxf(m[i], max16(s));
+            a[i] = m[i] == mn ? 1.f : m[i] == -INFINITY ? 0.f : expf(m[i] - mn);
+            const float p = s == -INFINITY ? 0.f : expf(s - mn);
+            l[i] = l[i] * a[i] + sum16(p);
+            turn |= a[i] != 1.f;
+            m[i] = mn;
+            sp[g][8 * hi + i][id] = (uint16_t) (pack_bf16(p * cur.vs, 0.f) & 0xffffu);
+        }
+        __syncthreads();   // the other wave has read ss; the turned rows are down
+        if (__any_sync(0xffffffffu, turn)) {
+#pragma unroll
+            for (int c = 0; c < kChunks; ++c)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) o[c][i] *= a[i];
+        }
+        const uint2 p0 = *reinterpret_cast<const uint2*>(&sp[g][id][8 * hi]), p1 = *reinterpret_cast<const uint2*>(&sp[g][id][8 * hi + 4]);
+        const B8 pa = __builtin_bit_cast(B8, (U4{p0.x, p0.y, p1.x, p1.y}));
+#pragma unroll
+        for (int c = 0; c < kChunks; ++c) {
+            float v[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) v[k] = widen(sv[g][8 * hi + k][16 * c + id]);
+            const U4 w{pack_bf16(v[0], v[1]), pack_bf16(v[2], v[3]), pack_bf16(v[4], v[5]), pack_bf16(v[6], v[7])};
+            o[c] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(pa, __builtin_bit_cast(B8, w), o[c]);
+        }
+        cur = next;
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int h = 8 * hi + i;
+        if (h >= heads) break;
+#pragma unroll
+        for (int c = 0; c < kChunks; ++c)
+            out[((size_t) r * heads + h) * kSdsaHeadDim + g * (kSdsaHeadDim / 2) + 16 * c + id] = o[c][i] / l[i];
+    }
+#endif
+}
+#endif
+
 // Grid (head, row), a thread a dim: the head's chunks merged in order.
 __global__ void __launch_bounds__(kSdsaHeadDim) merge_kernel(const int32_t* __restrict__ pos, int top_k, int chunks,
                                                              const Part* __restrict__ parts, const float* __restrict__ outs,
@@ -882,6 +1166,17 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
                       float scale, const SdsaCache& c, float* out, void* stream) {
     if (rows <= 0) return;
     if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend_rows: too many heads");
+#if defined(BASALT_ROCM)
+    if (c.fmt != KvFmt::Bf16) {
+        const hipStream_t st = (hipStream_t) stream;
+        if (c.fmt == KvFmt::Fp8)
+            attend_rows_wmma_kernel<KvFmt::Fp8><<<(unsigned) rows, 64, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv, kv_stride(c), out);
+        else
+            attend_rows_wmma_kernel<KvFmt::Int8><<<(unsigned) rows, 64, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv, kv_stride(c), out);
+        check("sdsa_attend_rows");
+        return;
+    }
+#endif
     attend_rows_kernel<<<(unsigned) rows, kAttnThreads, 0, (hipStream_t) stream>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv,
                                                                                     kv_stride(c), (int) c.fmt, out, 0);
     check("sdsa_attend_rows");

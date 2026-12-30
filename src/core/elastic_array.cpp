@@ -257,6 +257,31 @@ void ElasticArray::trim(uint64_t bytes, KvReservoir*) {
         unusable_ = true;
         return;
     }
+#if defined(BASALT_ROCM)
+    // HIP frees unmapped memory only with the range's reservation, and a page mapped again there may read stale: a partial
+    // trim keeps its pages, cleared; a whole one unmaps them all and renews the range.
+    if (!reservoir_ && !borrowed_) {
+        if (bytes > 0) {
+            uint64_t from = backed_;
+            for (const Extent& e : extents_)
+                if (e.off >= bytes) { from = e.off; break; }
+            bool idle = true;
+            if (from < backed_ && !clear_extent(base_ + from, backed_ - from, idle)) unusable_ = true;
+            return;
+        }
+        while (!extents_.empty()) {
+            const Extent& e = extents_.back();
+            if (!vmm::unmap(base_ + e.off, e.bytes, e.handle)) {
+                unusable_ = true;
+                return;
+            }
+            extents_.pop_back();
+        }
+        backed_ = 0;
+        if (!vmm::renew_range(base_, reserved_)) unusable_ = true;
+        return;
+    }
+#endif
     while (!extents_.empty() && extents_.back().off >= bytes) {
         const Extent& e = extents_.back();
         if (reservoir_ ? !vmm::unmap_only(base_ + e.off, e.bytes) : !vmm::unmap(base_ + e.off, e.bytes, e.handle)) {   // its record stays: the range is not reused

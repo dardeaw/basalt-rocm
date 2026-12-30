@@ -88,6 +88,7 @@ model::Result Session::set_history(const int32_t* tokens, int64_t n) {
 
 std::string Session::info_words() const {
     core::ExpertTier* t = m_.tier();
+    if (m_.experts()) m_.experts()->hold_copies();
     return core::tier_info_words({&t, 1}, m_.kv_fmt() == KvFmt::Fp8 ? "kv=fp8" : "kv=int8");
 }
 
@@ -99,6 +100,7 @@ Session::ExpertCounts Session::expert_counts() const {
 
 std::vector<Session::CardExperts> Session::experts_by_card() const {
     core::ExpertTier* const t = m_.tier();
+    if (m_.experts()) m_.experts()->hold_copies();
     return core::tier_cards({&t, 1});
 }
 
@@ -107,6 +109,7 @@ std::vector<Session::CardExperts> Session::experts_by_card() const {
 model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     std::string e;
     core::ExpertTier* t = m_.tier();
+    if (m_.experts()) m_.experts()->hold_copies();
     if (hipStreamSynchronize(stream_) != hipSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     if (!prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
     if (!m_.experts()->prompt_begin(stream_, e) || hipStreamSynchronize(stream_) != hipSuccess)

@@ -27,18 +27,29 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         }
         return forward(tokens, rows, pos0, 0, embeds ? w_.hn : nullptr, err);
     }
-    rows = std::min(rows, prompt_->chunk_rows());
+    // a pass of whole chunks and a last one; one short enough for windows is left to them
+    const int R = prompt_->chunk_rows();
+    rows = std::min(rows, prompt_->span_rows());
+    if (rows > R && rows % R != 0 && rows % R <= chunk_from()) rows -= rows % R;
+    const int parts = (rows + R - 1) / R;
+    const auto row0 = [&](int p) { return p * R; };
     Work& w = prompt_->work();
-    prompt_->stage(tokens, rows, pos0, stream_);
     prompt_->start(stream_);
     try {
-        if (embeds) {
-            hipMemcpyAsync(w.hn, embeds, (size_t) rows * E * 4, hipMemcpyHostToDevice, stream_);
-            replicate_streams(w.hn, rows, E, w.streams, stream_);
-        } else {
-            embed_streams(m_.embedding(), w.io, rows, E, w.streams, stream_);
+        for (int p = 0; p < parts; ++p) {
+            PromptPath::Part& part = prompt_->part(p);
+            part.rows = std::min(R, rows - row0(p));
+            part.keys = keys_of(pos0 + row0(p) + part.rows - 1);
+            prompt_->take(p, p + 1 < parts);
+            prompt_->stage(tokens ? tokens + row0(p) : nullptr, part.rows, pos0 + row0(p), stream_);
+            if (embeds) {
+                hipMemcpyAsync(w.hn, embeds + (size_t) row0(p) * E, (size_t) part.rows * E * 4, hipMemcpyHostToDevice, stream_);
+                replicate_streams(w.hn, part.rows, E, w.streams, stream_);
+            } else {
+                embed_streams(m_.embedding(), w.io, part.rows, E, w.streams, stream_);
+            }
         }
-        body(w, rows, 0, keys_of(pos0 + rows - 1), false);
+        body(w, prompt_->part(0).rows, 0, prompt_->part(0).keys, false, parts);
         if (m_.mtp()) {
             std::vector<int32_t> next((size_t) rows);
             for (int i = 0; i < rows; ++i) next[(size_t) i] = tokens ? tokens[i] : g_.img_token;
@@ -46,8 +57,13 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 hipMemcpyAsync(ds_.w.hn, h_last_, (size_t) E * 4, hipMemcpyDeviceToDevice, stream_);
                 if (!mtp_history(w_, pos0 - 1, 1, next.data(), ds_.w.hn, err)) return false;
             }
-            if (rows > 1 && !mtp_history(w, pos0, rows - 1, next.data() + 1, w.hn, err)) return false;
-            hipMemcpyAsync(h_last_, w.hn + (size_t) (rows - 1) * E, (size_t) E * 4, hipMemcpyDeviceToDevice, stream_);
+            for (int p = 0; p < parts; ++p) {   // every row whose next token is known: the pass's last is not
+                const PromptPath::Part& part = prompt_->part(p);
+                const int n = part.rows - (p + 1 == parts);
+                if (n > 0 && !mtp_history(w, pos0 + row0(p), n, next.data() + row0(p) + 1, part.hn, err)) return false;
+            }
+            const PromptPath::Part& last = prompt_->part(parts - 1);
+            hipMemcpyAsync(h_last_, last.hn + (size_t) (last.rows - 1) * E, (size_t) E * 4, hipMemcpyDeviceToDevice, stream_);
             mtp_next_ = pos0 + rows - 1;
         }
     } catch (const std::exception& e) {
@@ -69,7 +85,7 @@ int Session::chunk_from() const {
     return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
 }
 
-// A prompt piece: chunks of up to PromptPath::kMaxChunk rows (the path's buffers sized to the piece, or narrower when
+// A prompt piece: passes of up to PromptPath::kMaxSpan rows in chunks (the path's buffers sized to the piece, or narrower when
 // the card is short), a short tail in windows of kRows rows (each window's rows kept before the next one).
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (stale_ && r.pos > 0) return stale();
@@ -85,7 +101,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
-        int n = std::min(PromptPath::kMaxChunk, r.n_tokens - t0);
+        int n = std::min(PromptPath::kMaxSpan, r.n_tokens - t0);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
@@ -129,6 +145,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     // and maps again after it (idea from #3055 by fortun8te)
     std::string err;
     core::ExpertTier* tier = m_.tier();
+    if (m_.experts()) m_.experts()->hold_copies();
     const uint64_t room = enc.region_bytes();
     size_t free_b = 0, total_b = 0;
     hipMemGetInfo(&free_b, &total_b);
@@ -168,7 +185,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     const int E = g_.n_embd;
     bool windows = false;
     for (int t0 = 0; t0 < n_rows;) {
-        int n = std::min(PromptPath::kMaxChunk, n_rows - t0);
+        int n = std::min(PromptPath::kMaxSpan, n_rows - t0);
         if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(nullptr, rows + (size_t) t0 * E, n, pos + t0, windows, err))
             return {model::Status::Error, "mistral5: " + err};

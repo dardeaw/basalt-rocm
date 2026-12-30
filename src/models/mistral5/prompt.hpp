@@ -8,6 +8,10 @@
 // and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
 // buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
 // when the conversation decodes again (end).
+//
+// A longer read takes up to kMaxParts chunks through the blocks together, a block's chunks one after another before the
+// next block: a layer's experts are copied in once for all of them. A chunk keeps the rows that live from block to block
+// (Part), everything else is shared; the rows' values are those of the chunks read one by one.
 #pragma once
 
 #include "models/mistral5/model.hpp"
@@ -51,7 +55,16 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 
 class PromptPath {
 public:
+    /// What a chunk keeps from block to block: the Work's fields of the same names.
+    struct Part {
+        float *streams = nullptr, *upd = nullptr, *routed = nullptr, *hn = nullptr;
+        int32_t* io = nullptr;
+        int rows = 0;
+        int64_t keys = 0;   // the bound of the keys its rows attend to
+    };
     static constexpr int kMaxChunk = 16384;
+    static constexpr int kMaxParts = 4;
+    static constexpr int kMaxSpan = 32768;   // the rows of one pass through the blocks at most
     static constexpr int kMinChunk = 512;
 
     explicit PromptPath(Mistral5Model& m);
@@ -64,8 +77,12 @@ public:
     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
     /// On a memory shortage, restore the tier and set windows for the rest of this read.
     bool begin(hipStream_t st, int rows, bool& windows, std::string& err);
-    /// The rows a chunk of the open buffers takes.
+    /// The rows a chunk of the open buffers takes, and the chunks a pass takes.
     int chunk_rows() const { return rows_; }
+    int span_rows() const { return rows_ * (int) parts_.size(); }
+    Part& part(int p) { return parts_[(size_t) p]; }
+    /// The work's rows are part p's; `more`: the layers' staging waits for the parts after it.
+    void take(int p, bool more);
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(hipStream_t st, std::string& err);
     bool began() const { return began_; }
@@ -103,7 +120,7 @@ private:
     hipError_t alloc_all();
     bool restore_tier(hipStream_t st, std::string& err);
     void free_all();
-    uint64_t work_bytes(int R) const;
+    uint64_t work_bytes(int R, int parts) const;
 
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
@@ -114,6 +131,8 @@ private:
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
+    std::vector<Part> parts_;           // [0]: the work's own rows
+    bool more_ = false;                 // parts of this pass still read the layer's staging
     // the buffers of the products
     int32_t *bounds1_ = nullptr, *blk1_ = nullptr;   // {0, rows} and its GEMM blocks, for plan_rows_ rows
     int plan_rows_ = 0;

@@ -2,6 +2,7 @@
 // src/models/mistral5/experts.cpp - see experts.hpp.
 #include "models/mistral5/experts.hpp"
 
+#include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
@@ -25,6 +26,13 @@ namespace cpu = kernels::cpu;
 namespace {
 // The doorbell's thread spins this long after its last visit or window, then naps a step at a time until the next.
 constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
+// ROCm: a copy queue parked on a window's event adds ~20 us to every kernel of the window. The doorbell's thread issues the
+// promotions' copies instead: a layer's visit says the layers before it are merged. What no visit follows lands with settle.
+#if defined(BASALT_ROCM)
+constexpr bool kCopiesByBell = true;
+#else
+constexpr bool kCopiesByBell = false;
+#endif
 }  // namespace
 
 struct TierExperts::Impl {
@@ -46,6 +54,7 @@ struct TierExperts::Impl {
     std::vector<uint64_t> before;        // [pairs] the recency of a layer's distinct choices before their lookup
     std::vector<uint8_t> row_kept;       // [rows_cap] the pending window's rows its sessions kept (0 until they settle)
     std::vector<hipEvent_t> done_ev;    // [layer] behind the layer's merge
+    hipEvent_t end_ev = nullptr;        // behind the last window, its log's read-back included
     // mapped: the bell, the experts' inputs [rows_cap][width], the choices [pairs], the host's rows [pairs][width]
     MoeBell* bell = nullptr;
     MoeBell* bell_dev = nullptr;
@@ -68,6 +77,8 @@ struct TierExperts::Impl {
     std::atomic<uint32_t> wakes{0};
     std::mutex nap_mu;
     std::condition_variable nap_cv;
+    std::mutex copies_mu;                // the tier's queue, while copies_open
+    std::atomic<bool> copies_open{false};
     mutable std::mutex err_mu;
     std::string error;
 
@@ -83,6 +94,7 @@ struct TierExperts::Impl {
         }
         for (hipEvent_t e : done_ev)
             if (e) hipEventDestroy(e);
+        if (end_ev) hipEventDestroy(end_ev);
         if (seq) hipFree(seq);
         if (d_tab) hipFree(d_tab);
         if (d_log) hipFree(d_log);
@@ -158,6 +170,10 @@ struct TierExperts::Impl {
                 ring.store(0, std::memory_order_relaxed);
                 run((int) (w >> 8 & 0xffu), (int) (w >> 16), (w & 2u) != 0);
                 fin.store(visit, std::memory_order_release);
+                if (copies_open.load(std::memory_order_acquire) && (w & 2u) == 0) {
+                    std::lock_guard<std::mutex> lk(copies_mu);
+                    if (copies_open.load(std::memory_order_relaxed)) tier->issue_below((int) (w >> 8 & 0xffu));
+                }
                 busy = std::chrono::steady_clock::now();
                 continue;
             }
@@ -186,6 +202,13 @@ struct TierExperts::Impl {
             std::lock_guard<std::mutex> lk(nap_mu);
             nap_cv.notify_one();
         }
+    }
+
+    bool by_bell() const { return kCopiesByBell && !tier->peer(); }
+
+    void hold() {
+        std::lock_guard<std::mutex> lk(copies_mu);
+        copies_open.store(false, std::memory_order_relaxed);
     }
 
     size_t tab_n() const { return (size_t) n_layers * n_expert; }
@@ -227,6 +250,13 @@ struct TierExperts::Impl {
 
     // The copies the window before carried land and the tables take them.
     bool ready(hipStream_t stream, std::string& err) {
+        hold();
+        // settle issues the copies no visit followed: a window of a prompt's run may still read the slots they overwrite
+        if (by_bell())
+            if (const hipError_t ce = core::window_sync::host_sync(end_ev); ce != hipSuccess) {
+                err = std::string("mistral5: the window before: ") + hipGetErrorString(ce);
+                return false;
+            }
         tier->settle();
         return place(stream, err);
     }
@@ -311,11 +341,14 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         return nullptr;
     }
     p.done_ev.assign((size_t) p.n_layers, nullptr);
+    p.done_ev.push_back(nullptr);   // end_ev, made with them
     for (hipEvent_t& e : p.done_ev)
         if (hipEventCreateWithFlags(&e, hipEventDisableTiming) != hipSuccess) {
             err = "mistral5: cannot create the experts' events";
             return nullptr;
         }
+    p.end_ev = p.done_ev.back();
+    p.done_ev.pop_back();
     std::memset(p.h_tab, 0, 2 * tab_n * sizeof(unsigned long long));
     *p.bell = MoeBell{};
     tier.settle();
@@ -347,6 +380,12 @@ bool TierExperts::begin_window(hipStream_t stream, std::string& err) {
 
 void TierExperts::ring(int l, int rows, const float* x, const int32_t* ids, hipStream_t stream) {
     Impl& p = *impl_;
+#if defined(BASALT_ROCM)
+    // the ring writes the choice log itself: a copy of its own costs a launch a layer
+    moe_ring(ids, rows, p.k, tab(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream, false,
+             p.d_log + (size_t) l * p.pairs);
+    return;
+#endif
     moe_ring(ids, rows, p.k, tab(l), x, p.width, l, p.x_dev, p.ids_dev, p.bell_dev, p.seq, stream);
     if (const hipError_t ce = hipMemcpyAsync(p.d_log + (size_t) l * p.pairs, ids, (size_t) rows * p.k * sizeof(int32_t),
                                                hipMemcpyDeviceToDevice, stream);
@@ -371,6 +410,7 @@ void TierExperts::merge(int l, int rows, const int32_t* ids, float* out, hipStre
                         size_t warm_bytes) {
     Impl& p = *impl_;
     moe_merge(ids, rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes);
+    if (p.by_bell()) return;
     hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
     hipStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node
     if (const hipError_t ce = hipEventRecordWithFlags(p.done_ev[(size_t) l], stream,
@@ -384,8 +424,14 @@ void TierExperts::issue_copies() {
     if (!p.off) return;
     // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
     if (std::string err; !p.learn(err)) p.fail(err);
+    if (p.by_bell()) {
+        p.copies_open.store(true, std::memory_order_release);
+        return;
+    }
     for (int l = 0; l < p.n_layers; ++l) p.tier->issue_after(l, p.done_ev[(size_t) l]);
 }
+
+void TierExperts::hold_copies() { impl_->hold(); }
 
 void TierExperts::end_window(int rows, hipStream_t stream) {
     Impl& p = *impl_;
@@ -396,6 +442,8 @@ void TierExperts::end_window(int rows, hipStream_t stream) {
                                                hipMemcpyDeviceToHost, stream);
         ce != hipSuccess)
         p.fail(std::string("choice log read-back: ") + hipGetErrorString(ce));
+    if (const hipError_t ce = hipEventRecord(p.end_ev, stream); ce != hipSuccess)
+        p.fail(std::string("window event: ") + hipGetErrorString(ce));
 }
 
 void TierExperts::settle_rows(int row0, int kept) {

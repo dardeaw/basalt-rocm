@@ -8,11 +8,14 @@
 #define BASALT_CU_HOST_NUMA_VMM ((hipDeviceAttribute_t) 0x7fffffff)  // an attribute the driver refuses: reads as unsupported
 #endif
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "basalt/log.hpp"
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>
+#include <map>
+#include <mutex>
 #include <vector>
 
 namespace basalt::core::vmm {
@@ -85,6 +88,10 @@ uint64_t granularity() {
     const hipMemAllocationProp prop = device_prop(current_device());
     size_t g = 0;
     if (v.granularity(&g, &prop, hipMemAllocationGranularityRecommended) != hipSuccess) return 0;
+#if defined(BASALT_ROCM)
+    // HIP answers 4 KiB (ROCm 7.2, gfx1201): an array grown a granule at a time would make tens of thousands of mappings
+    g = std::max<size_t>(g, 2u << 20);
+#endif
     return (uint64_t) g;
 }
 
@@ -205,10 +212,129 @@ uint8_t* reserve(uint64_t bytes, uint64_t align) {
     return reinterpret_cast<uint8_t*>(va);
 }
 
+namespace {
+#if defined(BASALT_ROCM)
+std::mutex g_pieces_mu;
+
+// Shaders may keep translating an address through its old mapping after HIP's virtual memory calls changed it (ROCm 7.2,
+// gfx1201: wrong data in 3 of 20 remaps). An ordinary allocation's map and unmap flush the process's GPU TLB, those
+// calls' changes included; it is larger than what the runtime serves out of a pool of its own.
+void flush_tlb() {
+    void* p = nullptr;
+    if (hipMalloc(&p, 8u << 20) == hipSuccess) hipFree(p);
+    else (void) hipGetLastError();
+}
+std::map<uintptr_t, uint64_t> g_pieces;   // the reservations of reserve_pieces: start -> bytes
+
+// `bytes` of address space at exactly `va`.
+bool reserve_at(uint8_t* va, uint64_t bytes) {
+    const Fns& v = fns();
+    hipDeviceptr_t p = 0;
+    if (v.reserve(&p, (size_t) bytes, 0, reinterpret_cast<hipDeviceptr_t>(va), 0) != hipSuccess) return false;
+    if (reinterpret_cast<uint8_t*>(p) == va) return true;
+    v.address_free(p, (size_t) bytes);
+    return false;
+}
+
+// The bytes from `p` to the end of its piece, at most n (n outside every piece).
+size_t in_piece(const void* p, size_t n) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    const std::lock_guard<std::mutex> lk(g_pieces_mu);
+    auto it = g_pieces.upper_bound(a);
+    if (it == g_pieces.begin()) return n;
+    --it;
+    const uintptr_t end = it->first + it->second;
+    return a < end ? std::min<size_t>(n, (size_t) (end - a)) : n;
+}
+
+bool is_piece(const uint8_t* va, uint64_t bytes) {
+    const std::lock_guard<std::mutex> lk(g_pieces_mu);
+    const auto it = g_pieces.find(reinterpret_cast<uintptr_t>(va));
+    return it != g_pieces.end() && it->second == bytes;
+}
+#else
+size_t in_piece(const void*, size_t n) { return n; }
+#endif
+
+template <class F> hipError_t by_piece(void* dst, const void* src, size_t n, F one) {
+    for (size_t at = 0; at < n;) {
+        size_t k = in_piece((char*) dst + at, n - at);
+        if (src) k = in_piece((const char*) src + at, k);
+        if (const hipError_t e = one(at, k); e != hipSuccess) return e;
+        at += k;
+    }
+    return hipSuccess;
+}
+}  // namespace
+
+hipError_t copy_async(void* dst, const void* src, size_t n, hipMemcpyKind kind, hipStream_t stream) {
+    return by_piece(dst, src, n, [&](size_t at, size_t k) {
+        return hipMemcpyAsync((char*) dst + at, (const char*) src + at, k, kind, stream);
+    });
+}
+
+hipError_t copy(void* dst, const void* src, size_t n, hipMemcpyKind kind) {
+    return by_piece(dst, src, n, [&](size_t at, size_t k) { return device_copy((char*) dst + at, (const char*) src + at, k, kind); });
+}
+
+hipError_t set_async(void* dst, int value, size_t n, hipStream_t stream) {
+    return by_piece(dst, nullptr, n, [&](size_t at, size_t k) { return hipMemsetAsync((char*) dst + at, value, k, stream); });
+}
+
+uint8_t* reserve_pieces(uint64_t bytes, uint64_t piece) {
+#if defined(BASALT_ROCM)
+    if (piece == 0 || bytes == 0) return nullptr;
+    // one reservation finds the room; its pieces then take the same addresses (another thread's mapping may take one first)
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        uint8_t* va = reserve(bytes, granularity());
+        if (va == nullptr || !release_range(va, bytes)) return nullptr;
+        uint64_t at = 0;
+        while (at < bytes && reserve_at(va + at, std::min(piece, bytes - at))) at += std::min(piece, bytes - at);
+        if (at >= bytes) {
+            const std::lock_guard<std::mutex> lk(g_pieces_mu);
+            for (uint64_t o = 0; o < bytes; o += piece) g_pieces[reinterpret_cast<uintptr_t>(va + o)] = std::min(piece, bytes - o);
+            return va;
+        }
+        for (uint64_t o = 0; o < at; o += piece) release_range(va + o, std::min(piece, bytes - o));
+    }
+    return nullptr;
+#else
+    (void) piece;
+    return reserve(bytes);
+#endif
+}
+
+bool renew_range(uint8_t* va, uint64_t bytes) {
+#if defined(BASALT_ROCM)
+    const Fns& v = fns();
+    if (!v.ok || v.address_free(reinterpret_cast<hipDeviceptr_t>(va), (size_t) bytes) != hipSuccess) return false;
+    if (reserve_at(va, bytes)) return true;
+    basalt::log::error("basalt memory", "the address range of %llu B was lost as its memory was given back", (unsigned long long) bytes);
+    return false;
+#else
+    (void) va;
+    (void) bytes;
+    return true;
+#endif
+}
+
 bool release_range(uint8_t* va, uint64_t bytes) {
     if (va == nullptr || bytes == 0) return true;
     const Fns& v = fns();
     if (!v.ok) return false;
+#if defined(BASALT_ROCM)
+    std::vector<std::pair<uintptr_t, uint64_t>> own;
+    {
+        const std::lock_guard<std::mutex> lk(g_pieces_mu);
+        const uintptr_t a = reinterpret_cast<uintptr_t>(va);
+        for (auto it = g_pieces.lower_bound(a); it != g_pieces.end() && it->first < a + bytes; it = g_pieces.erase(it)) own.push_back(*it);
+    }
+    if (!own.empty()) {
+        bool ok = true;
+        for (const auto& [p, n] : own) ok = v.address_free(reinterpret_cast<hipDeviceptr_t>(reinterpret_cast<uint8_t*>(p)), (size_t) n) == hipSuccess && ok;
+        return ok;
+    }
+#endif
     const hipError_t r = v.address_free(reinterpret_cast<hipDeviceptr_t>(va), (size_t) bytes);
     if (r == hipSuccess) return true;
     basalt::log::error("basalt memory", "hipMemAddressFree failed: %s (%d) for %llu B",
@@ -245,8 +371,14 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
                           (unsigned long long) bytes);
         v.unmap(p, (size_t) bytes);
         v.release(h);
+#if defined(BASALT_ROCM)
+        (void) hipGetLastError();   // HIP keeps a driver call's failure for the next check of a launch, unlike CUDA
+#endif
         return 0;
     }
+#if defined(BASALT_ROCM)
+    flush_tlb();
+#endif
     return (unsigned long long) h;
 }
 
@@ -264,6 +396,13 @@ bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
         basalt::log::warn("basalt memory", "hipMemRelease failed: %s (%d) after unmapping %llu B", error_name(rr),
                           (int) rr, (unsigned long long) bytes);
     }
+#if defined(BASALT_ROCM)
+    if (is_piece(va, bytes) && !renew_range(va, bytes)) {
+        const std::lock_guard<std::mutex> lk(g_pieces_mu);
+        g_pieces.erase(reinterpret_cast<uintptr_t>(va));
+        return false;
+    }
+#endif
     return true;
 }
 
@@ -287,7 +426,12 @@ bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     access.location.type = hipMemLocationTypeDevice;
     access.location.id = current_device();
     access.flags = hipMemAccessFlagsProtReadWrite;
-    if (v.set_access(p, (size_t) bytes, &access, 1) == hipSuccess) return true;
+    if (v.set_access(p, (size_t) bytes, &access, 1) == hipSuccess) {
+#if defined(BASALT_ROCM)
+        flush_tlb();
+#endif
+        return true;
+    }
     v.unmap(p, (size_t) bytes);
     return false;
 }

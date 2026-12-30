@@ -13,6 +13,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "mx_mma.cuh"
+#include "gfx12_decode.cuh"
 
 #include <hip/hip_runtime.h>
 
@@ -373,6 +374,14 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* x = static_cast<const uint32_t*>(x_q8_1);
     const auto s = static_cast<hipStream_t>(stream);
+#if defined(BASALT_ROCM)
+    if constexpr (TY == 46) {
+        g12_mxfp8_mmvq(w, x, y, n_in, n_out, ncols, s);
+        if (const hipError_t e = hipGetLastError(); e != hipSuccess)
+            throw std::runtime_error(std::string("native MXFP8 MMVQ launch: ") + hipGetErrorString(e));
+        return;
+    }
+#endif
     if constexpr (TY == 46) {
         const int sms = device_sms(s);
         const int blocks = row_blocks * y_tiles;
@@ -523,8 +532,13 @@ void native_mxfp8_mmvq_rows(const void* weights, const void* x_q8_1, int n_in, c
                             int ncols, float* y, void* stream) {
     if (n_in <= 0 || n_in % 128 != 0 || cap <= 0 || cap % 16 != 0 || ncols <= 0)
         throw std::invalid_argument("native_mxfp8_mmvq_rows: n_in a multiple of 128, cap a multiple of 16");
+#if defined(BASALT_ROCM)
+    launch_pdl(g12_mxfp8_mmvq_rows_kernel, dim3((unsigned) (cap / 8), (unsigned) ncols), dim3(32), 0, (hipStream_t) stream,
+               (const uint8_t*) weights, (const uint32_t*) x_q8_1, n_in, list, count, cap, y);
+#else
     launch_pdl(mx_mmvq_rows_kernel, dim3((unsigned) (cap / 16), (unsigned) ncols), dim3(512), 0, (hipStream_t) stream,
                (const uint8_t*) weights, (const uint32_t*) x_q8_1, n_in, list, count, cap, y);
+#endif
 }
 
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {

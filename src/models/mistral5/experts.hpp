@@ -57,6 +57,8 @@ public:
     /// Once the window is launched: the window before's choices through the tier's lookups and promotions, then each
     /// layer's queued copies go out behind its event.
     void issue_copies();
+    /// The doorbell's thread issues no more of the pending copies: before the tier is touched outside a window's calls.
+    void hold_copies();
     /// At the window's end (before its sync): the choices' log to the host, for the next window's issue_copies.
     void end_window(int rows, hipStream_t stream);
     /// A session settled at a position: of the last window's rows, the `kept` from `row0` are tokens it kept. Only kept rows are learned (the tier's recency is a function of the accepted tokens, not of the window shapes);

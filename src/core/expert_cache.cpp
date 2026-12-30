@@ -210,7 +210,7 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
     const Segments sg = segments(want, seg_req_, tail_req_, g);
     seg_ = sg.seg;
     head_end_ = sg.head_end;
-    base_ = vmm::reserve(sg.total);
+    base_ = piecewise_ && seg_req_ > 0 ? vmm::reserve_pieces(sg.total, (uint64_t) sg.seg) : vmm::reserve(sg.total);
     if (base_ == nullptr) {
         err = "ExpertCache: cannot reserve the address range of the segmented expert cache";
         return false;
@@ -398,8 +398,8 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     }
     // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
     // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
-    const hipError_t me = zero_stream ? hipMemsetAsync(base_, 0, (size_t) want, (hipStream_t) zero_stream)
-                                       : hipMemset(base_, 0, (size_t) want);
+    const hipError_t me = piecewise_ || zero_stream ? vmm::set_async(base_, 0, (size_t) want, (hipStream_t) zero_stream)
+                                                     : hipMemset(base_, 0, (size_t) want);
     if (me != hipSuccess) {
         err = "ExpertCache: hipMemset of the slot arena failed";
         close();
@@ -544,7 +544,7 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
         err = "ExpertCache::fill_slot: the host blob is null";
         return false;
     }
-    const hipError_t e = hipMemcpyAsync(dst, host_blob, n, hipMemcpyHostToDevice,
+    const hipError_t e = vmm::copy_async(dst, host_blob, n, hipMemcpyHostToDevice,
                                           (hipStream_t) stream);
     if (e != hipSuccess) {
         err = std::string("ExpertCache::fill_slot: ") + hipGetErrorString(e);
@@ -565,7 +565,7 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
         err = "ExpertCache::fill_slot_blocking: the host blob is null";
         return false;
     }
-    const hipError_t e = basalt::core::device_copy(dst, host_blob, n, hipMemcpyHostToDevice);
+    const hipError_t e = vmm::copy(dst, host_blob, n, hipMemcpyHostToDevice);
     if (e != hipSuccess) {
         err = std::string("ExpertCache::fill_slot_blocking: ") + hipGetErrorString(e);
         return false;
@@ -582,7 +582,7 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
                              : "ExpertCache::fill_slot_queued: the host blob is null";
         return false;
     }
-    const hipError_t e = hipMemcpyAsync(dst, host_blob, n, hipMemcpyHostToDevice, (hipStream_t) 0);
+    const hipError_t e = vmm::copy_async(dst, host_blob, n, hipMemcpyHostToDevice, (hipStream_t) 0);
     if (e != hipSuccess) {
         err = std::string("ExpertCache::fill_slot_queued: ") + hipGetErrorString(e);
         return false;
@@ -611,7 +611,7 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
     // has happened is not a check.  It also synchronises the fills queued before it, which is what makes the
     // comparison meaningful.
     std::vector<uint8_t> got((size_t) nb);
-    const hipError_t e = basalt::core::device_copy(got.data(), src, (size_t) nb, hipMemcpyDeviceToHost);
+    const hipError_t e = vmm::copy(got.data(), src, (size_t) nb, hipMemcpyDeviceToHost);
     if (e != hipSuccess) {
         err = std::string("ExpertCache::verify_slot: ") + hipGetErrorString(e);
         return false;

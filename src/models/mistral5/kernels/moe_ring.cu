@@ -27,7 +27,8 @@ constexpr int kWarmBlocks = 64;   // a merge's L2-warming blocks
 __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* __restrict__ ids, int rows, int k,
                                                                 const unsigned long long* __restrict__ tab,
                                                                 const float* __restrict__ x, int width, int layer, float* x_m,
-                                                                int32_t* ids_m, MoeBell* bell, uint32_t* seq, uint32_t mode) {
+                                                                int32_t* ids_m, MoeBell* bell, uint32_t* seq, uint32_t mode,
+                                                                int32_t* log) {
     namespace bk = basalt::kernels;
     __shared__ uint32_t off_rows[kBatchCap / 32], any, stopped;
     const int n = rows * k;
@@ -36,6 +37,7 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += kRingThreads) {
         const int e = ids[i];
+        if (log) log[i] = e;
         if (e >= 0 && !tab[e]) {
             atomicOr(&off_rows[i / k / 32], 1u << (i / k % 32));
             any = 1;
@@ -92,12 +94,12 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
 }  // namespace
 
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
-              float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only) {
+              float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only, int32_t* log) {
     if (rows <= 0) return;
     if (rows > kBatchCap || rows * k > 16 * kBatchCap || layer < 0 || layer > 0xff)
         throw std::runtime_error("mistral5 moe_ring: rows, pairs or layer");
     moe_ring_kernel<<<1, kRingThreads, 0, (hipStream_t) stream>>>(ids, rows, k, tab, x, width, layer, x_m, ids_m, bell, seq,
-                                                                   peer_only ? 3u : 1u);
+                                                                   peer_only ? 3u : 1u, log);
     check("moe_ring");
 }
 

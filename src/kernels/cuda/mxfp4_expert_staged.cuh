@@ -9,6 +9,7 @@
 
 #include "mxfp4_cpasync.cuh"
 #include "iq_kernels_quant.cuh"
+#include "gfx12_decode.cuh"
 
 namespace basalt::kernels {
 namespace {

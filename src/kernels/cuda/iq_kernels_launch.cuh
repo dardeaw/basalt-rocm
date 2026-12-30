@@ -248,6 +248,13 @@ void launch_gu(dim3 grid, hipStream_t s, const unsigned long long* grp_ptr, cons
             native_gu_multi_kernel<39, false, 128><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             return;
         }
+#if defined(BASALT_ROCM)
+        if (!g_old_kernels && mxfp4_gu_staged_usable(L)) {
+            g12_mxfp4_expert_kernel<24, false><<<dim3((unsigned) (2 * L.n_ff / 16), grid.y), 32, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_tok, reinterpret_cast<const uint8_t*>(X), L, gate, up);
+            return;
+        }
+#endif
         if (allow_mma && !g_old_kernels && mxfp4_gu_staged_usable(L)) {
             const dim3 g4((unsigned) ((2 * L.n_ff + 31) / 32), grid.y);
             native_gu_staged_kernel<<<g4, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
@@ -325,6 +332,13 @@ void launch_down(dim3 grid, hipStream_t s, const unsigned long long* grp_ptr, co
             else native_down_multi_kernel<39, false, 128><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             return;
         }
+#if defined(BASALT_ROCM)
+        if (mxfp4_down_staged_usable(L) && L.n_embd % 16 == 0) {
+            g12_mxfp4_expert_kernel<kStNff / 32, true><<<dim3((unsigned) (L.n_embd / 16), grid.y), 32, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_dst, reinterpret_cast<const uint8_t*>(hq), L, nullptr, out);
+            return;
+        }
+#endif
         if (mxfp4_down_staged_usable(L)) {
             if (dep) launch_dependent(native_down_staged_kernel<true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             else native_down_staged_kernel<false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);

@@ -1,6 +1,7 @@
 #include "hip/hip_runtime.h"
 // src/core/expert_tier_lookup.cpp - the routed-expert tiers' work of a token: the landing of the copies in flight, the
 // lookup of a layer's picks, the CPU rows, and the claims, fetches and promotions of copies.
+#include "basalt/core/vmm.hpp"
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -527,7 +528,7 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, hipStream_t stre
     const auto pieces = [&](uint8_t* to, const uint8_t* from, uint64_t len, hipMemcpyKind kind) {
         const uint64_t piece = whole ? len : core::policy::kPieceBytes;
         for (uint64_t off = 0; off < len; off += piece)
-            hipMemcpyAsync(to + off, from + off, std::min(piece, len - off), kind, stream);
+            vmm::copy_async(to + off, from + off, std::min(piece, len - off), kind, stream);
     };
     if (home) {   // the home's bytes first: the stream keeps the order
         place = spare_[(size_t) layer];
@@ -598,8 +599,10 @@ void ExpertTier::issue(int layer, int pieces) {
     // the pieces in do not wait for them, nor they for the copies in.
     const auto out = [&](Queued& q) {   // the home q replaces, out to RAM, and the event behind it
         if (!q.home_to || q.home_off >= q.home_bytes) return;
-        hipMemcpyAsync(q.home_to + q.home_off, q.dst + q.home_off, q.home_bytes - q.home_off, hipMemcpyDeviceToHost, out_stream_);
-        hipMemsetAsync(q.dst + q.home_off, 0, 4, out_stream_);   // out already; the pieces in overwrite it
+        vmm::copy_async(q.home_to + q.home_off, q.dst + q.home_off, q.home_bytes - q.home_off, hipMemcpyDeviceToHost, out_stream_);
+#if !defined(BASALT_ROCM)   // a fill runs as a shader there, on a compute queue beside the window's: it slows every launch
+        vmm::set_async(q.dst + q.home_off, 0, 4, out_stream_);   // out already; the pieces in overwrite it
+#endif
         q.home_off = q.home_bytes;
         hipEventRecord(out_events_[(size_t) q.p.event], out_stream_);
     };
@@ -615,8 +618,10 @@ void ExpertTier::issue(int layer, int pieces) {
         const uint64_t left = q.bytes - q.off;
         const int n = (int) std::min<uint64_t>((left + P - 1) / P, (uint64_t) budget);
         const uint64_t len = std::min<uint64_t>((uint64_t) n * P, left);
-        if (q.off == 0) hipMemsetAsync(q.dst, 0, 4, copy_stream_);   // the copy overwrites it
-        hipMemcpyAsync(q.dst + q.off, q.src + q.off, len, hipMemcpyHostToDevice, copy_stream_);
+#if !defined(BASALT_ROCM)
+        if (q.off == 0) vmm::set_async(q.dst, 0, 4, copy_stream_);   // the copy overwrites it
+#endif
+        vmm::copy_async(q.dst + q.off, q.src + q.off, len, hipMemcpyHostToDevice, copy_stream_);
         q.off += len;
         if (q.off >= q.bytes) {
             hipEventRecord(events_[(size_t) q.p.event], copy_stream_);
@@ -653,6 +658,17 @@ void ExpertTier::issue_after(int layer, hipEvent_t ev) {
     if (far) issue_peer(layer, 0);
     if (!main) return;
     issue(layer, 0);
+}
+
+void ExpertTier::issue_below(int layer) {
+    gap_marked_ = false;
+    for (;;) {
+        int next = -1;
+        for (const Queued& q : queue_)
+            if (q.p.layer < layer) { next = q.p.layer; break; }
+        if (next < 0) return;
+        issue(next, 0);   // the layer's copies whole: they leave the queue
+    }
 }
 
 void ExpertTier::pump(int layer, int pieces) {
@@ -782,7 +798,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
                     waited_scratch = true;
                 }
                 uint8_t* dst = fetch_scratch_ + (size_t) bank * (size_t) fetch_scratch_bank_bytes_ + (size_t) scratch_off;
-                hipMemcpyAsync(dst, lk.host[i], e_bytes, hipMemcpyHostToDevice, fetch_stream_);
+                vmm::copy_async(dst, lk.host[i], e_bytes, hipMemcpyHostToDevice, fetch_stream_);
                 scratch_off += aligned;
                 lk.dev[i] = dst;
                 lk.host[i] = nullptr;

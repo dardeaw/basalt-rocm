@@ -577,7 +577,17 @@ void test_sdsa(KvFmt fmt) {
         std::vector<double> ow(o.begin(), o.end());
         const double werr = rel_err(o2, ow, 1.0);
         std::printf("sdsa_attend_rows %s: max rel err %.2e, against the chunked kernel %.2e\n", tag, rerr, werr);
+#if defined(BASALT_ROCM)
+        // the ROCm kernel weighs 16 keys at a time, the chunked one 32: past 16 keys the weights round to BF16 against another
+        // running maximum, so the two are within their own errors of each other; a row of at most 16 keys agrees closely
+        const size_t one_row = (size_t) heads * D;   // row 0: qpos[0] + 1 keys
+        const double serr = rel_err(std::vector<float>(o2.begin(), o2.begin() + one_row), std::vector<double>(ow.begin(), ow.begin() + one_row), 1.0);
+        std::printf("sdsa_attend_rows %s: %d keys against the chunked kernel %.2e\n", tag, qpos[0] + 1, serr);
+        expect(qpos[0] < 16 && serr < 1e-5, "sdsa_attend_rows of a short row");
+        expect(rerr <= aerr * 1.05 + 1e-6 && werr <= aerr + rerr, "sdsa_attend_rows");
+#else
         expect(rerr <= aerr * 1.05 + 1e-6 && werr < 1e-5, "sdsa_attend_rows");
+#endif
     }
 
     // the indexer: keys and queries prepared, scores against FP64 over the stored codes, the top-k of those scores

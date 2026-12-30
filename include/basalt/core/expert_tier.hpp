@@ -316,6 +316,9 @@ public:
     /// a model whose windows read the places from tables of their own, which keep the experts where they were until
     /// the copies land, issues them behind the layer's experts in the next window and lands them (settle) after it.
     void issue_after(int layer, hipEvent_t ev);
+    /// issue_after for the layers below `layer`, by a caller that knows the window is past them: no stream waits on an
+    /// event (a queue parked on one slows every kernel launched beside it on ROCm). Single card only.
+    void issue_below(int layer);
     static constexpr int kAllPieces = 1 << 20;
     /// Starts the bus copy of the pinned misses of `lk` beyond the CPU's half (core::policy::bus_count) into the VRAM tier; those
     /// experts get a device blob in `lk`, marked `fetched`, so the GPU computes them while the CPU does the rest. With a

@@ -4,9 +4,11 @@
 #include "basalt/kernels/pdl.hpp"
 
 #include <hip/hip_runtime.h>
+#include <initializer_list>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace basalt::kernels {
 namespace {
@@ -66,6 +68,93 @@ __device__ __forceinline__ float mmvf_warp_scatter(float (&a)[P]) {
     }
     return a[0];
 }
+
+#if defined(BASALT_ROCM)
+typedef uint32_t MmvU4 __attribute__((ext_vector_type(4), aligned(4)));
+typedef float MmvF4 __attribute__((ext_vector_type(4), aligned(4)));
+
+// One or two matrices of BF16 rows by up to 4 activations on RDNA4: a block takes 4 rows of w[0] (its first n0 rows) or w[1],
+// an activation a lane, 8 weights a lane from each 256, G of a row's 256-weight pieces in flight together. An activation a lane
+// keeps the code short: every launch fetches it from VRAM once the weights before it went through L2.
+struct G12Mmv {
+    const float* x;
+    int64_t ldx;
+    const uint16_t* w[2];
+    float* y[2];
+    int64_t ldy[2];
+    int n0, n_in, n_tok;
+};
+
+// ONE: a single activation, its 32 pieces of 8 weights on one wave; else 4 activations by 8 pieces on each of 4 waves. The
+// pieces' sums add in one order in both, so an activation alone has the bits it has beside others.
+template <bool ONE, int G>
+__global__ void __launch_bounds__(ONE ? 32 : 128) g12_bf16_mmv_kernel(const G12Mmv a) {
+    constexpr int R = 4;
+    __shared__ float part[4][4 * R];
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, k = ONE ? 0 : lane & 3, q = ONE ? lane : wave * 8 + (lane >> 2);
+    const int m = (int) blockIdx.x * R >= a.n0, r0 = (int) blockIdx.x * R - (m ? a.n0 : 0);
+    const float* xk = a.x + (size_t) min(k, a.n_tok - 1) * a.ldx + 8 * q;
+    const uint16_t* w0 = a.w[m] + (size_t) r0 * a.n_in + 8 * q;
+    float* y = a.y[m] + r0;
+    float acc[R] = {};
+    for (int s = 0; s < a.n_in / 256; s += G) {
+        MmvU4 wv[G][R];
+        MmvF4 xv[G][2];
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const size_t at = (size_t) (s + g) * 256;
+#pragma unroll
+            for (int r = 0; r < R; ++r) wv[g][r] = *(const __attribute__((address_space(1))) MmvU4*) (w0 + (size_t) r * a.n_in + at);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) xv[g][h] = *(const __attribute__((address_space(1))) MmvF4*) (xk + at + 4 * h);
+        }
+#pragma unroll
+        for (int g = 0; g < G; ++g)
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    acc[r] = __fmaf_rn(f32_from_bf16((uint16_t) (wv[g][r][i >> 1] >> (16 * (i & 1)))), xv[g][i >> 2][i & 3], acc[r]);
+    }
+    if constexpr (ONE) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int o : {4, 2, 1, 8, 16}) acc[r] += __shfl_xor_sync(0xffffffffffffffffULL, acc[r], o);
+            if (lane == 0) y[r] = acc[r];
+        }
+    } else {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int o = 16; o >= 4; o >>= 1) acc[r] += __shfl_xor_sync(0xffffffffffffffffULL, acc[r], o);
+            if (lane < 4) part[wave][4 * r + k] = acc[r];
+        }
+        __syncthreads();
+        const int i = threadIdx.x;
+        if (i < 4 * R && (i & 3) < a.n_tok)
+            y[(size_t) (i & 3) * a.ldy[m] + (i >> 2)] = (part[0][i] + part[1][i]) + (part[2][i] + part[3][i]);
+    }
+}
+
+// False: a shape the kernel does not take. n1 0: one matrix.
+bool g12_bf16_mmv(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t ldy0, int64_t n0, const uint16_t* w1, float* y1,
+                  int64_t ldy1, int64_t n1, int64_t n_in, int n_tok, hipStream_t st) {
+    if (n_tok < 1 || n_tok > 4 || n_in % 256 != 0 || n0 % 4 != 0 || n1 % 4 != 0) return false;
+    const G12Mmv a{x, ldx, {w0, w1}, {y0, y1}, {ldy0, ldy1}, (int) n0, (int) n_in, n_tok};
+    const dim3 grid((unsigned) ((n0 + n1) / 4));
+    const auto go = [&](auto g) {
+        if (n_tok == 1) launch_pdl(g12_bf16_mmv_kernel<true, decltype(g)::value>, grid, dim3(32), 0, st, a);
+        else launch_pdl(g12_bf16_mmv_kernel<false, decltype(g)::value>, grid, dim3(128), 0, st, a);
+    };
+    if (n_in / 256 % 3 == 0) go(std::integral_constant<int, 3>{});
+    else if (n_in / 256 % 2 == 0) go(std::integral_constant<int, 2>{});
+    else go(std::integral_constant<int, 1>{});
+    const hipError_t e = hipGetLastError();
+    if (e != hipSuccess) throw std::runtime_error(std::string("g12_bf16_mmv launch: ") + hipGetErrorString(e));
+    return true;
+}
+#endif
 
 template <int BLOCK_SIZE>
 __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
@@ -489,6 +578,9 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_multi: even n_in/ldx, aligned pointers");
     const hipStream_t st = (hipStream_t) stream;
+#if defined(BASALT_ROCM)
+    if (g12_bf16_mmv(x, ldx, w, y, ldy, n_out, nullptr, nullptr, 0, 0, n_in, n_tok, st)) return;
+#endif
     // a window wider than one tile: tiles of 8 tokens side by side, two or four weight rows a block (each activation
     // row read once per block)
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
@@ -540,6 +632,9 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         (reinterpret_cast<uintptr_t>(y) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     const hipStream_t st = (hipStream_t) stream;
+#if defined(BASALT_ROCM)
+    if (g12_bf16_mmv(x, n_in, w, y, n_out, n_out, nullptr, nullptr, 0, 0, n_in, 1, st)) return;
+#endif
 #define MMVF_CASE(N) case N: \
     launch_pdl(bf16_f32_mmvf_kernel<N>, dim3((unsigned) n_out), dim3(N), 0, st, x, w, y, (int) n_in); break
     switch (mmvf_block_size(n_in)) {
@@ -580,6 +675,9 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
         (reinterpret_cast<uintptr_t>(w0) & 3u) != 0 || (reinterpret_cast<uintptr_t>(w1) & 3u) != 0)
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_pair: even n_in/ldx, aligned pointers, rows in both");
     const hipStream_t st = (hipStream_t) stream;
+#if defined(BASALT_ROCM)
+    if (g12_bf16_mmv(x, ldx, w0, y0, ldy0, n0, w1, y1, ldy1, n1, n_in, n_tok, st)) return;
+#endif
     const int n_out = (int) (n0 + n1);
 #ifdef BASALT_VOLTA
     // basalt-volta: a window of up to four tokens at n_in = 2048 (the router and the QSA indexer): every load in flight

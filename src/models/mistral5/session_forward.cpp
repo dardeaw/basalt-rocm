@@ -248,6 +248,12 @@ void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows,
         prompt_->route(x, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw, w.lat, stream_);
         prompt_->latent(w.lat, rows, stream_);
         prompt_->experts(mw.layer, w.ids, rows, w.ex_rows, stream_);
+#if defined(BASALT_ROCM)
+    } else if (rows <= 4) {   // the router's rows and the latent projection's over the same inputs in one launch
+        bk::bf16_gemv_fp32_mmvf_pair(x, E, mw.router.w, w.rlog, g_.n_expert, g_.n_expert, mw.lat_down.w, w.lat, LT, LT, E, rows, stream_);
+        bk::router_select(w.rlog, mw.bias, rows, ra, w.ids, w.rw, stream_);
+        decode_experts(w, mw, rows, ring);
+#endif
     } else {
         bk::router_bf16(x, mw.router.w, mw.bias, rows, ra, w.rlog, w.ids, w.rw, stream_);
         bf16(mw.lat_down.w, LT, E, x, rows, w.lat, LT);
@@ -306,8 +312,8 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
 // state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
-// for a product also leave their q8_1 codes in w.xq.
-void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
+// for a product also leave their q8_1 codes in w.xq. A prompt pass takes its chunks through a block one after another.
+void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int parts) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
@@ -322,7 +328,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
         pend = {};
     };
     const auto& blocks = m_.blocks();
-    for (size_t bi = 0; bi < blocks.size(); ++bi) {
+    const auto block = [&](size_t bi) {
         const BlockWeights& b = blocks[bi];
         if (b.b.kind == Kind::Mlp) {
             step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
@@ -334,7 +340,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
                 mx8(w, b.down, w.ffh, rows, w.upd, false);
             }
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
-            continue;
+            return;
         }
         if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
@@ -357,7 +363,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
-        if (b.moe.layer < 0) continue;
+        if (b.moe.layer < 0) return;
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
         shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
         if (fork) hipStreamWaitEvent(stream_, join_ev_, 0);
@@ -365,8 +371,21 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
         const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
         moe_finish(w, b.moe, rows, true, w.routed, warm);
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
-    }
-    step({m_.readout(), m_.output_norm(), w.hn, nullptr}, {}, 1);
+    };
+    Write pends[PromptPath::kMaxParts];
+    const auto of_part = [&](int p, auto&& run) {
+        if (parts > 1) {
+            prompt_->take(p, p + 1 < parts);
+            rows = prompt_->part(p).rows, keys = prompt_->part(p).keys;
+            pos = w.io + w.R;
+        }
+        pend = pends[p];
+        run();
+        pends[p] = pend;
+    };
+    for (size_t bi = 0; bi < blocks.size(); ++bi)
+        for (int p = 0; p < parts; ++p) of_part(p, [&] { block(bi); });
+    for (int p = 0; p < parts; ++p) of_part(p, [&] { step({m_.readout(), m_.output_norm(), w.hn, nullptr}, {}, 1); });
     if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         for (const Seg& sg : segs_)
             hipMemcpyAsync(sg.s->tap_, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, hipMemcpyDeviceToDevice, stream_);
@@ -375,7 +394,9 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window) {
     }
     if (window) hipMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, hipMemcpyDeviceToDevice, stream_);
     if (head > 0) mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
+#if !defined(BASALT_ROCM)   // the head leaves w.hn as it is: the copy above is enough
     if (window) hipMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, hipMemcpyDeviceToDevice, stream_);
+#endif
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, hipStream_t st, std::string& err) {

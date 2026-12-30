@@ -99,7 +99,8 @@ void lay_own(Own& o, const Geometry& g, A&& a) {
     o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
     o.rec_in = f((int64_t) ng * kRows * cc), o.rec_conv = f((int64_t) ng * kRows * cc), o.rec_ab = f((int64_t) ng * kRows * ab);
     o.logits = f((int64_t) kRows * g.n_vocab);
-    o.tap = f(kRows * E), o.h_last = f(E);
+    float* const h = f((kRows + 1) * E);
+    o.h_last = h, o.tap = h + E;   // the row before the window right before the window's
     o.pick = (int32_t*) a(4 * 32);
 }
 
@@ -402,14 +403,10 @@ bool Session::settle(int64_t pos, std::string& err) {
     m_.experts()->settle_rows(win_row0_, n);
     const GdpShape& gs = g_.gdp;
     const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
-    const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
     if (n == win_rows_) {
         hipMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, hipMemcpyDeviceToDevice, stream_);
     } else {
-        for (const BlockWeights& b : m_.blocks())
-            if (b.b.kind == Kind::Gdp)
-                gdp_scan(rec_conv_ + (size_t) b.state * kRows * cc, rec_ab_ + (size_t) b.state * kRows * abw, abw,
-                         gs_ + (size_t) b.state * sf, gs_ + (size_t) b.state * sf, n, gs, nullptr, stream_);
+        gdp_scan_layers(rec_conv_, (int64_t) kRows * cc, rec_ab_, (int64_t) kRows * abw, abw, gs_, g_.gdp_layers(), n, gs, stream_);
     }
     gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
     if (m_.mtp()) {
@@ -418,14 +415,8 @@ bool Session::settle(int64_t pos, std::string& err) {
         if (from < to) {
             std::vector<int32_t> next;
             for (int64_t i = from; i < to; ++i) next.push_back(win_tok_[(size_t) (i + 1 - win_pos_)]);
-            const float* h = tap_ + (size_t) (from - win_pos_) * g_.n_embd;
-            if (from == win_pos_ - 1) {   // the row before the window first: its state is h_last_
-                hipMemcpyAsync(ds_.w.hn, h_last_, (size_t) g_.n_embd * 4, hipMemcpyDeviceToDevice, stream_);
-                if (!mtp_history(w_, from, 1, next.data(), ds_.w.hn, err)) return false;
-                if (to - from > 1 && !mtp_history(w_, from + 1, (int) (to - from - 1), next.data() + 1, tap_, err)) return false;
-            } else if (!mtp_history(w_, from, (int) (to - from), next.data(), h, err)) {
-                return false;
-            }
+            const float* h = h_last_ + (from - win_pos_ + 1) * g_.n_embd;   // the row before the window, then the window's (tap_)
+            if (!mtp_history(w_, from, (int) (to - from), next.data(), h, err)) return false;
         }
         hipMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, hipMemcpyDeviceToDevice, stream_);
         mtp_next_ = to;

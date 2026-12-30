@@ -148,6 +148,9 @@ public:
     /// residency entry in the tail, so a new admission never takes an unmapped slot and a lookup misses until a grow
     /// maps the tail again; the caller still removes those experts from its own host table, and after the grow's
     /// refill names each refilled expert again (`restore`).
+    /// The segments of a set_segment_bytes arena are given back and taken again (vmm::reserve_pieces): copies into the slots
+    /// go through vmm::copy_async.
+    void set_piecewise(bool on) { piecewise_ = on; }
     void set_segment_bytes(int64_t seg_bytes) { seg_req_ = seg_bytes > 0 ? seg_bytes : 0; }
     /// **THE ELASTIC TAIL.**  With `tail_bytes` set before `open`/`open_sized` (and no segment size), the arena is
     /// segmented too: large segments up to the last `tail_bytes`, then segments of the driver's granularity, so the
@@ -262,6 +265,7 @@ private:
     uint8_t* base_ = nullptr;
     int64_t live_slots_ = 0;   // slots() - all of them unless shrunk
     int64_t seg_req_ = 0;   // the segment size asked for (0: one hipMalloc)
+    bool piecewise_ = false;
     int64_t seg_ = 0;   // the segment size used (a multiple of the driver's granularity)
     uint64_t reserved_ = 0;   // the reserved address range's size
     std::vector<unsigned long long> segs_;   // each segment's physical handle (0: unmapped)

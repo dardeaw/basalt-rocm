@@ -21,6 +21,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/router.hpp"
 
 #include "basalt/kernels/pdl.hpp"
@@ -504,6 +505,12 @@ void router(const float* x, const float* gate, const float* bias, int n_tokens, 
 }
 
 void router_logits_bf16(const float* x, const uint16_t* gate, int n_tokens, const RouterArgs& a, float* logits, void* stream) {
+#if defined(BASALT_ROCM)
+    if (n_tokens >= 1 && n_tokens <= 4 && a.n_embd % 256 == 0 && a.n_expert % 32 == 0 && a.n_expert <= kMaxExpert) {   // a decode window
+        bf16_gemv_fp32_mmvf_multi(x, a.n_embd, gate, logits, a.n_expert, a.n_embd, a.n_expert, n_tokens, stream);
+        return;
+    }
+#endif
     router_logits_impl(x, gate, n_tokens, a, logits, stream);
 }
 

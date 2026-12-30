@@ -66,6 +66,7 @@ PromptPath::~PromptPath() {
 
 bool PromptPath::open_bounce(std::string& err) {
     core::ExpertTier* tier = m_.tier();
+    if (m_.experts()) m_.experts()->hold_copies();
     if (!tier || tier->peers().empty() || tier->peer_homes() <= 0) return true;
     const auto& peers = tier->peers();
     bounce_.st.assign(peers.size(), nullptr);
@@ -117,7 +118,7 @@ bool PromptPath::init(std::string& err) {
 }
 
 // The bytes of the buffers alloc_all takes (the staging apart).
-uint64_t PromptPath::work_bytes(int rows) const {
+uint64_t PromptPath::work_bytes(int rows, int parts) const {
     const Geometry& g = m_.geo();
     const int64_t R = rows, P = R * g.n_used, F = g.n_ff_exp, LT = g.n_latent;
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);   // mx8's widest input
@@ -129,7 +130,14 @@ uint64_t PromptPath::work_bytes(int rows) const {
     sum += mx::act_bytes(R, LT);
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
+    sum += (uint64_t) (parts - 1) * ((uint64_t) R * ((kStreams + 3) * g.n_embd + 2) * 4 + 5 * 256);
     return sum + 32 * kMiB;   // the allocations' granules
+}
+
+void PromptPath::take(int p, bool more) {
+    const Part& s = parts_[(size_t) p];
+    w_->streams = s.streams, w_->upd = s.upd, w_->routed = s.routed, w_->hn = s.hn, w_->io = s.io;
+    more_ = more;
 }
 
 hipError_t PromptPath::alloc_all() {
@@ -152,6 +160,13 @@ hipError_t PromptPath::alloc_all() {
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     xb_ = (uint16_t*) a((size_t) R * g.n_embd * 2);
     blas_ws_ = a(kBlasWorkspace);
+    parts_[0] = Part{w_->streams, w_->upd, w_->routed, w_->hn, w_->io};
+    for (size_t p = 1; p < parts_.size(); ++p) {
+        const size_t row = (size_t) R * g.n_embd * 4;
+        Part& s = parts_[p];
+        s.streams = (float*) a(row * kStreams), s.upd = (float*) a(row), s.routed = (float*) a(row), s.hn = (float*) a(row);
+        s.io = (int32_t*) a((size_t) 2 * R * 4);
+    }
     if (!ok) {
         const hipError_t status = hipGetLastError();
         return status == hipSuccess ? hipErrorUnknown : status;
@@ -173,12 +188,15 @@ void PromptPath::free_all() {
 bool PromptPath::begin(hipStream_t st, int rows, bool& windows, std::string& err) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
-    const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
-    if (began_ && rows_ >= want) return true;
+    const int span = std::min(std::max(rows, 1), kMaxSpan);
+    const int want = std::min(fit_, (span + kMinChunk - 1) / kMinChunk * kMinChunk);
+    const auto parts = [&](int r) { return (size_t) std::min(kMaxParts, (span + r - 1) / r); };
+    if (began_ && rows_ >= want && parts_.size() >= parts(rows_)) return true;
     if (began_ && !end(st, err)) return false;
     rows_ = want;
     const Geometry& g = m_.geo();
     core::ExpertTier* tier = m_.tier();
+    if (m_.experts()) m_.experts()->hold_copies();
     const int NE = g.n_expert, NL = g.n_moe;
     const uint64_t slot = m_.stage_slot();
     if (hipStreamSynchronize(st) != hipSuccess || !m_.experts()->prompt_begin(st, err) || hipStreamSynchronize(st) != hipSuccess) {
@@ -203,7 +221,8 @@ bool PromptPath::begin(hipStream_t st, int rows, bool& windows, std::string& err
         return most;
     };
     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
-    uint64_t own = work_bytes(rows_) + kMargin;
+    parts_.assign(parts(rows_), {});
+    uint64_t own = work_bytes(rows_, (int) parts_.size()) + kMargin;
     int most = most_off();
     for (int round = 0;; ++round) {
         const uint64_t need = own + 2 * (uint64_t) most * slot;   // above the tier's floor
@@ -222,7 +241,8 @@ bool PromptPath::begin(hipStream_t st, int rows, bool& windows, std::string& err
             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
             basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for wider)", rows_,
                               (unsigned long long) (short_b >> 20));
-            own = work_bytes(rows_) + kMargin;
+            parts_.assign(parts(rows_), {});
+            own = work_bytes(rows_, (int) parts_.size()) + kMargin;
             round = -1;
             continue;
         }
@@ -297,6 +317,7 @@ bool PromptPath::end(hipStream_t st, std::string& err) {
 
 bool PromptPath::restore_tier(hipStream_t st, std::string& err) {
     core::ExpertTier* tier = m_.tier();
+    if (m_.experts()) m_.experts()->hold_copies();
     if (!tier->reclaim(err, true)) return false;
     tier->grow();
     if (!m_.experts()->prompt_begin(st, err)) return false;
@@ -411,6 +432,9 @@ void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* 
 // y [rows][ld_y] (+)= xb_ [rows][K] . w^T on the BF16 tensor cores, FP32 accumulation.
 void PromptPath::gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
                          hipStream_t st) {
+#if defined(BASALT_ROCM)
+    if (bf16_gemm(w, (int) n_out, (int) K, xb_, rows, y, ld_y, accumulate, st)) return;
+#endif
     const hipblasHandle_t h = (hipblasHandle_t) blas_;
     hipblasSetStream(h, st);
     hipblasSetWorkspace(h, blas_ws_, kBlasWorkspace);
@@ -487,7 +511,7 @@ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, hipStr
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
                     (int64_t) rows * g.n_used, out, st);
-    if (staging_) {   // the buffer is free for the layer after the next
+    if (staging_ && !more_) {   // the buffer is free for the layer after the next
         hipEventRecord(done_[l & 1], st);
         if (l + 2 < g.n_moe) issue(l + 2);
     }

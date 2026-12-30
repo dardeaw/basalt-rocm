@@ -48,7 +48,7 @@ bool ExpertTier::bulk_place(int layer, int e) {
     busy_[(size_t) slot] = 1;
     stamp_[(size_t) layer * n_expert_ + e] = tick_;
     uint8_t* dst = const_cast<uint8_t*>(slot_ptr(slot));
-    if (const hipError_t ce = hipMemcpyAsync(dst, blob_of(layer, e), bytes, hipMemcpyHostToDevice, copy_stream_);
+    if (const hipError_t ce = vmm::copy_async(dst, blob_of(layer, e), bytes, hipMemcpyHostToDevice, copy_stream_);
         ce != hipSuccess) {
         basalt::log::error(s_.area.c_str(), "tier bulk copy: %s", hipGetErrorString(ce));
         bulk_submit_failed_ = true;
@@ -89,7 +89,7 @@ bool ExpertTier::finish_bulk() {
             busy_[(size_t) b.slot] = 0;
             // Empty slots within an arena retained after a failed copy must again contain finite zero padding.
             if (!ext_zero_pending_ || b.slot < nb) {
-                if (const hipError_t zero = hipMemsetAsync(const_cast<uint8_t*>(slot_ptr(b.slot)), 0,
+                if (const hipError_t zero = vmm::set_async(const_cast<uint8_t*>(slot_ptr(b.slot)), 0,
                         (size_t) slot_cap(b.layer, b.slot), copy_stream_); zero != hipSuccess) {
                     basalt::log::error(s_.area.c_str(), "tier restore rollback zero: %s", hipGetErrorString(zero));
                     tier_failed_ = true;
@@ -279,6 +279,7 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
     slot_bytes.reserve((size_t) nb);
     for (int32_t s : order)
         slot_bytes.push_back((int64_t) (any_tiered ? base_cap_[(size_t) s] : s_.layers[(size_t) layer_of[(size_t) s]].blob_bytes));
+    cache_.set_piecewise(seg);
     cache_.set_segment_bytes(seg ? (int64_t) s_.lend_segment : 0);
     if (!cache_.open_sized(slot_bytes, n_layers_, n_expert_, err)) {
         phys_.clear();
@@ -338,7 +339,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
                 while (owner_[(size_t) d] >= 0 && hot[(size_t) owner_[(size_t) d]]) ++d;
                 const int e = owner_[(size_t) src];
                 if (owner_[(size_t) d] >= 0) res_[base + owner_[(size_t) d]] = -1;
-                hipMemcpyAsync(const_cast<uint8_t*>(slot_ptr((int32_t) d)), slot_ptr(src), blob_bytes_at(l, e),
+                vmm::copy_async(const_cast<uint8_t*>(slot_ptr((int32_t) d)), slot_ptr(src), blob_bytes_at(l, e),
                                 hipMemcpyDeviceToDevice, copy_stream_);
                 owner_[(size_t) d] = e;
                 res_[base + e] = (int32_t) d;
@@ -390,7 +391,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
             auto move_slot = [&](int32_t src, int32_t dst) {
                 const int e = owner_[(size_t) src];
                 if (owner_[(size_t) dst] >= 0) res_[base + owner_[(size_t) dst]] = -1;
-                hipMemcpyAsync(const_cast<uint8_t*>(slot_ptr(dst)), slot_ptr(src), blob_bytes_at(l, e),
+                vmm::copy_async(const_cast<uint8_t*>(slot_ptr(dst)), slot_ptr(src), blob_bytes_at(l, e),
                                 hipMemcpyDeviceToDevice, copy_stream_);
                 owner_[(size_t) dst] = e;
                 res_[base + e] = dst;

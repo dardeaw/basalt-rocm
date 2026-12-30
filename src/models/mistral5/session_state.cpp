@@ -40,6 +40,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     // the card short of room: the tier's grown slots close, then it lends part of its copies, then all of them; what the
     // cells leave it takes back (a prompt's lend stays until the prompt ends)
     core::ExpertTier* const tier = m_.tier();
+    if (m_.experts()) m_.experts()->hold_copies();
     bool lent = false;
     for (int attempt = 0;; ++attempt) {
         bool short_pool = false;
@@ -87,6 +88,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
 // The tier's copies back where the card has room for them (they refill), its tables rebuilt.
 bool Session::take_back(std::string& err) {
     core::ExpertTier* const tier = m_.tier();
+    if (m_.experts()) m_.experts()->hold_copies();
     std::string r;
     if (!tier->reclaim(r, true))
         basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", r.c_str());

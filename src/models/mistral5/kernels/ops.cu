@@ -18,6 +18,8 @@
 
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -454,6 +456,16 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* 
     scan_rows<N>(conv, ab, ld_ab, state, state_out, rows, heads, out);
 }
 
+// A window's kept rows into every layer's state (blockIdx.y), in place.
+template <int N>
+__global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_layers_kernel(const float* __restrict__ conv, int64_t conv_stride,
+                                                                          const float* __restrict__ ab, int64_t ab_stride, int64_t ld_ab,
+                                                                          float* state, int rows, int heads) {
+    bk::pdl_wait();
+    float* st = state + (size_t) blockIdx.y * heads * kGdpV * kGdpK;
+    scan_rows<N>(conv + (size_t) blockIdx.y * conv_stride, ab + (size_t) blockIdx.y * ab_stride, ld_ab, st, st, rows, heads, nullptr);
+}
+
 // A batch window's segments (blockIdx.y), each its rows on its own session's records and state as its own window's.
 template <int N>
 __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_segs_kernel(int64_t ld_ab, int heads, float* __restrict__ out,
@@ -678,6 +690,119 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
         *reinterpret_cast<float4*>(orow + (c * 8 + part) * 4) = make_float4(s[4 * c], s[4 * c + 1], s[4 * c + 2], s[4 * c + 3]);
 }
 
+#if defined(BASALT_ROCM)
+// ROCm (RDNA4): the same recurrence, a lane a value row: a lane holds its state row whole (kGdpK registers), so no dot is
+// summed over lanes and nothing is staged. The head's q and k's lie 16 values across a lane row, and each multiply-add
+// broadcasts one of them itself (DPP row_share). Scalar loads would share them too, but the scalar registers hold so few
+// that a row's loads go one after another, each waited on.
+// a += x[lane L of the lane row] * s
+template <int L>
+__device__ __forceinline__ void fmac_share(float& a, float x, float s) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    // as an instruction: from builtins the broadcasts come out as moves of their own, and spill
+    asm("v_fmac_f32_dpp %0, %1, %2 row_share:%3 row_mask:0xf bank_mask:0xf" : "+v"(a) : "v"(x), "v"(s), "n"(L));
+#endif
+}
+template <class F, int... I>
+__device__ __forceinline__ void each_lane(std::integer_sequence<int, I...>, F f) {
+    (f(std::integral_constant<int, I>{}), ...);
+}
+
+template <int N>
+__global__ void __launch_bounds__(kGdpV) gdp_scan_lanes_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
+                                                               int64_t ld_ab, const float* __restrict__ state,
+                                                               float* __restrict__ state_out, int rows, int heads,
+                                                               float* __restrict__ out) {
+    typedef float F16 __attribute__((ext_vector_type(16)));
+    typedef const __attribute__((address_space(4))) float* Uniform;
+    typedef const __attribute__((address_space(4))) F16* Uniform16;
+    constexpr int kAhead = 8, kChunks = kGdpK / 16;   // rows prefetched to the cache, 16 values a chunk
+    static_assert(1 + N + N * (N - 1) / 2 + N <= kScanRec && kGdpK % 16 == 0, "a row's record and cache lines");
+    const std::make_integer_sequence<int, 16> lanes;
+    const int v = threadIdx.x, h = blockIdx.x, l16 = v & 15;
+    const int qc = heads * kGdpK, kc = heads * N * kGdpK;
+    const size_t cols = (size_t) qc + kc + (size_t) heads * N * kGdpV;
+    const float* srow = state + ((size_t) h * kGdpV + v) * kGdpK;
+    float* orow = state_out + ((size_t) h * kGdpV + v) * kGdpK;
+    float s[kGdpK];
+#pragma unroll
+    for (int i = 0; i < kGdpK; i += 4) {
+        const float4 x = *reinterpret_cast<const float4*>(srow + i);
+        s[i] = x.x, s[i + 1] = x.y, s[i + 2] = x.z, s[i + 3] = x.w;
+    }
+    const float qscale = 1.0f / sqrtf((float) kGdpK);
+    const float* q0 = conv + (size_t) h * kGdpK;
+    const float* k0 = conv + qc + (size_t) h * N * kGdpK;
+    const float* v0 = conv + qc + kc + (size_t) h * N * kGdpV + v;
+    const float* a0 = ab + (size_t) heads * (1 + N) + (size_t) h * kScanRec;
+    float kv[N + 1][kChunks], val[N];   // the row's k's then q, and this lane's v's
+    const auto load = [&](int r) {      // a row past the last: the last's again
+        const size_t at = (size_t) min(r, rows - 1) * cols;
+#pragma unroll
+        for (int c = 0; c < kChunks; ++c) {
+#pragma unroll
+            for (int j = 0; j < N; ++j) kv[j][c] = k0[at + j * kGdpK + 16 * c + l16];
+            kv[N][c] = q0[at + 16 * c + l16];
+        }
+#pragma unroll
+        for (int j = 0; j < N; ++j) val[j] = v0[at + (size_t) j * kGdpV];
+    };
+    const auto fetch = [&](int r) {
+        if (r >= rows) return;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        __builtin_amdgcn_s_prefetch_data((Uniform) (uintptr_t) (q0 + (size_t) r * cols), kGdpK / 16 - 1);
+        __builtin_amdgcn_s_prefetch_data((Uniform) (uintptr_t) (k0 + (size_t) r * cols), N * kGdpK / 16 - 1);
+#endif
+    };
+    load(0);
+#pragma unroll
+    for (int r = 1; r < kAhead; ++r) fetch(r);
+    for (int r = 0; r < rows; ++r) {
+        const F16 sc = *(Uniform16) (uintptr_t) (a0 + (size_t) r * ld_ab);
+        float x[N + 1], y[N + 1];   // the even and the odd values' sums
+#pragma unroll
+        for (int j = 0; j <= N; ++j) x[j] = y[j] = 0.f;
+#pragma unroll
+        for (int c = 0; c < kChunks; ++c)
+            each_lane(lanes, [&](auto at) {
+                constexpr int i = decltype(at)::value;
+#pragma unroll
+                for (int j = 0; j <= N; ++j) fmac_share<i>(i & 1 ? y[j] : x[j], kv[j][c], s[16 * c + i]);
+            });
+#pragma unroll
+        for (int j = 0; j <= N; ++j) x[j] += y[j];
+        const float decay = sc[0];
+        float d[N];
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+            float sk = decay * x[j];
+#pragma unroll
+            for (int i = 0; i < j; ++i) sk += d[i] * sc[1 + N + i * (2 * N - i - 1) / 2 + (j - i - 1)];
+            d[j] = sc[1 + j] * (val[j] - sk);
+        }
+        float o = decay * x[N];
+#pragma unroll
+        for (int j = 0; j < N; ++j) o += d[j] * sc[1 + N + N * (N - 1) / 2 + j];
+        if (out) out[((size_t) r * heads + h) * kGdpV + v] = o * qscale;
+#pragma unroll
+        for (int c = 0; c < kChunks; ++c) {
+#pragma unroll
+            for (int i = 0; i < 16; ++i) s[16 * c + i] *= decay;
+#pragma unroll
+            for (int j = 0; j < N; ++j)
+                each_lane(lanes, [&](auto at) {
+                    constexpr int i = decltype(at)::value;
+                    fmac_share<i>(s[16 * c + i], kv[j][c], d[j]);
+                });
+        }
+        fetch(r + kAhead);
+        load(r + 1);
+    }
+#pragma unroll
+    for (int i = 0; i < kGdpK; i += 4) *reinterpret_cast<float4*>(orow + i) = make_float4(s[i], s[i + 1], s[i + 2], s[i + 3]);
+}
+#endif
+
 // A warp per (row, head): kGdpV values, 2 a lane.
 __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* __restrict__ gate, int64_t ld,
                                      const float* __restrict__ w, float eps, int heads, float* __restrict__ y,
@@ -711,7 +836,97 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
 
 unsigned elems_grid(int64_t n) { return (unsigned) std::min<int64_t>((n + 255) / 256, 65535); }
 
+#if defined(BASALT_ROCM)
+// y = x . w^T on RDNA4's BF16 matrix units, FP32 sums: a block 128 rows x 128 outputs, 64 K a stage through shared memory (8
+// values of 16 neighbouring rows side by side, a lane its own row's: no two lanes of a read on one bank), the next
+// stage's reads in flight while a stage computes. Waves: 2 (64 rows) x 4 (32 outputs).
+constexpr int kGemmBlock = 128, kGemmStage = 64, kGemmChunks = kGemmStage / 8;
+__global__ void __launch_bounds__(256) bf16_gemm_kernel(const uint16_t* __restrict__ w, const uint16_t* __restrict__ x, int n_out,
+                                                        int K, int rows, float* __restrict__ y, int64_t ld_y, bool accumulate) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    using F8 = float __attribute__((ext_vector_type(8)));
+    using B8 = __bf16 __attribute__((ext_vector_type(8)));
+    typedef __bf16 B8L __attribute__((ext_vector_type(8), aligned(16)));
+    constexpr int kReads = kGemmBlock * kGemmChunks / 256;
+    __shared__ __align__(16) uint4 xs[kGemmChunks * kGemmBlock];
+    __shared__ __align__(16) uint4 ws[kGemmChunks * kGemmBlock];
+    const int col0 = blockIdx.x * kGemmBlock, row0 = blockIdx.y * kGemmBlock, tid = threadIdx.x;
+    const int lane = tid & 31, id = lane & 15, hi = lane >> 4, warp = tid >> 5, wm = (warp >> 2) * 64, wn = (warp & 3) * 32;
+    const int nr = min(kGemmBlock, rows - row0), nc = min(kGemmBlock, n_out - col0);
+    const int mts = min(4, (nr - wm + 15) >> 4);
+    // chunk c of row r, turned by 4 rows a chunk so that a row's chunks are written to different banks
+    const auto at = [](int c, int r) { return c * kGemmBlock + (r & ~15) + ((r + 4 * c) & 15); };
+    struct Stage {
+        uint4 x[kReads], w[kReads];
+    };
+    const auto read = [&](Stage& s, int k0) {
+#pragma unroll
+        for (int j = 0; j < kReads; ++j) {
+            const int i = tid + 256 * j, r = i / kGemmChunks, c = i % kGemmChunks;
+            s.x[j] = s.w[j] = make_uint4(0u, 0u, 0u, 0u);
+            if (r < nr) s.x[j] = *reinterpret_cast<const uint4*>(x + (size_t) (row0 + r) * K + k0 + 8 * c);
+            if (r < nc) s.w[j] = *reinterpret_cast<const uint4*>(w + (size_t) (col0 + r) * K + k0 + 8 * c);
+        }
+    };
+    F8 acc[4][2];
+#pragma unroll
+    for (int m = 0; m < 4; ++m) acc[m][0] = acc[m][1] = F8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    Stage next;
+    read(next, 0);
+    for (int k0 = 0; k0 < K; k0 += kGemmStage) {
+#pragma unroll
+        for (int j = 0; j < kReads; ++j) {
+            const int i = tid + 256 * j, a = at(i % kGemmChunks, i / kGemmChunks);
+            xs[a] = next.x[j], ws[a] = next.w[j];
+        }
+        __syncthreads();
+        if (k0 + kGemmStage < K) read(next, k0 + kGemmStage);
+#pragma unroll
+        for (int ks = 0; ks < kGemmStage / 16; ++ks) {
+            asm volatile("" ::: "memory");   // every step's loads ahead of the first product do not fit the registers
+            const int c = 2 * ks + hi, t = c * kGemmBlock + ((id + 4 * c) & 15);
+            const B8 b0 = *reinterpret_cast<const B8L*>(&ws[wn + t]), b1 = *reinterpret_cast<const B8L*>(&ws[wn + 16 + t]);
+#pragma unroll
+            for (int m = 0; m < 4; ++m) {
+                if (m >= mts) break;
+                const B8 a = *reinterpret_cast<const B8L*>(&xs[wm + 16 * m + t]);
+                acc[m][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b0, acc[m][0]);
+                acc[m][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b1, acc[m][1]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int m = 0; m < 4; ++m)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = wm + 16 * m + 8 * hi + i;
+            if (r >= nr) continue;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int c = wn + 16 * j + id;
+                if (c >= nc) continue;
+                float* d = y + (size_t) (row0 + r) * ld_y + col0 + c;
+                *d = accumulate ? *d + acc[m][j][i] : acc[m][j][i];
+            }
+        }
+#endif
+}
+#endif
+
 }  // namespace
+
+#if defined(BASALT_ROCM)
+bool bf16_gemm(const uint16_t* w, int n_out, int K, const uint16_t* x, int rows, float* y, int64_t ld_y, bool accumulate,
+               void* stream) {
+    if (K <= 0 || K % kGemmStage != 0) return false;
+    if (rows <= 0 || n_out <= 0) return true;
+    const dim3 grid((unsigned) (n_out + kGemmBlock - 1) / kGemmBlock, (unsigned) (rows + kGemmBlock - 1) / kGemmBlock);
+    bf16_gemm_kernel<<<grid, 256, 0, (hipStream_t) stream>>>(w, x, n_out, K, rows, y, ld_y, accumulate);
+    check("bf16_gemm");
+    return true;
+}
+#endif
 
 void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int width, float* streams, void* stream) {
     if (rows <= 0) return;
@@ -876,6 +1091,21 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
     check("gdp_scan");
 }
 
+void gdp_scan_layers(const float* conv, int64_t conv_stride, const float* ab, int64_t ab_stride, int64_t ld_ab, float* state,
+                     int layers, int rows, const GdpShape& s, void* stream) {
+    if (rows <= 0 || layers <= 0) return;
+    const dim3 grid((unsigned) ((s.heads * kGdpV + kScanWarps - 1) / kScanWarps), (unsigned) layers), blk(kScanWarps * 32);
+    const hipStream_t st = (hipStream_t) stream;
+    switch (s.n) {
+    case 1: bk::launch_pdl(gdp_scan_layers_kernel<1>, grid, blk, 0, st, conv, conv_stride, ab, ab_stride, ld_ab, state, rows, s.heads); break;
+    case 2: bk::launch_pdl(gdp_scan_layers_kernel<2>, grid, blk, 0, st, conv, conv_stride, ab, ab_stride, ld_ab, state, rows, s.heads); break;
+    case 3: bk::launch_pdl(gdp_scan_layers_kernel<3>, grid, blk, 0, st, conv, conv_stride, ab, ab_stride, ld_ab, state, rows, s.heads); break;
+    case 4: bk::launch_pdl(gdp_scan_layers_kernel<4>, grid, blk, 0, st, conv, conv_stride, ab, ab_stride, ld_ab, state, rows, s.heads); break;
+    default: throw std::runtime_error("mistral5 gdp_scan_layers: 1 to 4 Householder steps");
+    }
+    check("gdp_scan_layers");
+}
+
 void gdp_gram(const float* conv, float* ab, int64_t ld_ab, int rows, const GdpShape& s, void* stream) {
     if (rows <= 0) return;
     const dim3 grid((unsigned) ((s.heads + 7) / 8), (unsigned) rows), blk(256);
@@ -893,8 +1123,21 @@ void gdp_gram(const float* conv, float* ab, int64_t ld_ab, int rows, const GdpSh
 void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
                      const GdpShape& s, float* out, void* stream) {
     if (rows <= 0) return;
-    const dim3 grid((unsigned) (s.heads * (kGdpV / kScanBlkRows)));
     const hipStream_t st = (hipStream_t) stream;
+#if defined(BASALT_ROCM)
+    const auto go = [&](auto n) {
+        bk::launch_pdl(gdp_scan_lanes_kernel<decltype(n)::value>, dim3((unsigned) s.heads), dim3(kGdpV), 0, st, conv, ab, ld_ab, state,
+                       state_out, rows, s.heads, out);
+    };
+    switch (s.n) {
+    case 1: go(std::integral_constant<int, 1>{}); break;
+    case 2: go(std::integral_constant<int, 2>{}); break;
+    case 3: go(std::integral_constant<int, 3>{}); break;
+    case 4: go(std::integral_constant<int, 4>{}); break;
+    default: throw std::runtime_error("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
+    }
+#else
+    const dim3 grid((unsigned) (s.heads * (kGdpV / kScanBlkRows)));
     const auto go = [&](auto kernel, int n) {
         const size_t smem = (size_t) kScanStages * (kGdpK * (1 + n) + kScanRec + n * kScanBlkRows) * sizeof(float) + 2 * kScanStages * 8;
         bk::launch_pdl(kernel, grid, dim3((kScanBlkWarps + 1) * 32), smem, st, conv, ab, ld_ab, state, state_out, rows, s.heads, out);
@@ -906,6 +1149,7 @@ void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const fl
     case 4: go(gdp_scan_prompt_kernel<4>, 4); break;
     default: throw std::runtime_error("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
     }
+#endif
     check("gdp_scan_prompt");
 }
 

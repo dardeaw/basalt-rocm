@@ -80,9 +80,11 @@ struct MoeBell {
 constexpr int kMoePairs = kRows * 16;   ///< a session window's (row, slot) pairs at most (a batch window's: rows x 16)
 /// `rows` at most kBatchCap, rows * k at most 16 * kBatchCap. When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
 /// experts' inputs x[r] of the rows with such a pair to x_m (width floats each, mapped), then the ticket and the ring.
+/// `log`: the choices are copied there too (device), whether or not one is off the card.
 /// `peer_only`: the ring asks for the second card's pairs alone (a drafter's layer, whose table marks only those).
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
-              float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only = false);
+              float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only = false,
+              int32_t* log = nullptr);
 /// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`. With
 /// `warm`, while some pair waits on the host, more blocks pull `warm_bytes` from `warm` into L2 (the next weights to read).
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
@@ -128,6 +130,16 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
 /// ab as gdp_prep leaves them.
 void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
               const GdpShape& s, float* out, void* stream);
+/// gdp_scan of the same `rows` in `layers` layers in one launch, their states in place [layers][heads][kGdpV][kGdpK]: layer
+/// l's conv and ab start l strides on.
+void gdp_scan_layers(const float* conv, int64_t conv_stride, const float* ab, int64_t ab_stride, int64_t ld_ab, float* state,
+                     int layers, int rows, const GdpShape& s, void* stream);
+#if defined(BASALT_ROCM)
+/// y [rows][ld_y] (+)= x [rows][K] . w [n_out][K]^T, BF16 (as uint16_t) in, FP32 sums, on RDNA4's matrix units. False, and
+/// nothing launched, when K is no multiple of 64.
+bool bf16_gemm(const uint16_t* w, int n_out, int K, const uint16_t* x, int rows, float* y, int64_t ld_y, bool accumulate,
+               void* stream);
+#endif
 /// A prompt slice's records for gdp_scan_prompt: per row and head the decay, the betas, the inner products k_i . k_j (i < j,
 /// pair order (0,1), (0,2) .. (n-2,n-1)) and k_j . q of the rows gdp_prep left in `conv`, in 16 floats at
 /// ab + r * ld_ab + heads * (1 + n) + h * rec_n (ld_ab at least heads * (1 + n + rec_n), a multiple of 4).

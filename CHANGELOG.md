@@ -4,6 +4,39 @@ All notable ROCm/HIP (`gfx1200`/`gfx1201`) port milestones, performance optimiza
 
 ## Unreleased — ROCm / RDNA4 (`gfx1201`) Performance Port
 
+### Mistral 5 Nano (`Mistral-5-Nano-Preview-MXFP4.basalt`, RX 9070 16 GiB at 220 W, ROCm 7.2.4)
+
+`basalt-bench --fixtures data/bench/mistral5 --seed 1 -p 4096,8192,16384,32768 -t conv,struct,prose`, one run:
+
+| test | tok/s | accept % |
+|---|---:|---:|
+| pp4096 | 2089 | - |
+| pp8192 | 3550 | - |
+| pp16384 | 3870 | - |
+| pp32768 | 3817 | - |
+| tg conv | 94 | 49.4 |
+| tg struct | 156 | 83.8 |
+| tg prose | 90 | 39.8 |
+
+The same build varies between runs: pp16384 3870 to 4143, conv 87 to 98, prose 85 to 95 (the adaptive draft length follows measured times).
+
+Kept:
+- **Prefill**: MXFP8 products on GFX12 FP8 WMMA with 512-thread blocks; attention over the selected keys and the indexer's scores on WMMA; several prompt chunks through a layer per expert upload; the DeltaProduct scan on DPP lanes.
+- **`idx_topk`**: a wave takes a run of the keys and holds up to 16384 of them in registers after one read (2048 rows x 16384 keys: 483 to 337 us).
+- **Decode**: MXFP8/MXFP4 rows through native GFX12 decode; BF16 rows as one lane per activation; the router's and the latent projection's rows in one launch; the 32 DeltaProduct layers' commit scan in one launch; the MoE ring writes the choice log itself.
+- **Expert cache**: segments reserved as separate address ranges, renewed on unmap, with a TLB flush after a map (HIP leaves stale translations); copies split at the segment bounds.
+- **`e4m3` WMMA**, the indexer's scores: corrected, `mistral5_kernels_parity` passes.
+- **Images**: `serve --vision dynamic` answers questions on one and on two pictures with drafting on; two pictures with no token between them are now accepted.
+- **`tools/rocm/build_rocm.sh`**: passes ROCm's `clang++` (CMake refuses the `hipcc` wrapper) and stages `data/`, `tools/`, `serve/`, `docs/` and the Python project files, without which a new stage did not configure.
+- A failed `hipMemSetAccess` no longer leaves its error for the next launch check.
+
+Tried and reverted:
+- MXFP8 decode kernel with one token per lane, and one with a single shared loop body: no faster, and slower (verify 22.0 ms).
+- LRU and decayed-count expert residency (simulated on traces): 23 to 25% misses against 19 to 27%, for twice the copies.
+- HIP graph segment, batch and queue settings: no gain.
+
+Known: `serve` on the 35B pack fails (`mtp: spilling the working K/V failed`; before these changes it did not load). The command line engine runs it: 128 tokens at 161.6 tok/s.
+
 ### Verified Baseline → Final (`Agent-Venus-35BA3B-NVFP4.basalt`, RX 9070 16 GiB, ROCm 7.2.4)
 - **16K PP**: `5,037.0` → **`6,767.5 tok/s`** (`+34.4%`, incl. MTP `4,821` → `6,382.9 tok/s`)
 - **32K PP**: `4,935.3` → **`6,772.8 tok/s`** (`+37.2%`, incl. MTP `6,431.0 tok/s`)

@@ -47,6 +47,18 @@ void free_host(uint8_t* ptr, uint64_t mapped);
 /// default); null on failure.
 uint8_t* reserve(uint64_t bytes, uint64_t align = 0);
 bool release_range(uint8_t* va, uint64_t bytes);
+/// `reserve`, for an arena whose pieces of `piece` bytes are given back and mapped again while the rest stays. HIP frees
+/// unmapped physical memory only with its address reservation, so on ROCm each piece is a reservation of its own at
+/// adjacent addresses, and `unmap` renews the piece's. A runtime copy or fill that may cross pieces goes through
+/// `copy_async` / `copy` / `set_async` below. On CUDA this is `reserve`.
+uint8_t* reserve_pieces(uint64_t bytes, uint64_t piece);
+/// ROCm: gives a wholly unmapped range's physical memory back by renewing its reservation at the same address. False when
+/// the address was lost: the range must not be used again. On CUDA unmapping already did it.
+bool renew_range(uint8_t* va, uint64_t bytes);
+/// hipMemcpyAsync / hipMemcpy / hipMemsetAsync, split where a side crosses pieces of `reserve_pieces`.
+hipError_t copy_async(void* dst, const void* src, size_t n, hipMemcpyKind kind, hipStream_t stream);
+hipError_t copy(void* dst, const void* src, size_t n, hipMemcpyKind kind);
+hipError_t set_async(void* dst, int value, size_t n, hipStream_t stream);
 /// Backs `[va, va + bytes)` with a new physical allocation on the current device, readable and writable by it.
 /// Returns the handle (0 on failure). `out_of_memory`, when given, is set when the failure was the device lacking the
 /// memory and nothing was allocated or mapped; any other failure may leave the range in an unknown state.
