@@ -6,22 +6,26 @@ All notable ROCm/HIP (`gfx1200`/`gfx1201`) port milestones, performance optimiza
 
 ### Mistral 5 Nano (`Mistral-5-Nano-Preview-MXFP4.basalt`, RX 9070 16 GiB at 220 W, ROCm 7.2.4)
 
-`basalt-bench --fixtures data/bench/mistral5 --seed 1 -p 4096,8192,16384,32768 -t conv,struct,prose`, one run:
+`basalt-bench --fixtures data/bench/mistral5 --seed 1 -p 4096,8192,16384,32768,65536,131072,262144 -t conv,struct,prose`, one run:
 
 | test | tok/s | accept % |
 |---|---:|---:|
-| pp4096 | 2089 | - |
-| pp8192 | 3550 | - |
-| pp16384 | 3870 | - |
-| pp32768 | 3817 | - |
-| tg conv | 94 | 49.4 |
-| tg struct | 156 | 83.8 |
-| tg prose | 90 | 39.8 |
+| pp4096 | 2107 | - |
+| pp8192 | 3883 | - |
+| pp16384 | 4248 | - |
+| pp32768 | 4073 | - |
+| pp65536 | 4047 | - |
+| pp131072 | 3723 | - |
+| pp262144 | 2870 | - |
+| tg conv | 93 | 49.1 |
+| tg struct | 134 | 82.9 |
+| tg prose | 93 | 47.3 |
 
-The same build varies between runs: pp16384 3870 to 4143, conv 87 to 98, prose 85 to 95 (the adaptive draft length follows measured times).
+The same build varies between runs: pp32768 4073 to 4325, conv 91 to 95, struct 134 to 151, prose 74 to 93 (the adaptive draft length follows measured times).
 
 Kept:
 - **Prefill**: MXFP8 products on GFX12 FP8 WMMA with 512-thread blocks; attention over the selected keys and the indexer's scores on WMMA; several prompt chunks through a layer per expert upload; the DeltaProduct scan on DPP lanes.
+- **DeltaProduct prompt scan** in chunks of 32 rows on WMMA (a blocked compact-WY step, FP16 factors, the state in FP32): 2048 rows x 24 heads from 2109 us (scan and Gram matrix) to 824 us; the same 16383-token prompt from 4170 to 3890 ms. Error over 2048 rows against the FP32 scan (RMS): output 4.3e-4, state 3.3e-4.
 - **`idx_topk`**: a wave takes a run of the keys and holds up to 16384 of them in registers after one read (2048 rows x 16384 keys: 483 to 337 us).
 - **Decode**: MXFP8/MXFP4 rows through native GFX12 decode; BF16 rows as one lane per activation; the router's and the latent projection's rows in one launch; the 32 DeltaProduct layers' commit scan in one launch; the MoE ring writes the choice log itself.
 - **Expert cache**: segments reserved as separate address ranges, renewed on unmap, with a TLB flush after a map (HIP leaves stale translations); copies split at the segment bounds.
@@ -32,6 +36,8 @@ Kept:
 
 Tried and reverted:
 - MXFP8 decode kernel with one token per lane, and one with a single shared loop body: no faster, and slower (verify 22.0 ms).
+- MXFP8 product with 256 weight rows and 1024 threads a block, for half the token reads: 8192 x 3072 x 18432 from 11.3 to 12.5 ms on random codes.
+- MXFP8 product's blocks ordered in 8 x 8 tiles, to share the weight reads in L2: 11.32 to 11.29 ms, a 16K prompt 4146 to 4138 ms.
 - LRU and decayed-count expert residency (simulated on traces): 23 to 25% misses against 19 to 27%, for twice the copies.
 - HIP graph segment, batch and queue settings: no gain.
 

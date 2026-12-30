@@ -801,6 +801,251 @@ __global__ void __launch_bounds__(kGdpV) gdp_scan_lanes_kernel(const float* __re
 #pragma unroll
     for (int i = 0; i < kGdpK; i += 4) *reinterpret_cast<float4*>(orow + i) = make_float4(s[i], s[i + 1], s[i + 2], s[i + 3]);
 }
+
+// gdp_scan_prompt for three steps a row, 32 rows at a time on the matrix units (a blocked compact-WY step). Of a chunk's 96 k's
+// and 32 q's: X = KQ . S and the Gram matrix are FP16 products with FP32 sums; the steps' d's then come from the triangular system
+// their coupling makes, 16 a tile, each tile solved in FP32 and taken off the ones below; S gains D^T K in one product. S stays FP32
+// between chunks. A block a head: wave w holds row tile w & 7 of X and of S (16 k's, q's or key columns) for 32 value rows.
+constexpr int kWyRows = 32, kWyK = 3 * kWyRows, kWyThreads = 512, kWyLd = kGdpK + 8;   // kWyLd: no two rows on one LDS bank
+inline bool gdp_wy_fits(int rows, const GdpShape& s) { return s.n == 3 && kGdpK == 128 && kGdpV == 64 && rows >= kWyRows; }
+
+typedef _Float16 WyH8 __attribute__((ext_vector_type(8)));
+typedef float WyF8 __attribute__((ext_vector_type(8)));
+typedef float WyF8u __attribute__((ext_vector_type(8), aligned(16)));
+__device__ __forceinline__ WyF8 wy_mm(WyH8 a, WyH8 b, WyF8 c) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+#else
+    return c;
+#endif
+}
+__device__ __forceinline__ float wy_other_half(float x) {   // the lane 16 away
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return __uint_as_float(__builtin_amdgcn_permlanex16(0u, __float_as_uint(x), 0x76543210u, 0xfedcba98u, false, false));
+#else
+    return x;
+#endif
+}
+// x, as a value the compiler does not know: what is computed from it stays in the loop it is in, not in registers around it
+__device__ __forceinline__ int wy_opaque(int x) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    asm volatile("" : "+v"(x));
+#endif
+    return x;
+}
+// Rows O .. O + 7 of a tile's unit triangular system, L's row a in lane a of the lane row: r becomes d.
+template <int O>
+__device__ __forceinline__ void wy_solve8(float (&r)[8], const float (&nl)[8], const float (&beta)[8]) {
+    each_lane(std::make_integer_sequence<int, 8>{}, [&](auto at) {
+        constexpr int j = decltype(at)::value;
+        r[j] *= beta[j];
+        each_lane(std::make_integer_sequence<int, 7 - j>{}, [&](auto below) {
+            constexpr int a = j + 1 + decltype(below)::value;
+            fmac_share<O + a>(r[a], nl[j], r[j]);
+        });
+    });
+}
+
+__global__ void __launch_bounds__(kWyThreads) gdp_scan_wy_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
+                                                                 int64_t ld_ab, const float* __restrict__ state,
+                                                                 float* __restrict__ state_out, int rows, int heads,
+                                                                 float* __restrict__ out) {
+    constexpr float kIn = 1.f / 64, kOut = 64.f;   // the state's scale in FP16
+    __shared__ __align__(16) _Float16 kq[kWyK + kWyRows][kWyLd];
+    __shared__ __align__(16) _Float16 sd[kGdpV][kWyLd];       // S, then D: a value row a row
+    __shared__ __align__(16) float gsel[kWyRows][kWyK + 4];   // [i][b]: the decays after k b's row up to row i multiplied, 0 for a k past row i; [i][kWyK]: 0 .. i's
+    __shared__ float bs[kWyK];
+    const int self = threadIdx.x, id = self, wave = id >> 5, lane = id & 31, ln = lane & 15, hh = lane >> 4, h = blockIdx.x;
+    const int rt = wave & 7, v0 = (wave >> 3) * 32 + ln, row0 = rt * 16 + 8 * hh;
+    const int qc = heads * kGdpK, kc = heads * 3 * kGdpK;
+    const size_t cols = (size_t) qc + kc + (size_t) heads * 3 * kGdpV;
+    const float qscale = 1.0f / sqrtf((float) kGdpK);
+    const int chunks = (rows + kWyRows - 1) / kWyRows;
+    WyF8 s[2];
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+        const float* p = state + ((size_t) h * kGdpV + v0 + 16 * c) * kGdpK + row0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) s[c][i] = p[i] * kIn;
+    }
+    float4 nk[8];
+    float nv[2][8], ng, nb;
+    // chunk c's inputs into registers. A row past the last: the last's again, with no decay and betas of 0, so it changes nothing.
+    const auto at = [](const float* base, int i) { return reinterpret_cast<const float*>(reinterpret_cast<const char*>(base) + (uint32_t) i * 4u); };
+    const auto load = [&](int c) {
+        const int id = wy_opaque(self), wave = id >> 5, lane = id & 31, ln = lane & 15, hh = lane >> 4;
+        const int rt = wave & 7, v0 = (wave >> 3) * 32 + ln, row0 = rt * 16 + 8 * hh;
+        const int k3 = row0 / 3, k1 = row0 % 3;
+        const int t0 = c * kWyRows, last = rows - 1, cl = (int) cols, la = (int) ld_ab;
+        const float* q0 = conv + (size_t) h * kGdpK;
+        const float* v00 = conv + qc + kc + (size_t) h * 3 * kGdpV;
+        const int kh = qc + h * 2 * kGdpK;   // a k's place after a q's
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int r = wave + 16 * j, u = r / 3;
+            nk[j] = *reinterpret_cast<const float4*>(at(q0, min(t0 + (j < 6 ? u : r - kWyK), last) * cl + (j < 6 ? kh + (r - 3 * u) * kGdpK : 0) + lane * 4));
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int e = k1 + i, u = e / 3;
+            const int o = min(t0 + k3 + u, last) * cl + (e - 3 * u) * kGdpV + v0;
+            nv[0][i] = *at(v00, o), nv[1][i] = *at(v00, o + 16);
+        }
+        ng = t0 + lane <= last ? *at(ab, min(t0 + lane, last) * la + h) : 1.f;
+        const int b = id % kWyK, tb = t0 + b / 3;
+        nb = tb <= last ? *at(ab, min(tb, last) * la + heads + h * 3 + b % 3) : 0.f;
+    };
+    // the running product of x over the lanes
+    const auto scan = [&](float x) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        const uint32_t one = __float_as_uint(1.f);
+        x *= __uint_as_float(__builtin_amdgcn_update_dpp(one, __float_as_uint(x), 0x111, 0xf, 0xf, false));   // row_shr
+        x *= __uint_as_float(__builtin_amdgcn_update_dpp(one, __float_as_uint(x), 0x112, 0xf, 0xf, false));
+        x *= __uint_as_float(__builtin_amdgcn_update_dpp(one, __float_as_uint(x), 0x114, 0xf, 0xf, false));
+        x *= __uint_as_float(__builtin_amdgcn_update_dpp(one, __float_as_uint(x), 0x118, 0xf, 0xf, false));
+        const float low = __uint_as_float(__builtin_amdgcn_permlanex16(0u, __float_as_uint(x), 0xffffffffu, 0xffffffffu, false, false));
+        x *= hh ? low : 1.f;
+#endif
+        return x;
+    };
+    load(0);
+#pragma unroll 1
+    for (int c = 0; c < chunks; ++c) {
+        const int id = wy_opaque(self), wave = id >> 5, lane = id & 31, ln = lane & 15, hh = lane >> 4;
+        const int rt = wave & 7, v0 = (wave >> 3) * 32 + ln, row0 = rt * 16 + 8 * hh;
+        const int k3 = row0 / 3, k1 = row0 % 3;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int e = id + j * kWyThreads;
+            _Float16* p = &kq[e >> 5][(e & 31) * 4];
+            typedef _Float16 H4 __attribute__((ext_vector_type(4)));
+            *reinterpret_cast<H4*>(p) = H4{(_Float16) nk[j].x, (_Float16) nk[j].y, (_Float16) nk[j].z, (_Float16) nk[j].w};
+        }
+#pragma unroll
+        for (int k = 0; k < 2; ++k) *reinterpret_cast<WyH8*>(&sd[v0 + 16 * k][row0]) = __builtin_convertvector(s[k], WyH8);
+        if (id < kWyK) bs[id] = nb;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int tb = 2 * wave + k;
+            const float f = scan(lane > tb ? ng : 1.f);
+#pragma unroll
+            for (int j = 0; j < 3; ++j) gsel[lane][3 * tb + j] = lane >= tb ? f : 0.f;
+        }
+        const float all = scan(ng);
+        if (wave == 0) gsel[lane][kWyK] = all;
+        float val[2][8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) val[0][i] = nv[0][i] * kIn, val[1][i] = nv[1][i] * kIn;
+        __syncthreads();
+        // X, then r = v - decay . x (a q's row: v = 0), less the coupling below: what is left of a q's row is minus its output
+        const int a = rt * 16 + ln, ta = a < kWyK ? a / 3 : a - kWyK;
+        float r[2][8], nl[8], beta[8];
+        {
+            WyF8 x[2] = {};
+#pragma unroll 1
+            for (int kb = 0; kb < kGdpK; kb += 16) {
+                const WyH8 mine = *reinterpret_cast<const WyH8*>(&kq[rt * 16 + ln][kb + 8 * hh]);
+#pragma unroll
+                for (int k = 0; k < 2; ++k) x[k] = wy_mm(mine, *reinterpret_cast<const WyH8*>(&sd[v0 + 16 * k][kb + 8 * hh]), x[k]);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int e = row0 + i;
+                const float dec = gsel[rt < 6 ? k3 + (k1 + i) / 3 : e - kWyK][kWyK];
+                r[0][i] = (rt < 6 ? val[0][i] : 0.f) - dec * x[0][i], r[1][i] = (rt < 6 ? val[1][i] : 0.f) - dec * x[1][i];
+                beta[i] = bs[min(e, kWyK - 1)];
+                nl[i] = 0.f;
+            }
+        }
+        // the coupling, this tile's rows of the Gram matrix by the decays between, laid out as the left side of the products below
+        WyH8 g[6];
+#pragma unroll
+        for (int p = 0; p < 6; ++p) {
+            WyF8 gr = {};
+            if (p <= rt)
+#pragma unroll 1
+                for (int kb = 0; kb < kGdpK; kb += 16)
+                    gr = wy_mm(*reinterpret_cast<const WyH8*>(&kq[p * 16 + ln][kb + 8 * hh]), *reinterpret_cast<const WyH8*>(&kq[rt * 16 + ln][kb + 8 * hh]), gr);
+            const WyF8 dec = *reinterpret_cast<const WyF8u*>(&gsel[ta][p * 16 + 8 * hh]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float w = -dec[i] * gr[i];   // on and above a diagonal tile's diagonal: never read
+                g[p][i] = (_Float16) w;
+                nl[i] = p == rt ? w : nl[i];
+            }
+        }
+        if (c + 1 < chunks) load(c + 1);   // only now: the products above need the registers
+#pragma unroll 1
+        for (int p = 0; p < 6; ++p) {
+            if (rt == p) {
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    float d[8], u[8];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) d[i] = r[k][i], u[i] = 0.f;
+                    wy_solve8<0>(d, nl, beta);
+                    each_lane(std::make_integer_sequence<int, 8>{}, [&](auto at) {
+                        constexpr int j = decltype(at)::value;
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) fmac_share<8 + j>(u[j], nl[i], d[i]);
+                    });
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) u[i] = r[k][i] + wy_other_half(u[i]);
+                    wy_solve8<8>(u, nl, beta);
+                    WyH8 o;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) o[i] = (_Float16) (hh ? u[i] : d[i]);
+                    *reinterpret_cast<WyH8*>(&sd[v0 + 16 * k][p * 16 + 8 * hh]) = o;
+                }
+            }
+            __syncthreads();
+            if (rt > p) {
+                WyH8 l = g[0];
+#pragma unroll
+                for (int i = 1; i < 6; ++i) l = p == i ? g[i] : l;
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    WyF8 y;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) y[i] = r[k][i];
+                    y = wy_mm(l, *reinterpret_cast<const WyH8*>(&sd[v0 + 16 * k][p * 16 + 8 * hh]), y);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) r[k][i] = y[i];
+                }
+            }
+        }
+        if (rt >= 6 && out) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int tr = c * kWyRows + row0 - kWyK + i;
+                if (tr < rows) {
+                    float* p = out + ((size_t) tr * heads + h) * kGdpV + v0;
+                    p[0] = -r[0][i] * (qscale * kOut), p[16] = -r[1][i] * (qscale * kOut);
+                }
+            }
+        }
+        const float total = gsel[kWyRows - 1][kWyK];
+        s[0] *= total, s[1] *= total;
+#pragma unroll 1
+        for (int p = 0; p < 6; ++p) {
+            WyH8 kt;
+            const WyF8 dec = *reinterpret_cast<const WyF8u*>(&gsel[kWyRows - 1][p * 16 + 8 * hh]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                kt[i] = (_Float16) ((float) kq[p * 16 + 8 * hh + i][rt * 16 + ln] * dec[i]);
+            }
+#pragma unroll
+            for (int k = 0; k < 2; ++k) s[k] = wy_mm(kt, *reinterpret_cast<const WyH8*>(&sd[v0 + 16 * k][p * 16 + 8 * hh]), s[k]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        float* p = state_out + ((size_t) h * kGdpV + v0 + 16 * k) * kGdpK + row0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) p[i] = s[k][i] * kOut;
+    }
+}
 #endif
 
 // A warp per (row, head): kGdpV values, 2 a lane.
@@ -1108,6 +1353,9 @@ void gdp_scan_layers(const float* conv, int64_t conv_stride, const float* ab, in
 
 void gdp_gram(const float* conv, float* ab, int64_t ld_ab, int rows, const GdpShape& s, void* stream) {
     if (rows <= 0) return;
+#if defined(BASALT_ROCM)
+    if (gdp_wy_fits(rows, s)) return;   // gdp_scan_prompt takes its own
+#endif
     const dim3 grid((unsigned) ((s.heads + 7) / 8), (unsigned) rows), blk(256);
     const hipStream_t st = (hipStream_t) stream;
     switch (s.n) {
@@ -1125,6 +1373,12 @@ void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const fl
     if (rows <= 0) return;
     const hipStream_t st = (hipStream_t) stream;
 #if defined(BASALT_ROCM)
+    if (gdp_wy_fits(rows, s)) {
+        bk::launch_pdl(gdp_scan_wy_kernel, dim3((unsigned) s.heads), dim3(kWyThreads), 0, st, conv, ab, ld_ab, state, state_out, rows,
+                       s.heads, out);
+        check("gdp_scan_prompt");
+        return;
+    }
     const auto go = [&](auto n) {
         bk::launch_pdl(gdp_scan_lanes_kernel<decltype(n)::value>, dim3((unsigned) s.heads), dim3(kGdpV), 0, st, conv, ab, ld_ab, state,
                        state_out, rows, s.heads, out);
