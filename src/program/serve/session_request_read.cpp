@@ -76,7 +76,8 @@ Flow SessionRequest::prepare_image() {
         }
         int64_t run = 0;
         while (i + run < n && run < hdr[1] && ids[(size_t) (i + run)] == ids[(size_t) i]) ++run;
-        if (hdr[1] != run || (i + run < n && ids[(size_t) (i + run)] == ids[(size_t) i])) { bad = "the prompt and its images do not match"; break; }
+        // pictures may follow one another with no token between: the pads left over are the next one's, or find none
+        if (hdr[1] != run) { bad = "the prompt and its images do not match"; break; }
         b.at = i;
         if (!manifest) {
             if ((uint64_t) hdr[1] > (std::numeric_limits<size_t>::max)() / sizeof(float) / (uint64_t) hdr[4]) {
