@@ -41,7 +41,41 @@ Tried and reverted:
 - LRU and decayed-count expert residency (simulated on traces): 23 to 25% misses against 19 to 27%, for twice the copies.
 - HIP graph segment, batch and queue settings: no gain.
 
-Known: `serve` on the 35B pack fails (`mtp: spilling the working K/V failed`; before these changes it did not load). The command line engine runs it: 128 tokens at 161.6 tok/s.
+### Qwen4-35B-A3B (`Agent-Venus-35BA3B-NVFP4.basalt`, RX 9070 16 GiB at 220 W, ROCm 7.2.4)
+
+`basalt-bench --seed 1 -p 4096,8192,16384,32768 -t conv,struct,prose -- --kv int8 --ple-io ram --vram-reserve-mib 1536`, two runs of a new build:
+
+| test | tok/s |
+|---|---:|
+| pp4096 | 6100 / 6065 |
+| pp8192 | 6955 / 6926 |
+| pp16384 | 7151 / 7154 |
+| pp32768 | 7107 / 7090 |
+| tg conv | 124.5 / 114.6 |
+| tg struct | 154.5 / 154.1 |
+| tg prose | 110.2 / 114.5 |
+
+Prose alone, `-t prose -r 6`: 121.4 +- 1.5 tok/s (119.2 to 123.3); after conv and struct in one run it is lower, as in the table. `--kv int8` matters: the default K/V format has no WMMA path (pp16384 about 2400).
+
+Kept:
+- **`serve` runs the 35B pack**: HIP refuses a copy or a fill that crosses two mappings (`mtp: spilling the working K/V failed`); it is now split at the mappings' bounds.
+- **Several requests at once**: a batch window of one row asked for more than 64 KiB of shared memory and stopped the engine (`qsa_dec_attn: shared-memory opt-in failed`); that kernel stages two tiles on RDNA4 instead of four.
+- **Expert cache**: one address range a segment, about 6500 slots (10.7 GiB) where a start had fallen to 2062.
+- **Copy streams at low priority**, in hardware queues of their own: compute no longer waits behind the experts' copies (16K from 6717 to 7591 tok/s in the command line engine). Mistral 5's prompt copies too.
+- **One hardware queue for the other streams** of Qwen4 and Mistral 5 (`GPU_MAX_HW_QUEUES=1` unless the user set it). With more, some starts lost 300 to 450 ms a prompt; prose from 117.7 to 122.0 tok/s (means of five runs).
+- **Prompt attention's union cap** of 4096 blocks instead of 2048, so wide tiles stay on the INT8 WMMA kernel: pp32768 from about 6500 to 6980. Six access codes asked from each of ten 29.8K-token ledgers: 58 of 60 right at either cap.
+- **The draft layer's prompt read** on the FP8 WMMA product: pp16384 about 7050 to 7230, pp32768 about 6980 to 7165.
+- **Waits for finished events** send no packet to the copy queue.
+- The BLAS warm-up of the PLE products is skipped (75 ms of a first prompt).
+
+Tried and reverted:
+- The GDN chunk scan fully unrolled over registers: no faster.
+- `GPU_MAX_HW_QUEUES=12`: Mistral 5's decode became unsteady (79 to 95 tok/s).
+- The copy stream at high priority: the slow starts stayed.
+
+Not ported: `mid_chain` (the GDN layer's middle as one kernel). It asks for 101376 B of shared memory a block, over HIP's 65536, and its body is built for `__CUDA_ARCH__ >= 900` only; the separate kernels run.
+
+Known: `elastic KV: the KV pools did not shrink` is logged after a conversation ends (HIP keeps a partly released mapping); the memory is reused.
 
 ### Verified Baseline → Final (`Agent-Venus-35BA3B-NVFP4.basalt`, RX 9070 16 GiB, ROCm 7.2.4)
 - **16K PP**: `5,037.0` → **`6,767.5 tok/s`** (`+34.4%`, incl. MTP `4,821` → `6,382.9 tok/s`)

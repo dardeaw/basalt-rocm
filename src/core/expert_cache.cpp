@@ -173,7 +173,10 @@ ExpertCache::Segments ExpertCache::segments(uint64_t want, int64_t seg_bytes, in
     Segments sg;
     sg.total = (want + g - 1) / g * g;
     // uniform segments (--vram-elastic), or large head segments then granule-sized ones over the elastic tail
-    const uint64_t seg = seg_bytes > 0 ? ((uint64_t) seg_bytes + g - 1) / g * g : g;
+    uint64_t seg = seg_bytes > 0 ? ((uint64_t) seg_bytes + g - 1) / g * g : g;
+#if defined(BASALT_ROCM)
+    if (seg_bytes <= 0) seg = std::max<uint64_t>(g, (32ull << 20) / g * g);   // HIP splits a copy at every segment's end
+#endif
     // HIP's hipMemSetAccess rejects a partial tail segment at a nonzero offset (ROCm 7.2, gfx1201: InvalidValue
     // on the last segment whenever its size differs from the segment size, while full-size segments at the same
     // offsets succeed), so a uniform-segment arena is rounded up to a whole number of segments. The CUDA driver
@@ -210,7 +213,8 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
     const Segments sg = segments(want, seg_req_, tail_req_, g);
     seg_ = sg.seg;
     head_end_ = sg.head_end;
-    base_ = piecewise_ && seg_req_ > 0 ? vmm::reserve_pieces(sg.total, (uint64_t) sg.seg) : vmm::reserve(sg.total);
+    // HIP: a reservation's mappings are all of one size, and memory unmapped goes back with its reservation only
+    base_ = seg_req_ <= 0 ? vmm::reserve_pieces(sg.size) : piecewise_ ? vmm::reserve_pieces(sg.total, (uint64_t) sg.seg) : vmm::reserve(sg.total);
     if (base_ == nullptr) {
         err = "ExpertCache: cannot reserve the address range of the segmented expert cache";
         return false;

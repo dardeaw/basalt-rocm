@@ -454,10 +454,15 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     busy_.assign((size_t) base_slots(), 0);
     int lo_prio = 0, hi_prio = 0;
     hipDeviceGetStreamPriorityRange(&lo_prio, &hi_prio);
+#if defined(BASALT_ROCM)
+    const int copy_prio = lo_prio;   // hardware queues apart from the kernels' streams (qwen4exp/prefill/lifecycle.cpp)
+#else
+    const int copy_prio = 0;
+#endif
     if (hipEventCreateWithFlags(&fetch_ev_, hipEventDisableTiming) != hipSuccess ||
         hipEventCreateWithFlags(&gap_ev_, hipEventDisableTiming) != hipSuccess ||
-        hipStreamCreateWithFlags(&copy_stream_, hipStreamNonBlocking) != hipSuccess ||
-        hipStreamCreateWithFlags(&out_stream_, hipStreamNonBlocking) != hipSuccess ||
+        hipStreamCreateWithPriority(&copy_stream_, hipStreamNonBlocking, copy_prio) != hipSuccess ||
+        hipStreamCreateWithPriority(&out_stream_, hipStreamNonBlocking, copy_prio) != hipSuccess ||
         hipStreamCreateWithPriority(&fetch_stream_, hipStreamNonBlocking, hi_prio) != hipSuccess) {
         err = s_.name + ": cannot create the promotion stream";
         return false;

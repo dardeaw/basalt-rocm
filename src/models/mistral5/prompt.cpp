@@ -93,7 +93,12 @@ bool PromptPath::open_bounce(std::string& err) {
 }
 
 bool PromptPath::init(std::string& err) {
-    if (hipStreamCreateWithFlags(&copy_, hipStreamNonBlocking) != hipSuccess) {
+#if defined(BASALT_ROCM)
+    constexpr int copy_priority = 1;   // HIP: the lowest priority has a hardware queue of its own, which holds up no kernel
+#else
+    constexpr int copy_priority = 0;
+#endif
+    if (hipStreamCreateWithPriority(&copy_, hipStreamNonBlocking, copy_priority) != hipSuccess) {
         err = "cannot create the prompt's copy stream";
         return false;
     }

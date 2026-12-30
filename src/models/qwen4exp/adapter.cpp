@@ -58,6 +58,7 @@ public:
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     // the prompt path's Gemm handles (prefill/gemm.cu) and the image encoder's set their workspace after their stream
     bool blas_own_workspaces() const override { return true; }
+    bool one_hw_queue() const override { return true; }
 #ifdef BASALT_QWEN4EXP_HAS_KERNEL_STACK
     size_t kernel_stack_limit_bytes() const override { return kKernelStackLimitBytes; }
 #endif

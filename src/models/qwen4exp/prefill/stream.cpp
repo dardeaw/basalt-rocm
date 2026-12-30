@@ -10,6 +10,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/system.hpp"
+#include "wait_event.hpp"
 #include <algorithm>
 #include <thread>
 #include <utility>
@@ -124,7 +125,7 @@ bool Prefill::Run::Chunk::start_stream() {
                         return route_snapshot.counts + (size_t) layer * g.n_expert;
                     });
                 const size_t bytes = (size_t) lay0.blob_size(en.l, en.e);
-                if (m.stage_live[sl]) hipStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+                if (m.stage_live[sl]) wait_event(m.copy, m.used[m.used_of[sl]], 0, true);
                 if (!skip) {
                     if (en.pdev != nullptr) {
                         if (peer_async) m.peer_stage.copy(m.stage_dev[sl], en.pdev, bytes, m.copy);

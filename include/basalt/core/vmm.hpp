@@ -5,6 +5,7 @@
 // it: captured graphs and kernel arguments hold addresses into these ranges, so only the backing moves.
 #pragma once
 
+#include <vector>
 #include <hip/hip_runtime.h>
 
 #include <cstddef>
@@ -52,6 +53,8 @@ bool release_range(uint8_t* va, uint64_t bytes);
 /// adjacent addresses, and `unmap` renews the piece's. A runtime copy or fill that may cross pieces goes through
 /// `copy_async` / `copy` / `set_async` below. On CUDA this is `reserve`.
 uint8_t* reserve_pieces(uint64_t bytes, uint64_t piece);
+/// The same with pieces of the given sizes, one after the other.
+uint8_t* reserve_pieces(const std::vector<int64_t>& sizes);
 /// ROCm: gives a wholly unmapped range's physical memory back by renewing its reservation at the same address. False when
 /// the address was lost: the range must not be used again. On CUDA unmapping already did it.
 bool renew_range(uint8_t* va, uint64_t bytes);

@@ -7,6 +7,7 @@
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/log.hpp"
+#include "wait_event.hpp"
 #include <algorithm>
 #include <utility>
 #include <vector>
@@ -71,19 +72,19 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
     const size_t ebytes = (size_t) lay.blob_size(l, e);
     if (via != nullptr) {
-        if (m.stage_live[sl]) hipStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+        if (m.stage_live[sl]) wait_event(m.copy, m.used[m.used_of[sl]], 0);
         if (peer_async) m.peer_stage.copy(m.stage_dev[sl], via, ebytes, m.copy);
         else hipMemcpyPeerAsync(m.stage_dev[sl], m.device, via, remote_device, ebytes, m.copy);
         ++owner.stats_.experts_dma;
     } else if (pinned) {
         // DMA straight from the page-locked arena: the copy stream only waits for the slot
-        if (m.stage_live[sl]) hipStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+        if (m.stage_live[sl]) wait_event(m.copy, m.used[m.used_of[sl]], 0);
         hipMemcpyAsync(m.stage_dev[sl], b, ebytes, hipMemcpyHostToDevice, m.copy);
         ++owner.stats_.experts_dma;
     } else {
         // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
         const uint8_t* hb = m.stager->wait(job_of[j]);
-        if (m.stage_live[sl]) hipStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+        if (m.stage_live[sl]) wait_event(m.copy, m.used[m.used_of[sl]], 0);
         hipMemcpyAsync(m.stage_dev[sl], hb, ebytes, hipMemcpyHostToDevice, m.copy);
         m.stager->issued_one(job_of[j], m.copy);
     }
@@ -115,7 +116,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                                     : m.ring_peer      ? m.ring_peer->slot_ptr(l, e) : nullptr;
                 if (!compute(j, bd, -1)) return false;
             } else {
-                hipStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);
+                wait_event(m.cs, m.copied[stage_of[j]], 0);
                 if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j])) return false;
             }
         }
@@ -141,7 +142,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                 const int sl = (int) (k % (size_t) m.ring);
                 wait_issued(k);
                 if (!group_gather) {
-                    hipStreamWaitEvent(m.cs, m.copied[sl], 0);
+                    wait_event(m.cs, m.copied[sl], 0);
                 }
                 if (!compute(j, m.stage_dev[sl], sl)) return false;
                 consumed = ++k;

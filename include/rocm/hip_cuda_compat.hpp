@@ -539,3 +539,88 @@ inline hipError_t cudaGetDriverEntryPointByVersion(const char*, void** fn, unsig
 inline hipError_t cudaInitDevice(int dev, unsigned int, unsigned int) { return hipSetDevice(dev); }
 #endif
 #endif  // BASALT_ROCM
+
+// ---- copies and fills over several mappings ----------------------------------------------------------------------------------
+// HIP refuses (hipErrorInvalidValue) a copy or fill whose device side runs over more than one mapping of its virtual memory
+// calls (ROCm 7.2), where CUDA takes it. Such a copy is tried whole, then row by row in pieces that end where a mapping
+// may: every mapping starts on 2 MiB (vmm::granularity).
+#if defined(BASALT_ROCM) && defined(__cplusplus) && __has_include(<hip/hip_runtime_api.h>)
+#include <hip/hip_runtime_api.h>
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+namespace basalt_hip_copy {
+constexpr uintptr_t kPiece = uintptr_t{2} << 20;
+
+// The rows of a 2D operation that lie whole in one 2 MiB piece on both sides go in one call, the others cut at the pieces' ends.
+// Copy(dst, src, width, height) -> hipError_t
+template <class Copy>
+inline hipError_t pieces(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, const Copy& copy) {
+    (void) hipGetLastError();   // the refused copy's: HIP keeps it for the next check
+    if (width == 0) return hipSuccess;
+    if (width == dpitch && width == spitch) width *= height, height = 1;
+    for (size_t r = 0; r < height;) {
+        char* d = static_cast<char*>(dst) + r * dpitch;
+        const char* s = static_cast<const char*>(src) + r * spitch;
+        const size_t dl = kPiece - reinterpret_cast<uintptr_t>(d) % kPiece, sl = kPiece - reinterpret_cast<uintptr_t>(s) % kPiece;
+        if (width <= dl && width <= sl) {
+            const size_t n = std::min<size_t>(height - r, std::min((dl - width) / dpitch, (sl - width) / spitch) + 1);
+            if (const hipError_t e = copy(d, s, width, n); e != hipSuccess) return e;
+            r += n;
+            continue;
+        }
+        for (size_t at = 0; at < width;) {
+            const uintptr_t dr = kPiece - reinterpret_cast<uintptr_t>(d + at) % kPiece, sr = kPiece - reinterpret_cast<uintptr_t>(s + at) % kPiece;
+            const size_t n = std::min<size_t>(width - at, std::min(dr, sr));
+            if (const hipError_t e = copy(d + at, s + at, n, size_t{1}); e != hipSuccess) return e;
+            at += n;
+        }
+        ++r;
+    }
+    return hipSuccess;
+}
+inline bool refused(hipError_t e) { return e == hipErrorInvalidValue && hipPeekAtLastError() == e; }
+
+inline hipError_t copy(void* d, const void* s, size_t n, hipMemcpyKind k) {
+    const hipError_t e = ::hipMemcpy(d, s, n, k);
+    return !refused(e) ? e : pieces(d, n, s, n, n, 1, [&](void* a, const void* b, size_t m, size_t) { return ::hipMemcpy(a, b, m, k); });
+}
+inline hipError_t copy_async(void* d, const void* s, size_t n, hipMemcpyKind k, hipStream_t st = nullptr) {
+    const hipError_t e = ::hipMemcpyAsync(d, s, n, k, st);
+    return !refused(e) ? e : pieces(d, n, s, n, n, 1, [&](void* a, const void* b, size_t m, size_t) { return ::hipMemcpyAsync(a, b, m, k, st); });
+}
+inline hipError_t copy2d(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, hipMemcpyKind k) {
+    const hipError_t e = ::hipMemcpy2D(d, dp, s, sp, w, h, k);
+    return !refused(e) ? e : pieces(d, dp, s, sp, w, h, [&](void* a, const void* b, size_t m, size_t n) {
+        return n == 1 ? ::hipMemcpy(a, b, m, k) : ::hipMemcpy2D(a, dp, b, sp, m, n, k);
+    });
+}
+inline hipError_t copy2d_async(void* d, size_t dp, const void* s, size_t sp, size_t w, size_t h, hipMemcpyKind k, hipStream_t st = nullptr) {
+    const hipError_t e = ::hipMemcpy2DAsync(d, dp, s, sp, w, h, k, st);
+    return !refused(e) ? e : pieces(d, dp, s, sp, w, h, [&](void* a, const void* b, size_t m, size_t n) {
+        return n == 1 ? ::hipMemcpyAsync(a, b, m, k, st) : ::hipMemcpy2DAsync(a, dp, b, sp, m, n, k, st);
+    });
+}
+inline hipError_t set(void* d, int v, size_t n) {
+    const hipError_t e = ::hipMemset(d, v, n);
+    return !refused(e) ? e : pieces(d, n, d, n, n, 1, [&](void* a, const void*, size_t m, size_t) { return ::hipMemset(a, v, m); });
+}
+inline hipError_t set_async(void* d, int v, size_t n, hipStream_t st = nullptr) {
+    const hipError_t e = ::hipMemsetAsync(d, v, n, st);
+    return !refused(e) ? e : pieces(d, n, d, n, n, 1, [&](void* a, const void*, size_t m, size_t) { return ::hipMemsetAsync(a, v, m, st); });
+}
+inline hipError_t set2d_async(void* d, size_t dp, int v, size_t w, size_t h, hipStream_t st = nullptr) {
+    const hipError_t e = ::hipMemset2DAsync(d, dp, v, w, h, st);
+    return !refused(e) ? e : pieces(d, dp, d, dp, w, h, [&](void* a, const void*, size_t m, size_t n) {
+        return n == 1 ? ::hipMemsetAsync(a, v, m, st) : ::hipMemset2DAsync(a, dp, v, m, n, st);
+    });
+}
+}  // namespace basalt_hip_copy
+#define hipMemset2DAsync(...) basalt_hip_copy::set2d_async(__VA_ARGS__)
+#define hipMemset(...) basalt_hip_copy::set(__VA_ARGS__)
+#define hipMemsetAsync(...) basalt_hip_copy::set_async(__VA_ARGS__)
+#define hipMemcpy(...) basalt_hip_copy::copy(__VA_ARGS__)
+#define hipMemcpyAsync(...) basalt_hip_copy::copy_async(__VA_ARGS__)
+#define hipMemcpy2D(...) basalt_hip_copy::copy2d(__VA_ARGS__)
+#define hipMemcpy2DAsync(...) basalt_hip_copy::copy2d_async(__VA_ARGS__)
+#endif

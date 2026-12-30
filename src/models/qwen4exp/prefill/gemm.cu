@@ -15,8 +15,8 @@
 #include <hipblaslt/hipblaslt.h>
 #include <hipblas/hipblas.h>
 #else
-#include <hipblaslt.h>
-#include <hipblas.h>
+#include <hipblaslt/hipblaslt.h>
+#include <hipblas/hipblas.h>
 #endif
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -439,6 +439,10 @@ bool Gemm::prepare_handle(std::string& err) {
 }
 
 void Gemm::warm_ple_products(int64_t rows) {
+#if defined(BASALT_ROCM)
+    (void) rows;   // the PLE products run on our own WMMA kernel: 75 ms of BLAS on zeros beside the prompt would warm nothing
+    return;
+#endif
 #ifdef BASALT_VOLTA
     // (warm-ups kept: windows under 64 tokens still use cuBLAS)
 #endif

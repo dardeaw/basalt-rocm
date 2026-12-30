@@ -45,6 +45,9 @@
 #include "hc_fp8_mix_stream.cuh"
 #ifdef BASALT_VOLTA
 #include "hc_fp8_mix_volta.cuh"   // basalt-volta
+#if defined(BASALT_ROCM)
+#include "hc_fp8_mix_wide_gfx12.cuh"
+#endif
 #endif
 
 namespace basalt::kernels {
@@ -333,6 +336,27 @@ void launch_volta(const Read& r, Mode mode, Scratch s, hipStream_t stream) {
             hcv::combine<M, false><<<m * G::kStreams, 256, 0, stream>>>(r.in, r.inject, s.codes, s.controls, s.normalized);
     });
     FP8_TMA_CUDA_CHECK(hipGetLastError());
+#if defined(BASALT_ROCM)
+    if (m >= hcw::kWideColumns) {   // a prompt's rows: the prompt path's FP8 product
+        static_assert(kPartialBytes / sizeof(float) >= (std::size_t) 262144 + (std::size_t) hcw::kUpSlice * G::kTotal &&
+                      kMaxColumns * G::kRank <= 131072);
+        float* lo = s.partials;                                                       // [m][R]
+        std::uint8_t* lq = reinterpret_cast<std::uint8_t*>(s.partials + 131072);      // [m][R]
+        float *ls = s.partials + 196608, *xs = ls + kMaxColumns, *gated = s.partials + 262144;   // [m], [m], [slice][4H]
+        hcw::encode_rows<<<m, 256, 0, stream>>>(s.normalized, s.codes, xs);
+        volta_fp8_hmma::linear_f32(s.codes, xs, r.down.codes, r.down.scales, lo, G::kRank, G::kTotal, m, stream);
+        hcw::finish_down<<<m, 256, 0, stream>>>(lo, lq, ls, s.controls + (std::size_t) m * hcv::kParts, r.inject_out);
+        for (int t0 = 0; t0 < m; t0 += hcw::kUpSlice) {
+            const int n = std::min(hcw::kUpSlice, m - t0);
+            volta_fp8_hmma::linear_f32(lq + (std::size_t) t0 * G::kRank, ls + t0, r.up.codes, r.up.scales, gated, G::kTotal,
+                                       G::kRank, n, stream);
+            hcw::mix_rows<<<n, 256, 0, stream>>>(gated, s.normalized + (std::size_t) t0 * G::kTotal,
+                                                 r.mixed + (std::size_t) t0 * G::kWidth);
+        }
+        FP8_TMA_CUDA_CHECK(hipGetLastError());
+        return;
+    }
+#endif
     float* values = s.partials;   // [m][R] the SiLU outputs
     const auto run = [&]<int Tile>() {
         const unsigned passes = (unsigned) std::min(div_up(m, Tile), hcv::kMaxPasses);

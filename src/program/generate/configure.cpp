@@ -10,6 +10,7 @@
 #include "basalt/program/gpu_select.hpp"
 #include "basalt/program/options.hpp"
 
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -24,6 +25,10 @@ int run(int argc, char** argv) {
     const basalt::model::ModelAdapter* adapter = nullptr;
     if (const auto code = cli::start(argc, argv, options, adapter)) return *code;
     basalt::program::CommonOptions& common = *options;
+#if defined(BASALT_ROCM)
+    // read by the HIP runtime at the first HIP call, which the GPU choice below makes; a value the user set stays
+    if (adapter != nullptr && adapter->one_hw_queue()) setenv("GPU_MAX_HW_QUEUES", "1", 0);
+#endif
     // ---- the GPUs: chosen before any CUDA call, which then sees only them, the main card as device 0
     std::vector<basalt::program::GpuCard> chosen_cards;
     if (const auto code = cli::select_gpus(common, chosen_cards, adapter)) return *code;

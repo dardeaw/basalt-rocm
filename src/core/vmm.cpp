@@ -304,6 +304,30 @@ uint8_t* reserve_pieces(uint64_t bytes, uint64_t piece) {
 #endif
 }
 
+uint8_t* reserve_pieces(const std::vector<int64_t>& sizes) {
+    uint64_t bytes = 0;
+    for (const int64_t n : sizes) bytes += (uint64_t) n;
+#if defined(BASALT_ROCM)
+    if (bytes == 0) return nullptr;
+    for (int attempt = 0; attempt < 8; ++attempt) {   // as above
+        uint8_t* va = reserve(bytes, granularity());
+        if (va == nullptr || !release_range(va, bytes)) return nullptr;
+        uint64_t at = 0;
+        size_t i = 0;
+        for (; i < sizes.size() && reserve_at(va + at, (uint64_t) sizes[i]); ++i) at += (uint64_t) sizes[i];
+        if (i == sizes.size()) {
+            const std::lock_guard<std::mutex> lk(g_pieces_mu);
+            for (size_t j = sizes.size(); j-- > 0;) at -= (uint64_t) sizes[j], g_pieces[reinterpret_cast<uintptr_t>(va + at)] = (uint64_t) sizes[j];
+            return va;
+        }
+        while (i-- > 0) at -= (uint64_t) sizes[i], release_range(va + at, (uint64_t) sizes[i]);
+    }
+    return nullptr;
+#else
+    return reserve(bytes);
+#endif
+}
+
 bool renew_range(uint8_t* va, uint64_t bytes) {
 #if defined(BASALT_ROCM)
     const Fns& v = fns();

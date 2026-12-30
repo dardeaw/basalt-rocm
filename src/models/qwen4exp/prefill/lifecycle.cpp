@@ -106,7 +106,14 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         m.owned.push_back(m.tok_dev);
         m.tok_host.resize((size_t) chunk);
     }
-    if (hipStreamCreateWithFlags(&m.copy, hipStreamNonBlocking) != hipSuccess) { err = "prefill: copy stream"; return false; }
+#if defined(BASALT_ROCM)
+    // HIP shares a few hardware queues among the streams of a priority, and a stream's wait for a copy blocks the queue for the
+    // others on it (the prompt's kernels sat behind these copies 250 ms of 16K): the lowest priority has queues of its own
+    constexpr int copy_priority = 1;
+#else
+    constexpr int copy_priority = 0;
+#endif
+    if (hipStreamCreateWithPriority(&m.copy, hipStreamNonBlocking, copy_priority) != hipSuccess) { err = "prefill: copy stream"; return false; }
     const size_t T = (size_t) chunk;
     m.T_max = chunk;
     m.borrowed = borrow != nullptr;

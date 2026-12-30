@@ -9,6 +9,7 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
+#include "wait_event.hpp"
 #include <algorithm>
 #include <cstring>
 
@@ -76,7 +77,7 @@ void Prefill::Run::Chunk::Experts::Group::flush() {
     if (gg.n <= gg.first) return;
     const auto& f = lay.fmt[(size_t) l];
     if (gg_nslots > 0) {   // the copies land in order: the last one covers the others
-        hipStreamWaitEvent(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);
+        wait_event(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);
     }
     float* sc = f.tail ? grp_scales(m.grp_d) : nullptr;
     if (!mmq::gather_native_group(gg, f.up_off, mmq_gb, f.down_off, mmq_db, m.grp_gu, mmq_gub,
