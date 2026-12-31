@@ -4,6 +4,11 @@ All notable ROCm/HIP (`gfx1200`/`gfx1201`) port milestones, performance optimiza
 
 ## Unreleased — ROCm / RDNA4 (`gfx1201`) Performance Port
 
+### Build and CI
+
+- The build now works with AMD's Ubuntu ROCm packages, whose headers sit in `/opt/rocm/include`.
+- `rocm-ci` compiles RDNA4 and RDNA3, checks that the matrix kernels are not empty and runs the Python tests on every pull request to `rocm`.
+
 ### RDNA3 support
 
 - RDNA3 cards run the NVFP4 experts on their own WMMA kernel, and the shared-memory and INT8 KV crashes there are fixed. The build picks the kernels from the gfx target; RDNA4 keeps its own.
