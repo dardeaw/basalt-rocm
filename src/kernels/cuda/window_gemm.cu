@@ -246,8 +246,12 @@ int resident(const Kernel& k) {
         if (it != known.end()) {
             per_sm = it->second;
         } else {
-            hipFuncSetAttribute(reinterpret_cast<const void*>(k.fn), hipFuncAttributeMaxDynamicSharedMemorySize, k.smem);
-            hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k.fn, k.threads, k.smem);
+            const hipError_t e1 = hipFuncSetAttribute(reinterpret_cast<const void*>(k.fn), hipFuncAttributeMaxDynamicSharedMemorySize, k.smem);
+            const hipError_t e2 = hipOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k.fn, k.threads, k.smem);
+            if (e1 != hipSuccess || e2 != hipSuccess) {
+                basalt::log::error("basalt", "window gemm: occupancy probe fn=%p threads=%d smem=%d setattr=%d occ=%d",
+                                   (const void*) k.fn, k.threads, k.smem, (int) e1, (int) e2);
+            }
             check("window gemm: occupancy");
             per_sm = known[{dev, (const void*) k.fn}] = std::max(1, per_sm);
         }

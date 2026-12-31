@@ -12,6 +12,8 @@ All notable ROCm/HIP (`gfx1200`/`gfx1201`) port milestones, performance optimiza
 ### RDNA3 support
 
 - RDNA3 cards run the NVFP4 experts on their own WMMA kernel, and the shared-memory and INT8 KV crashes there are fixed. The build picks the kernels from the gfx target; RDNA4 keeps its own.
+- RDNA3 prompt processing on the 35B: the recurrence, the prompt attention, the FP8 products and the NVFP4 experts now have their own matrix kernels, and the RDNA4-only ones are no longer called there. This is meant to fix wrong output on prompts over about 76 tokens. It is compiled for `gfx1100` and `gfx1101`; the merged version has not run on an RDNA3 card yet.
+- INT8 dot products use the hardware instruction on RDNA3 and RDNA4. 35B decode on RDNA4: prose 130 to 133 tok/s, code 131 to 136, six runs each (RX 9070 16 GiB, ROCm 7.2.4, `basalt serve --kv int8 --ple-io ram --max-context 65536`); prefill and Mistral 5 are unchanged.
 - The console and `/metrics` show GPU readings on AMD cards.
 - Tried and left off on RDNA4: the fused decode attention, about 14% slower decode on the 35B (RX 9070 16 GiB, ROCm 7.2.4, `basalt serve --kv int8 --ple-io ram --max-context 65536`).
 

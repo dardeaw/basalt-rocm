@@ -74,7 +74,7 @@ bool gr_up_mix_t(const uint16_t* lo16, const uint16_t* w_up, const RT* R, const 
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
 #if defined(BASALT_ROCM)
     static const bool wmma = [] { const char* e = std::getenv("BASALT_UPMIX_WMMA"); return !(e && e[0] == '0'); }();
-    if (wmma && mixed16_lo == nullptr) {   // grid is this kernel's too (128 tokens x 32 columns)
+    if (wmma && mixed16_lo == nullptr && ::volta::is_gfx12()) {   // the WMMA kernel is a stub outside gfx12
         gr_up_mix_wmma_kernel<RT><<<dim3(N / GW_BD, (unsigned) ((T + GW_BM - 1) / GW_BM)), GW_NT, 0, (hipStream_t) stream>>>(
             lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
         check("gr_up_mix_wmma");
@@ -174,11 +174,12 @@ void gr_up_mix_q_t(const float* lo, int8_t* lq, float* ls, const int8_t* wq, con
 #ifdef BASALT_VOLTA
     if constexpr (F8) {   // basalt-volta: the tensor-core form
         const dim3 g8(N / UV_BD, (unsigned) ((T + UV::BM - 1) / UV::BM));
-        #if defined(BASALT_ROCM)
-        gr_up_mix_f8_hmma_kernel<<<g8, UV::kThreads, UV_SMEM_FP8, (hipStream_t) stream>>>(
+#if defined(BASALT_ROCM)
+        const int uv_smem = ::volta::is_gfx12() ? UV_SMEM_FP8 : UV_SMEM;   // gfx12's BK=64 layout vs the portable BK=32 one
 #else
-        gr_up_mix_f8_hmma_kernel<<<g8, UV::kThreads, UV_SMEM, (hipStream_t) stream>>>(
+        const int uv_smem = UV_SMEM;
 #endif
+        gr_up_mix_f8_hmma_kernel<<<g8, UV::kThreads, uv_smem, (hipStream_t) stream>>>(
             (const uint8_t*) lq, ls, (const uint8_t*) wq, (const uint16_t*) ws, R, rs, w_norm, mixed, mixed16, mixed_h, T);
         check("gr_up_mix_q");
         return;

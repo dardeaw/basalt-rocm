@@ -590,8 +590,7 @@ inline void run(const uint16_t* X, Seg* segs, int n, int64_t T, int64_t K, float
     const bool g = guard != nullptr && guard->k > 0 && segs[0].N <= kRelogitMaxN && K % 64 == 0 && guard->k < segs[0].N;
     uint16_t* codes = coded(Nv) ? reinterpret_cast<uint16_t*>(static_cast<unsigned char*>(ws) + meta_bytes(T, Nv)) : nullptr;
 #if defined(BASALT_ROCM)
-    (void) counts; (void) xs; (void) wsh; (void) lx; (void) lw; (void) xn; (void) wn; (void) tl; (void) g; (void) codes;
-    {
+    if (::volta::is_gfx12()) {   // the native WMMA kernel is a stub on gfx11: keep the portable path there
         const dim3 grid((unsigned) ((Nv + G12_BR - 1) / G12_BR), (unsigned) ((T + G12_BT - 1) / G12_BT));
         gemm_wmma_gfx12_kernel<<<grid, G12_NT, 0, st>>>(p);
         if (guard != nullptr) { guard->list = nullptr; guard->count = nullptr; }

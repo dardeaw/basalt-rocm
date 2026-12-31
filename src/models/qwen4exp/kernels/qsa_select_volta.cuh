@@ -14,7 +14,8 @@
 // A CTA is SV_QT queries x SV_BT blocks: the key tile stays in shared memory for the four heads, each head's query
 // rows are staged in turn; warp w holds queries 4w .. 4w + 3 (broadcast reads), lane l blocks l + 32j (a padded
 // row stride: conflict-free 16-byte reads).  Blocks < n_bid only; the tail block (n_bid, the `dead` key) is
-// sv_tail_kernel's, block_scores_kernel's own code for that block.
+// sv_tail_kernel's, block_scores_kernel's own code for that block.  RDNA3 takes 64 blocks: the tile is 49 KiB, under
+// its 64 KiB of shared memory a block (RDNA4 has its own scorer: qsa_select_scores.cuh).
 #pragma once
 
 #include "qsa_select_common.cuh"
@@ -26,9 +27,17 @@
 namespace basalt::kernels {
 namespace {
 
-constexpr int SV_QT = 32, SV_BT = 128, SV_THREADS = 256, SV_KS = IDX_DIM + 4;
+#ifdef BASALT_GFX11
+constexpr int SV_BT = 64;
+#else
+constexpr int SV_BT = 128;
+#endif
+constexpr int SV_QT = 32, SV_THREADS = 256, SV_KS = IDX_DIM + 4, SV_J = SV_BT / 32;
 constexpr int SV_SMEM = (SV_BT * SV_KS + SV_QT * IDX_DIM) * (int) sizeof(float);
-static_assert(IDX_DIM == 128 && SV_THREADS / 32 * 4 == SV_QT && SV_BT == 4 * 32, "sv tile geometry");
+static_assert(IDX_DIM == 128 && SV_THREADS / 32 * 4 == SV_QT && SV_BT == SV_J * 32, "sv tile geometry");
+#ifdef BASALT_GFX11
+static_assert(SV_SMEM <= 64 * 1024, "sv tile fits a 64 KiB LDS workgroup");
+#endif
 
 __device__ __forceinline__ float sv_chunk(const float4 k, const float4 q) {
     return __fmaf_rn(k.w, q.w, __fmaf_rn(k.z, q.z, __fmaf_rn(k.x, q.x, __fmul_rn(k.y, q.y))));
@@ -56,11 +65,11 @@ __global__ void __launch_bounds__(SV_THREADS, 1) sv_scores_kernel(const float* _
         if (b0 + r < hi) v = __ldg(reinterpret_cast<const float4*>(pooled + (b0 + r) * ps) + c);
         *reinterpret_cast<float4*>(sK + r * SV_KS + c * 4) = v;
     }
-    float score[4][4];
+    float score[4][SV_J];
 #pragma unroll
     for (int a = 0; a < 4; ++a)
 #pragma unroll
-        for (int j = 0; j < 4; ++j) score[a][j] = 0.0f;
+        for (int j = 0; j < SV_J; ++j) score[a][j] = 0.0f;
     for (int h = 0; h < IDX_HEADS; ++h) {
         __syncthreads();                    // the previous head's sQ reads are done (and, at h = 0, sK is written)
         for (int i = t; i < SV_QT * (IDX_DIM / 4); i += SV_THREADS) {
@@ -70,19 +79,19 @@ __global__ void __launch_bounds__(SV_THREADS, 1) sv_scores_kernel(const float* _
             *reinterpret_cast<float4*>(sQ + r * IDX_DIM + c * 4) = v;
         }
         __syncthreads();
-        float st[5][4][4];                  // the tree's pending left subtrees, by level
+        float st[5][4][SV_J];               // the tree's pending left subtrees, by level
 #pragma unroll
         for (int i = 0; i < 32; ++i) {
             const int c = ((i & 1) << 4) | ((i & 2) << 2) | (i & 4) | ((i & 8) >> 2) | ((i & 16) >> 4);   // bitrev5
-            float4 kv[4], qv[4];
+            float4 kv[SV_J], qv[4];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) kv[j] = *reinterpret_cast<const float4*>(sK + (lane + 32 * j) * SV_KS + 4 * c);
+            for (int j = 0; j < SV_J; ++j) kv[j] = *reinterpret_cast<const float4*>(sK + (lane + 32 * j) * SV_KS + 4 * c);
 #pragma unroll
             for (int a = 0; a < 4; ++a) qv[a] = *reinterpret_cast<const float4*>(sQ + (warp * 4 + a) * IDX_DIM + 4 * c);
 #pragma unroll
             for (int a = 0; a < 4; ++a)
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
+                for (int j = 0; j < SV_J; ++j) {
                     float v = sv_chunk(kv[j], qv[a]);
                     int lvl = 0;
 #pragma unroll
@@ -102,7 +111,7 @@ __global__ void __launch_bounds__(SV_THREADS, 1) sv_scores_kernel(const float* _
         if (qi >= nq) continue;
         const int nb = s_nbid[r];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
+        for (int j = 0; j < SV_J; ++j) {
             const int64_t b = b0 + lane + 32 * j;
             if (b < nb && b < max_blocks) out[qi * max_blocks + b] = score[a][j];
         }

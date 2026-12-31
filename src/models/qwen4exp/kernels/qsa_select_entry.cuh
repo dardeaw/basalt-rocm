@@ -74,7 +74,7 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
     }
 #endif   // basalt-volta
 #if defined(BASALT_ROCM)
-    if (nq >= 16 && reach >= 16) {
+    if (::volta::is_gfx12() && nq >= 16 && reach >= 16) {
         const dim3 grid((unsigned) ((reach + 63) / 64), (unsigned) ((nq + 15) / 16));
         block_scores_wmma_gfx12_kernel<<<grid, 128, 0, (hipStream_t) stream>>>(
             pooled, pooled_stride, dead, q_idx, steps, nq, max_blocks, reach, scores);

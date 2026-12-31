@@ -21,6 +21,12 @@
 #include <cstdlib>
 #include "basalt/log.hpp"
 
+// RDNA3 (gfx11): native f16 WMMA path for the recurrence (16-column-per-warp geometry, same C layout as gfx12).
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+#define GDN_R3 1
+#endif
+
 namespace basalt::kernels {
 namespace {
 
@@ -59,8 +65,8 @@ __host__ __device__ constexpr int square_index(int row, int col) { return row * 
 // a 16 x 16 matrix in TF32 MMA A-fragment order: lane (row % 8, col % 8 / 2) holds, per 8 columns, (row, even col),
 // (row + 8, even col), (row, odd col), (row + 8, odd col) as one 16-byte word (ninfer's control_fragment_index)
 __host__ __device__ constexpr int fragment_index(int row, int col) {
-#ifdef BASALT_ROCM
-    return row * CK + col;
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(GDN_R3)
+    return row * CK + col;   // the gfx12 / gfx11 WMMA kernels read row-major; the portable matrix_x reads fragment layout
 #else
     return (col / 8 * 32 + (row % 8) * 4 + (col % 8) / 2) * 4 + (col % 2) * 2 + row / 8;
 #endif
@@ -86,9 +92,11 @@ __device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2
 __device__ __forceinline__ void ldsm_x4_t(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
     ::volta::ldmatrix_x4<true>((r0), (r1), (r2), (r3), (a));
 }
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(GDN_R3)
+using gdn_f8_t = float __attribute__((ext_vector_type(8)));
+#endif
 #if defined(__gfx1200__) || defined(__gfx1201__)
 using gdn_s8_t = short __attribute__((ext_vector_type(8)));
-using gdn_f8_t = float __attribute__((ext_vector_type(8)));
 
 __device__ __forceinline__ gdn_f8_t gdn_wmma_bf16(gdn_s8_t a, gdn_s8_t b, gdn_f8_t c) {
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
@@ -124,6 +132,34 @@ __device__ __forceinline__ void gdn_extract_c_wmma(gdn_f8_t v, float (&out)[4], 
         if (g == i) { r0 = a0; r1 = a1; r2 = a2; r3 = a3; }
     }
     out[0] = r0; out[1] = r1; out[2] = r2; out[3] = r3;
+}
+#endif
+#if defined(GDN_R3)
+// RDNA3 (gfx11) f16 WMMA (v_wmma_f32_16x16x16_f16): 16 halfs per lane.  A: participating lane (bit0 == bit4) holds
+// the 16 k values of row lane>>1; B: lane L holds the 16 k values of column L&15; C: lane L element e is row
+// 8*(L>>4) + e, column L&15 (the same C layout as the gfx12 path).
+using gdn_h16_t = _Float16 __attribute__((ext_vector_type(16)));
+__device__ __forceinline__ gdn_f8_t gdn_wmma_r3(gdn_h16_t a, gdn_h16_t b, gdn_f8_t c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+__device__ __forceinline__ gdn_f8_t gdn_zero8() { return gdn_f8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}; }
+__device__ __forceinline__ gdn_h16_t gdn_h16_from(uint4 lo, uint4 hi) {
+    union { uint4 u[2]; gdn_h16_t v; } c;
+    c.u[0] = lo;
+    c.u[1] = hi;
+    return c.v;
+}
+__device__ __forceinline__ uint4 gdn_shfl_xor16(uint4 v) {
+    return make_uint4(__shfl_xor_sync(0xffffffffffffffffULL, v.x, 16), __shfl_xor_sync(0xffffffffffffffffULL, v.y, 16),
+                      __shfl_xor_sync(0xffffffffffffffffULL, v.z, 16), __shfl_xor_sync(0xffffffffffffffffULL, v.w, 16));
+}
+// two values rounded to BF16 (as the BF16 products round them), times a power of two, as an FP16 pair; the FP16 grid is
+// finer than BF16's over the normal range, so the code is exact except for values below FP16's normal range, whose
+// rounding error is at most 2^-25 of the column scale (2^-40 of the column's largest |value|)
+__device__ __forceinline__ unsigned gdn_pack_f16s(float x0, float x1, float sc0, float sc1) {
+    const float b0 = __bfloat162float(__float2bfloat16_rn(x0)), b1 = __bfloat162float(__float2bfloat16_rn(x1));
+    const __half2 h = __floats2half2_rn(b0 * sc0, b1 * sc1);
+    return *reinterpret_cast<const unsigned*>(&h);
 }
 #endif
 
@@ -257,7 +293,15 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
     const bool f16_packet = false;
     if (tid < G) sm.control[tid].flags[0] = 0u;
 #elif defined(BASALT_VOLTA)
+#ifdef GDN_R3
+    // gfx11: the packet always holds the 2^14-scaled FP16 codes (q/k are L2-normalized, |x| <= 1, so no overflow;
+    // values below FP16's normal range round within 2^-40 of the row's largest |value|)
+    (void) inexact;
+    __syncthreads();
+    const bool f16_packet = true;
+#else
     const bool f16_packet = __syncthreads_or(inexact) == 0;
+#endif
     if (tid < G) sm.control[tid].flags[0] = f16_packet ? 1u : 0u;
 #else
     __syncthreads();
@@ -270,6 +314,29 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
     if (f16_packet) {
         if (tid < 64) {
             const __half* a = tid < 32 ? sm.hk : sm.hq;
+#if defined(GDN_R3)
+            // gfx11: the FP16 codes on the native f16 WMMA (16x16x16, f32 sums), times 2^-28
+            const __half* b = sm.hk;
+            const int hi = lane >> 4, id16 = lane & 15;
+            const bool apart = (((lane ^ (lane >> 4)) & 1) == 0);
+            const int arow = lane >> 1;
+            gdn_f8_t acc = gdn_zero8();
+#pragma unroll
+            for (int off = 0; off < S; off += 16) {
+                gdn_h16_t af = gdn_h16_from(make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0));
+                if (apart) {
+                    const int ia = vector_index(arow, off);
+                    af = gdn_h16_from(*reinterpret_cast<const uint4*>(a + ia), *reinterpret_cast<const uint4*>(a + (ia ^ 8)));
+                }
+                const int ib = vector_index(id16, off);
+                const gdn_h16_t bf =
+                    gdn_h16_from(*reinterpret_cast<const uint4*>(b + ib), *reinterpret_cast<const uint4*>(b + (ib ^ 8)));
+                acc = gdn_wmma_r3(af, bf, acc);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i)
+                sm.gram[warp][(8 * hi + i) * CK + id16] = acc[i] * (1.0f / 268435456.0f);
+#else
             const int qp = (lane >> 2) & 3, hf = lane >> 4, li = lane & 3;
             const int ra = hf * 8 + (qp & 1) * 4 + li, rb = hf * 8 + (qp >> 1) * 4 + li;
             float acc[8] = {};
@@ -284,6 +351,7 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
                 const int r = hf * 8 + (qp & 1) * 4 + (lane & 1) + (x & 2), c = ((x >> 2) & 1) * 8 + (qp >> 1) * 4 + (lane & 2) + (x & 1);
                 sm.gram[warp][r * CK + c] = acc[x] * (1.0f / 268435456.0f);
             }
+#endif
         }
     } else
 #endif
@@ -833,6 +901,194 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
         for (int i = 0; i < 8; ++i)
             state[(size_t) (m * 16 + rbase + i) * rs + v_wmma] = st[m][i];
     }
+#elif defined(GDN_R3)
+    // RDNA3 (gfx11): 16 value columns per warp, native f16 WMMA (same geometry and C layout as the GFX12 path).
+    // The q/k packet carries 2^14-scaled FP16 codes of the BF16 q/k values; the state and Delta take one power of two
+    // per value column (from the column's largest |value|).  Every BF16 value is exact in FP16 after that scaling
+    // (FP16 has 10 mantissa bits to BF16's 7); values under FP16's normal range round within 2^-40 of the column's
+    // largest |value|.  The tensor core multiplies the codes exactly and sums in FP32; the inverse powers are exact.
+    const int id16 = lane & 15, hi = lane >> 4, rbase = 8 * hi;
+    const size_t rs = (size_t) HV * S;
+    const float scale = rsqrtf((float) S);
+    const int col = warp * 16 + id16;
+    const int v_wmma = head * S + vstart + col;
+    gdn_f8_t st[MT];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            st[m][i] = state[(size_t) (m * 16 + rbase + i) * rs + v_wmma];
+    }
+    const int ch = 2 * HK * S + head * S + vstart + col;
+    const float4 wv = *reinterpret_cast<const float4*>(conv_w + ch * 4);
+    const float w[4] = {wv.x, wv.y, wv.z, wv.w};
+    float prev0 = hist[ch * 3 + 0];
+    float prev1 = hist[ch * 3 + 1];
+    float prev2 = hist[ch * 3 + 2];
+    const bool a_part = (((lane ^ (lane >> 4)) & 1) == 0);
+    const int a_tok = lane >> 1;   // A row (token in the chunk) of a participating lane
+    const gdn_h16_t h16_zero = gdn_h16_from(make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0));
+    for (int chunk = 0; chunk < chunks; ++chunk) {
+        const int slot = chunk % ST;
+        mbar_wait(&sm.full[slot], (chunk / ST) & 1);
+        const Stage<In, DV>& sg = sm.stage[slot];
+        const ControlTile& p = sg.control;
+        float pv[8], hv[8];
+        // pred = K S, hist = Q S (f32 WMMA over the 128 keys in 16-key tiles)
+        {
+            unsigned mx = 0;
+#pragma unroll
+            for (int m = 0; m < MT; ++m)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) mx = max(mx, abs_bits(st[m][i]));
+            mx = max(mx, (unsigned) __shfl_xor_sync(0xffffffffffffffffULL, mx, 16));
+            const int ec = col_shift(mx);
+            const float sc = pow2f(ec);
+            gdn_f8_t pacc = gdn_zero8(), hacc = gdn_zero8();
+            const _Float16* kp = reinterpret_cast<const _Float16*>(sg.qk.k);
+            const _Float16* qp = reinterpret_cast<const _Float16*>(sg.qk.q);
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                uint32_t wq[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) wq[i] = gdn_pack_f16s(st[m][2 * i], st[m][2 * i + 1], sc, sc);
+                const uint4 own = make_uint4(wq[0], wq[1], wq[2], wq[3]);
+                const uint4 part = gdn_shfl_xor16(own);
+                const gdn_h16_t bf = gdn_h16_from(hi ? part : own, hi ? own : part);
+                const int idx = vector_index(a_tok, m * 16);
+                gdn_h16_t ka = h16_zero, qa = h16_zero;
+                if (a_part) {
+                    ka = gdn_h16_from(*reinterpret_cast<const uint4*>(kp + idx), *reinterpret_cast<const uint4*>(kp + (idx ^ 8)));
+                    qa = gdn_h16_from(*reinterpret_cast<const uint4*>(qp + idx), *reinterpret_cast<const uint4*>(qp + (idx ^ 8)));
+                }
+                pacc = gdn_wmma_r3(ka, bf, pacc);
+                hacc = gdn_wmma_r3(qa, bf, hacc);
+            }
+            const float un = pow2f(-14 - ec);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                pv[i] = pacc[i] * un;
+                hv[i] = hacc[i] * un;
+            }
+        }
+        // the values: the conv of rows rbase .. rbase + 7
+        float x0, x1, x2;
+        if (hi == 0) {
+            x0 = prev0; x1 = prev1; x2 = prev2;
+        } else {
+            x0 = ld1(sg.value + value_index<DV>(5, col));
+            x1 = ld1(sg.value + value_index<DV>(6, col));
+            x2 = ld1(sg.value + value_index<DV>(7, col));
+        }
+        float r[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float x = ld1(sg.value + value_index<DV>(rbase + i, col));
+            const float vi = (chunk * CK + rbase + i < T) ? conv_silu<In>(x0, x1, x2, x, w) : 0.0f;
+            x0 = x1; x1 = x2; x2 = x;
+            r[i] = vi - p.prefix[rbase + i] * pv[i];
+        }
+        if (hi == 0) {
+            prev0 = ld1(sg.value + value_index<DV>(13, col));
+            prev1 = ld1(sg.value + value_index<DV>(14, col));
+            prev2 = ld1(sg.value + value_index<DV>(15, col));
+        }
+        // Delta = solve R (lower-triangular 16x16, row-major)
+        float r_lo[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) r_lo[k] = __shfl_xor_sync(0xffffffffffffffffULL, r[k], 16);
+        float d[8];
+        if (hi == 0) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float* srow = p.solve + i * CK;
+                float acc = 0.0f;
+#pragma unroll
+                for (int k = 0; k <= i; ++k) acc = fmaf(srow[k], r[k], acc);
+                d[i] = acc;
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float* srow = p.solve + (8 + i) * CK;
+                float acc = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) acc = fmaf(srow[k], r_lo[k], acc);
+#pragma unroll
+                for (int k = 0; k <= i; ++k) acc = fmaf(srow[8 + k], r[k], acc);
+                d[i] = acc;
+            }
+        }
+        // out = diag(prefix) Q S + mqk Delta (lower-triangular 16x16, row-major)
+        float d_lo[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) d_lo[k] = __shfl_xor_sync(0xffffffffffffffffULL, d[k], 16);
+        if (hi == 0) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float* mrow = p.mqk + i * CK;
+                float acc = hv[i] * p.prefix[i];
+#pragma unroll
+                for (int k = 0; k <= i; ++k) acc = fmaf(mrow[k], d[k], acc);
+                const int t0 = chunk * CK + i;
+                if (t0 < T) y[((int64_t) t0 * HV + head) * S + vstart + col] = __float2bfloat16_rn(acc * scale);
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float* mrow = p.mqk + (8 + i) * CK;
+                float acc = hv[i] * p.prefix[8 + i];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) acc = fmaf(mrow[k], d_lo[k], acc);
+#pragma unroll
+                for (int k = 0; k <= i; ++k) acc = fmaf(mrow[8 + k], d[k], acc);
+                const int t0 = chunk * CK + 8 + i;
+                if (t0 < T) y[((int64_t) t0 * HV + head) * S + vstart + col] = __float2bfloat16_rn(acc * scale);
+            }
+        }
+        // S = decay S + K^T diag(suffix) Delta
+        {
+            const float decay = p.prefix[CK - 1];
+            float dx[8];
+            unsigned mx = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                dx[i] = d[i] * p.suffix[rbase + i];
+                mx = max(mx, abs_bits(dx[i]));
+            }
+            mx = max(mx, (unsigned) __shfl_xor_sync(0xffffffffffffffffULL, mx, 16));
+            const int ed = col_shift(mx);
+            const float scd = pow2f(ed);
+            uint32_t wq[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) wq[i] = gdn_pack_f16s(dx[2 * i], dx[2 * i + 1], scd, scd);
+            const uint4 own = make_uint4(wq[0], wq[1], wq[2], wq[3]);
+            const uint4 part = gdn_shfl_xor16(own);
+            const gdn_h16_t db = gdn_h16_from(hi ? part : own, hi ? own : part);
+            const float un = pow2f(-14 - ed);
+            const _Float16* kh = reinterpret_cast<const _Float16*>(sg.qk.k);
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                gdn_h16_t ka = h16_zero;
+                if (a_part) {
+                    const int key = m * 16 + (lane >> 1);
+#pragma unroll
+                    for (int t = 0; t < 16; ++t) ka[t] = kh[vector_index(t, key)];
+                }
+                const gdn_f8_t u = gdn_wmma_r3(ka, db, gdn_zero8());
+#pragma unroll
+                for (int e = 0; e < 8; ++e) st[m][e] = fmaf(u[e], un, st[m][e] * decay);
+            }
+        }
+        __syncwarp();
+        if (lane == 0) mbar_arrive(&sm.empty[slot]);
+    }
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+            state[(size_t) (m * 16 + rbase + i) * rs + v_wmma] = st[m][i];
+    }
 #else
     const int g = lane / 4, t = lane & 3;
     const size_t rs = (size_t) HV * S;   // state row stride: state[key][value head][value]
@@ -1081,7 +1337,7 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
 }
 
 template <class In, int HV, int DV>
-#ifdef BASALT_ROCM
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(GDN_R3)
 __global__ void __launch_bounds__((DV / 16 + 1) * 32, 1) gdn_chunk_kernel(float* __restrict__ state, const float* __restrict__ hist,
 #else
 __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __restrict__ state, const float* __restrict__ hist,
@@ -1091,8 +1347,8 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
                                                                      const QkChunk* __restrict__ qk,
                                                                      const Control* __restrict__ ctl,
                                                                      __hip_bfloat16* __restrict__ y, int T) {
-#ifdef BASALT_ROCM
-    constexpr int NC = DV / 16;   // consumer warps (16 value cols/warp on GFX12)
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(GDN_R3)
+    constexpr int NC = DV / 16;   // consumer warps (16 value cols/warp on GFX12 / gfx11 WMMA)
 #else
     constexpr int NC = DV / 8;   // consumer warps
 #endif
@@ -1292,13 +1548,13 @@ template <class In, int HV, int DV> void launch_chunk(float* state, const float*
         }
         attr[dev].store(true, std::memory_order_release);
     }
-#ifdef BASALT_ROCM
-    gdn_chunk_kernel<In, HV, DV><<<HV * (S / DV), (DV / 16 + 1) * 32, sizeof(ChunkShared<In, DV>), s>>>(state, hist, qkv, conv_w,
-                                                                                                 qk, ctl, y, T);
+#if defined(BASALT_ROCM)
+    const int nthreads = (::volta::is_gfx12() || ::volta::is_gfx11()) ? (DV / 16 + 1) * 32 : (DV / 8 + 1) * 32;
 #else
-    gdn_chunk_kernel<In, HV, DV><<<HV * (S / DV), (DV / 8 + 1) * 32, sizeof(ChunkShared<In, DV>), s>>>(state, hist, qkv, conv_w,
-                                                                                                qk, ctl, y, T);
+    const int nthreads = (DV / 8 + 1) * 32;
 #endif
+    gdn_chunk_kernel<In, HV, DV><<<HV * (S / DV), nthreads, sizeof(ChunkShared<In, DV>), s>>>(state, hist, qkv, conv_w,
+                                                                                                qk, ctl, y, T);
 }
 
 }  // namespace

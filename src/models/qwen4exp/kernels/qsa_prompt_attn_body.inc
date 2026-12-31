@@ -42,10 +42,41 @@ __device__ __forceinline__ uint32_t pack_h2(float lo_k, float hi_k) {   // eleme
 namespace Q4_NS {
 namespace {
 
+// RDNA3 runs the native 16x16x16 f16 WMMA kernel for the int8 and fp16 KV kinds.
 template <int KIND, bool GATE>
 bool launch_warp(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                const QsaShapes& s, float* attn, int64_t n_q, hipStream_t st, const float* qf, uint16_t* o16) {
     if ((reinterpret_cast<uintptr_t>(q) & 15) != 0) return false;   // the kernel reads q in float4s: the caller falls back
+    static std::atomic<bool> attr_r3[64];
+    int dev0 = 0;
+    hipGetDevice(&dev0);
+    if constexpr (KIND != KV3_NVFP4) {
+        if (::volta::is_gfx11() && dev0 >= 0 && dev0 < 64) {
+            const int bytes = (int) sizeof(SmemR3<KIND>);
+            if (!attr_r3[dev0].load(std::memory_order_acquire)) {
+                if (hipFuncSetAttribute(reinterpret_cast<const void*>(prompt_attn_warp_kernel_r3<KIND, GATE>),
+                                        hipFuncAttributeMaxDynamicSharedMemorySize, bytes) != hipSuccess) {
+                    hipGetLastError();
+                    return false;
+                }
+                attr_r3[dev0].store(true, std::memory_order_release);
+            }
+            const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
+            for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
+                const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
+                prompt_attn_warp_kernel_r3<KIND, GATE><<<dim3((unsigned) nb, (unsigned) s.n_head_kv), THREADS, bytes, st>>>(
+                    q + q0 * s.n_head * HD, pools, ids + q0 * cap, steps + q0 * kStepCount, (int) s.n_head_kv,
+                    (int) s.page_size, scale_log2, GATE ? nullptr : attn + q0 * s.n_head * HD, (int) cap,
+                    GATE ? qf + q0 * s.n_head * 2 * HD : nullptr, GATE ? o16 + q0 * s.n_head * HD : nullptr);
+            }
+            const hipError_t e = hipGetLastError();
+            if (e != hipSuccess) {
+                basalt::log::error("basalt", "qsa_prompt_attn_batch (rdna3): %s", hipGetErrorString(e));
+                std::exit(1);
+            }
+            return true;
+        }
+    }
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device (a layer split runs this on several)
     int dev = 0;
     hipGetDevice(&dev);
