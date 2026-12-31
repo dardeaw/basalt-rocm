@@ -142,5 +142,5 @@ bool wmma_q8_takes(int64_t rows) {
         const char* e = std::getenv("BASALT_Q8_DP4A");
         return e != nullptr && *e != '\0' && *e != '0';
     }();
-    return !off && rows >= 96;
+    return !off && rows >= 96 && ::volta::is_gfx12();   // the WMMA kernel is an empty stub outside gfx12
 }

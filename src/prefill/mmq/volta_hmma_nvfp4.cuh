@@ -1,6 +1,9 @@
 #include "hip/hip_runtime.h"
 #pragma once
 #ifdef BASALT_VOLTA
+#if defined(BASALT_ROCM) && defined(__HIPCC__)
+#include "rocm/rocm_compat.cuh"
+#endif
 // basalt-volta: the NVFP4 expert product of a prompt chunk on Volta's tensor cores (mma.sync.m8n8k4, f16 in, f32
 // accumulate), with the weights pre-scaled: each E2M1 value (ggml's doubled integer, |w| <= 12) times its 16-value
 // group's UE4M3 scale dA (as basalt's ggml_cuda_mmq_nvfp4_scale: half the UE4M3 value, 2^-10..224) is exact in f16
@@ -1296,6 +1299,9 @@ static inline int num_sms() {
 // Whether the kernel beats the MMQ: its kBM x kBN tiles leave a small product's SMs idle (about half the SMs' worth
 // of blocks and 32 activation rows an expert on average or more; below that the MMQ's 64-row tiles and stream-k win)
 static inline bool worthwhile(const int64_t nrows_x, const int64_t total_rows, const int n_experts) {
+#ifdef BASALT_ROCM
+    if (!::volta::is_gfx12()) return false;   // the native kernels are gfx12-only (empty on gfx11)
+#endif
     const int64_t blocks = nrows_x / kBM * (total_rows / kBN + n_experts / 2);
     return 2 * blocks >= num_sms() && total_rows >= 32 * (int64_t) n_experts;
 }

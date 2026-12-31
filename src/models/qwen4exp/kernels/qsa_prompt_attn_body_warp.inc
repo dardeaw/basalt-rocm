@@ -751,5 +751,400 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     }
 }
 
+// ---- RDNA3 (gfx11) native WMMA path for the int8 and fp16 KV kinds ------------------------------------------------
+// RDNA3's v_wmma_f32_16x16x16_f16_w32 replaces the emulated m16n8k16 pairs one 16x16x16 tile at a time. Layout
+// (RDNA3 ISA): A lane L holds A[L%16][k=0..15]; B lane L holds B[k=0..15][L%16] (lanes 0..15 and 16..31 carry
+// replicas); C lane L holds C[2e + (L>>4)][L&15] for e = 0..7.  With G query heads (rows 0..G-1, G = 8 here) only
+// e = 0..3 of C are real rows: a score is kept per lane as 4 rows x its cell column, and the softmax max/sum reduce
+// over the 16 lanes of the lane's half (the columns).  The 16-cell tiles and 16-dim groups match the MMA shape, and
+// the int8 and fp16 tiles are read straight from the staged shared memory in the WMMA instruction's operand order.
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
+    defined(__gfx1150__) || defined(__gfx1151__)
+#define QSA_R3_WMMA 1
+#endif
+
+using r3_h16 = __fp16 __attribute__((ext_vector_type(16)));
+using r3_f8 = float __attribute__((ext_vector_type(8)));
+union R3H16 {
+    r3_h16 v;
+    uint32_t w[8];
+};
+template <int KIND>
+struct SmemR3 {
+    static constexpr int STAGE = KIND == KV3_FP16 ? F16_TILE_BYTES : HALF_BYTES;
+    static constexpr int PASSES = KIND == KV3_FP16 ? 2 : 4;
+    static constexpr int PD = HD / PASSES;
+    static constexpr int OWSTRIDE = PD + 16;
+    static constexpr int QSTRIDE = HD + 8;
+    static constexpr int PSTRIDE = 24;
+    alignas(16) __half q[G * QSTRIDE];
+    alignas(16) __half p[NWARP * G * PSTRIDE];
+    alignas(16) unsigned char stage[NWARP * STAGE];
+    float qmax[NWARP];
+    float mw[NWARP][16];
+    float lw[NWARP][16];
+};
+static_assert(sizeof(SmemR3<KV3_INT8>) <= 64 * 1024, "rdna3 smem");
+static_assert(sizeof(SmemR3<KV3_FP16>) <= 64 * 1024, "rdna3 smem");
+static_assert(NWARP * G * SmemR3<KV3_INT8>::OWSTRIDE * (int) sizeof(float) <= NWARP * SmemR3<KV3_INT8>::STAGE,
+              "rdna3 merge overlay fits the stages");
+static_assert(NWARP * G * SmemR3<KV3_FP16>::OWSTRIDE * (int) sizeof(float) <= NWARP * SmemR3<KV3_FP16>::STAGE,
+              "rdna3 merge overlay fits the stages");
+constexpr int R3_NE = (G + 1) / 2;   // C rows 2e + hpar < G
+
+__device__ __forceinline__ r3_h16 r3_zero() {
+    R3H16 u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) u.w[i] = 0;
+    return u.v;
+}
+__device__ __forceinline__ r3_h16 r3_words(const uint32_t (&w)[8]) {
+    R3H16 u;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) u.w[i] = w[i];
+    return u.v;
+}
+__device__ __forceinline__ r3_h16 r3_load16(const __half* p) {
+    R3H16 u;
+    const uint4 a = *reinterpret_cast<const uint4*>(p);
+    const uint4 b = *reinterpret_cast<const uint4*>(p + 8);
+    u.w[0] = a.x; u.w[1] = a.y; u.w[2] = a.z; u.w[3] = a.w;
+    u.w[4] = b.x; u.w[5] = b.y; u.w[6] = b.z; u.w[7] = b.w;
+    return u.v;
+}
+__device__ __forceinline__ r3_h16 r3_from_u4pair(const uint4& a, const uint4& b) {
+    R3H16 u;
+    u.w[0] = a.x; u.w[1] = a.y; u.w[2] = a.z; u.w[3] = a.w;
+    u.w[4] = b.x; u.w[5] = b.y; u.w[6] = b.z; u.w[7] = b.w;
+    return u.v;
+}
+__device__ __forceinline__ r3_h16 r3_from_i8x16(const uint4& cv) {
+    R3H16 u;
+    uint32_t lo, hi;
+    widen_codes(cv.x, lo, hi); u.w[0] = lo; u.w[1] = hi;
+    widen_codes(cv.y, lo, hi); u.w[2] = lo; u.w[3] = hi;
+    widen_codes(cv.z, lo, hi); u.w[4] = lo; u.w[5] = hi;
+    widen_codes(cv.w, lo, hi); u.w[6] = lo; u.w[7] = hi;
+    return u.v;
+}
+__device__ __forceinline__ r3_f8 r3_wmma(const r3_h16& a, const r3_h16& b, const r3_f8& c) {
+    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+}
+
+template <int KIND, bool GATE>
+__global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel_r3(const float* __restrict__ q, QsaAttnPools p,
+                                                                       const int32_t* __restrict__ ids,
+                                                                       const int32_t* __restrict__ steps, int n_kv_heads,
+                                                                       int page_size, float scale_log2,
+                                                                       float* __restrict__ attn, int cap,
+                                                                       const float* __restrict__ qf,
+                                                                       uint16_t* __restrict__ o16) {
+#if defined(QSA_R3_WMMA)
+    static_assert(G >= 1 && G <= 16 && G % 2 == 0, "rdna3 r3 kernel keeps G <= 16 real rows of the WMMA tile");
+    static_assert(KIND == KV3_INT8 || KIND == KV3_FP16, "rdna3 r3 kernel covers int8 and fp16 KV");
+    using R3S = SmemR3<KIND>;
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    R3S& S = *reinterpret_cast<R3S*>(smem_raw);
+    const int qi = blockIdx.x, kvh = blockIdx.y;
+    const int n_head = n_kv_heads * G;
+    q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    if constexpr (!GATE) attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+    if constexpr (GATE) {
+        o16 += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
+        qf += (size_t) qi * n_head * 2 * HD + (size_t) kvh * G * 2 * HD + HD;
+    }
+    ids += (size_t) qi * cap;
+    const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int col = lane & 15;      // cell within the tile (QK column), and dim within a 16-dim tile (PV column)
+    const int hpar = lane >> 4;     // 0: even C rows (0,2,4,6), 1: odd C rows (1,3,5,7)
+
+    // q: one power-of-two prescale over the KV head's G rows, then FP16 rows in natural dim order (padded S.q)
+    float qm = 0.0f;
+    {
+        const float4* qv = reinterpret_cast<const float4*>(q);
+        for (int i = t; i < G * HD / 4; i += THREADS) {
+            const float4 v = qv[i];
+            qm = fmaxf(qm, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
+    if (lane == 0) S.qmax[warp] = qm;
+    __syncthreads();
+    qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
+    int qe = 0;
+    if (qm > 0.0f) frexpf(qm, &qe);
+    const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
+    for (int i = t; i < G * HD; i += THREADS) {
+        const int r = i / HD, d = i - r * HD;
+        S.q[r * R3S::QSTRIDE + d] = __float2half_rn(q[(size_t) r * HD + d] * qup);
+    }
+    __syncthreads();
+
+    const int n_tiles = (n + TILE - 1) / TILE;
+    unsigned char* const stg = S.stage + (size_t) warp * R3S::STAGE;
+    auto cell_of = [&](int tile) -> int {
+        const int c = tile * TILE + col;
+        return c < n ? __ldg(ids + c) : -1;
+    };
+    auto row_of = [&](int cell) -> long long {
+        if (cell < 0) return -1;
+        const long long page = (long long) __ldg(p.page_table + cell / page_size);
+        return (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+    };
+    auto issue_i8 = [&](long long r, const int8_t* codes, const void* scales) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int row = 2 * j + hpar, c = col;
+            const long long rr = __shfl_sync(0xffffffffu, r, row);
+            const bool ok = rr >= 0;
+            cp_async_zfill<16>(stg + swz16(row, KROW, c), codes + (ok ? (size_t) rr * HD + c * 16 : 0), ok);
+        }
+        if (lane < 16) {
+            const bool ok = r >= 0;
+            const unsigned char* sc = reinterpret_cast<const unsigned char*>(scales);
+            cp_async_zfill<8>(stg + TILE * KROW + lane * 8, ok ? (const void*) (sc + r * 8) : (const void*) sc, ok);
+        }
+    };
+    auto issue_f16 = [&](int cell, const uint16_t* pool) {
+        const long long r = row_of(cell);
+#pragma unroll
+        for (int row = 0; row < TILE; ++row) {
+            const long long rr = __shfl_sync(0xffffffffu, r, row);
+            const bool ok = rr >= 0;
+            cp_async_zfill<16>(stg + swz16(row, F16_ROW, lane), pool + (ok ? (size_t) rr * HD + lane * 8 : 0), ok);
+        }
+    };
+    auto load_qfrag = [&](int db) -> r3_h16 {
+        const int r = lane & 15;
+        if (r < G) return r3_load16(S.q + r * R3S::QSTRIDE + db * 16);
+        return r3_zero();
+    };
+
+    float o[HD / 16][R3_NE];
+#pragma unroll
+    for (int db = 0; db < HD / 16; ++db)
+#pragma unroll
+        for (int e = 0; e < R3_NE; ++e) o[db][e] = 0.0f;
+    float m[R3_NE], l[R3_NE];
+#pragma unroll
+    for (int e = 0; e < R3_NE; ++e) { m[e] = -INFINITY; l[e] = 0.0f; }
+    __half* const psm = S.p + (size_t) warp * G * R3S::PSTRIDE;
+    const int my_tiles = warp < n_tiles ? (n_tiles - warp + NWARP - 1) / NWARP : 0;
+    const r3_f8 zero8 = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    for (int j = 0; j < my_tiles; ++j) {
+        const int tile = warp + j * NWARP;
+        const int cell0 = cell_of(tile);
+        // ---- K tile
+        if constexpr (KIND == KV3_FP16) issue_f16(cell0, p.k_pool);
+        else issue_i8(row_of(cell0), p.k_q, p.k_scale);
+        __threadfence_block();
+        __syncwarp();
+        // ---- q.k: 16 x 16 cells per tile, 16 dims a WMMA step
+        r3_f8 score = zero8;
+        if constexpr (KIND == KV3_FP16) {
+#pragma unroll
+            for (int db = 0; db < HD / 16; ++db) {
+                const r3_h16 a = load_qfrag(db);
+                const uint4 k0 = *reinterpret_cast<const uint4*>(stg + swz16(col, F16_ROW, 2 * db));
+                const uint4 k1 = *reinterpret_cast<const uint4*>(stg + swz16(col, F16_ROW, 2 * db + 1));
+                score = r3_wmma(a, r3_from_u4pair(k0, k1), score);
+            }
+        } else {
+            const __half* ksc = reinterpret_cast<const __half*>(stg + TILE * KROW);
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                r3_f8 acc = zero8;
+#pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    const int db = g * 4 + kk;
+                    const r3_h16 a = load_qfrag(db);
+                    const uint4 cv = *reinterpret_cast<const uint4*>(stg + swz16(col, KROW, db));
+                    acc = r3_wmma(a, r3_from_i8x16(cv), acc);
+                }
+                const float ks = __half2float(ksc[col * 4 + g]);
+#pragma unroll
+                for (int e = 0; e < R3_NE; ++e) score[e] = fmaf(ks, acc[e], score[e]);
+            }
+        }
+        // QK consumed the K tile: the same buffer takes the V tile
+        __syncwarp();
+        if constexpr (KIND == KV3_FP16) issue_f16(cell0, p.v_pool);
+        else issue_i8(row_of(cell0), p.v_q, p.v_scale);
+        __threadfence_block();
+        __syncwarp();
+        // ---- online softmax over the tile's cells (the 16 lanes of the lane's half)
+        const bool live = tile * TILE + col < n;
+        float sc[R3_NE], bm[R3_NE], pr[R3_NE];
+#pragma unroll
+        for (int e = 0; e < R3_NE; ++e) { sc[e] = live ? score[e] * qdown : -INFINITY; bm[e] = sc[e]; }
+#pragma unroll
+        for (int x = 1; x < 16; x <<= 1)
+#pragma unroll
+            for (int e = 0; e < R3_NE; ++e) bm[e] = fmaxf(bm[e], __shfl_xor_sync(0xffffffffu, bm[e], x));
+#pragma unroll
+        for (int e = 0; e < R3_NE; ++e) {
+            const float old = m[e], nm = fmaxf(old, bm[e]);
+            const float al = old == -INFINITY ? 0.0f : ex2(old - nm);
+            pr[e] = sc[e] == -INFINITY ? 0.0f : ex2(sc[e] - nm);
+            l[e] = fmaf(l[e], al, pr[e]);
+            m[e] = nm;
+            if (__any_sync(0xffffffffu, al != 1.0f)) {
+#pragma unroll
+                for (int db = 0; db < HD / 16; ++db) o[db][e] *= al;
+            }
+        }
+        // ---- V scale shift (int8) and P into shared memory
+        float up = 1.0f;
+        __half down_h = __float2half_rn(1.0f);
+        if constexpr (KIND == KV3_INT8) {
+            const __half* vsc = reinterpret_cast<const __half*>(stg + TILE * KROW);
+            const __half2 pair = *reinterpret_cast<const __half2*>(vsc + 2 * lane);
+            float vmax = fmaxf(fabsf(__low2float(pair)), fabsf(__high2float(pair)));
+#pragma unroll
+            for (int x = 16; x > 0; x >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, x));
+            int shift = 0;
+            while (shift < 14 && ldexpf(vmax, -shift) > 256.0f) ++shift;
+            up = ldexpf(1.0f, shift);
+            down_h = __float2half_rn(ldexpf(1.0f, -shift));
+        }
+#pragma unroll
+        for (int e = 0; e < R3_NE; ++e) {
+            const int r = 2 * e + hpar;
+            psm[r * R3S::PSTRIDE + col] = __float2half_rn(pr[e] * up);
+        }
+        __syncwarp();
+        // ---- p.v: A = P (rows = query heads, k = cells), B column = dim within the 16-dim tile
+        r3_h16 pa = r3_zero();
+        {
+            const int r = lane & 15;
+            if (r < G) pa = r3_load16(psm + r * R3S::PSTRIDE);
+        }
+        if constexpr (KIND == KV3_FP16) {
+#pragma unroll
+            for (int db = 0; db < HD / 16; ++db) {
+                const int d = db * 16 + col;
+                const int chunk = d >> 3, hoff = d & 7;
+                R3H16 bu;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t h0 = *reinterpret_cast<const uint16_t*>(stg + swz16(2 * j, F16_ROW, chunk) + 2 * hoff);
+                    const uint32_t h1 = *reinterpret_cast<const uint16_t*>(stg + swz16(2 * j + 1, F16_ROW, chunk) + 2 * hoff);
+                    bu.w[j] = h0 | (h1 << 16);
+                }
+                const r3_f8 tmp = r3_wmma(pa, bu.v, zero8);
+#pragma unroll
+                for (int e = 0; e < R3_NE; ++e) o[db][e] += tmp[e];
+            }
+        } else {
+            const __half* vsc = reinterpret_cast<const __half*>(stg + TILE * KROW);
+#pragma unroll
+            for (int g = 0; g < 4; ++g) {
+                __half2 sph[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const __half s0 = __hmul(vsc[(2 * j) * 4 + g], down_h);
+                    const __half s1 = __hmul(vsc[(2 * j + 1) * 4 + g], down_h);
+                    sph[j] = __halves2half2(s0, s1);
+                }
+#pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    const int db = g * 4 + kk;
+                    uint32_t w[4] = {0, 0, 0, 0};
+#pragma unroll
+                    for (int c = 0; c < 16; ++c) {
+                        const uint32_t b = stg[swz16(c, KROW, db) + col];
+                        w[c >> 2] |= b << (8 * (c & 3));
+                    }
+                    R3H16 bu;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        uint32_t lo, hi;
+                        widen_codes(w[j], lo, hi);
+                        __half2 lh = __hmul2(*reinterpret_cast<const __half2*>(&lo), sph[2 * j]);
+                        __half2 hh = __hmul2(*reinterpret_cast<const __half2*>(&hi), sph[2 * j + 1]);
+                        bu.w[2 * j] = *reinterpret_cast<const uint32_t*>(&lh);
+                        bu.w[2 * j + 1] = *reinterpret_cast<const uint32_t*>(&hh);
+                    }
+                    const r3_f8 tmp = r3_wmma(pa, bu.v, zero8);
+#pragma unroll
+                    for (int e = 0; e < R3_NE; ++e) o[db][e] += tmp[e];
+                }
+            }
+        }
+        __syncwarp();
+    }
+    // ---- l is each lane's column partial: sum over the tile's columns (the 16 lanes of its half)
+#pragma unroll
+    for (int e = 0; e < R3_NE; ++e)
+#pragma unroll
+        for (int x = 1; x < 16; x <<= 1) l[e] += __shfl_xor_sync(0xffffffffu, l[e], x);
+    if (col == 0) {
+#pragma unroll
+        for (int e = 0; e < R3_NE; ++e) {
+            const int r = 2 * e + hpar;
+            S.mw[warp][r] = m[e];
+            S.lw[warp][r] = l[e];
+        }
+    }
+    __syncthreads();
+    // ---- merge the warps' partial softmaxes and write the gated (or float) output, a dim slice a pass
+    float* const mrg = reinterpret_cast<float*>(&S.stage[0]);
+#pragma unroll
+    for (int pass = 0; pass < R3S::PASSES; ++pass) {
+        if (pass > 0) __syncthreads();
+        const int db0 = pass * (R3S::PD / 16), db1 = db0 + R3S::PD / 16;
+        float f[R3_NE];
+#pragma unroll
+        for (int e = 0; e < R3_NE; ++e) {
+            const int r = 2 * e + hpar;
+            float Mr = -INFINITY;
+#pragma unroll
+            for (int w = 0; w < NWARP; ++w) Mr = fmaxf(Mr, S.mw[w][r]);
+            f[e] = m[e] == -INFINITY ? 0.0f : ex2(m[e] - Mr);
+        }
+#pragma unroll
+        for (int db = db0; db < db1; ++db)
+#pragma unroll
+            for (int e = 0; e < R3_NE; ++e) {
+                const int r = 2 * e + hpar;
+                mrg[(size_t) (warp * G + r) * R3S::OWSTRIDE + (db * 16 + col - pass * R3S::PD)] = o[db][e] * f[e];
+            }
+        __syncthreads();
+        constexpr int PER = R3S::PD / 4;
+        for (int i = t; i < G * PER; i += THREADS) {
+            const int r = i / PER, dl = (i % PER) * 4;
+            float Mr = -INFINITY;
+#pragma unroll
+            for (int w = 0; w < NWARP; ++w) Mr = fmaxf(Mr, S.mw[w][r]);
+            float L = 0.0f;
+            float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+            for (int w = 0; w < NWARP; ++w) {
+                const float mw = S.mw[w][r];
+                L += mw == -INFINITY ? 0.0f : S.lw[w][r] * ex2(mw - Mr);
+                const float4 v = *reinterpret_cast<const float4*>(mrg + (size_t) (w * G + r) * R3S::OWSTRIDE + dl);
+                acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+            }
+            const float inv = L > 0.0f ? 1.0f / L : 0.0f;
+            const float4 a = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
+            const int d = pass * R3S::PD + dl;
+            if constexpr (GATE) {
+                const float4 g = *reinterpret_cast<const float4*>(qf + (size_t) r * 2 * HD + d);
+                *reinterpret_cast<ushort4*>(o16 + (size_t) r * HD + d) =
+                    make_ushort4(gate_out(a.x, g.x), gate_out(a.y, g.y), gate_out(a.z, g.z), gate_out(a.w, g.w));
+            } else {
+                *reinterpret_cast<float4*>(attn + (size_t) r * HD + d) = a;
+            }
+        }
+    }
+#else
+    (void) q; (void) p; (void) ids; (void) steps; (void) n_kv_heads; (void) page_size; (void) scale_log2;
+    (void) attn; (void) cap; (void) qf; (void) o16;
+#endif
+}
+
 }  // namespace
 }  // namespace Q4_NS

@@ -24,6 +24,24 @@
 
 namespace basalt::kernels {
 
+#if defined(BASALT_ROCM)
+namespace {
+// The BF16 WMMA scorer's body is compiled only for gfx1200/gfx1201 (its code object is empty elsewhere): launch it only
+// on those cards. gfx11 (RDNA3) and older keep the portable FP32 kernel instead of an empty kernel that writes no scores.
+bool scores_wmma_gfx12_ok() {
+    static const bool ok = [] {
+        int dev = 0;
+        if (hipGetDevice(&dev) != hipSuccess) { hipGetLastError(); return false; }
+        hipDeviceProp_t p{};
+        if (hipGetDeviceProperties(&p, dev) != hipSuccess) { hipGetLastError(); return false; }
+        const char* a = p.gcnArchName;
+        return a[0] == 'g' && a[1] == 'f' && a[2] == 'x' && a[3] == '1' && a[4] == '2' && a[5] == '0';
+    }();
+    return ok;
+}
+}  // namespace
+#endif
+
 void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
                       bool skip_identity) {
@@ -74,7 +92,7 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
     }
 #endif   // basalt-volta
 #if defined(BASALT_ROCM)
-    if (nq >= 16 && reach >= 16) {
+    if (scores_wmma_gfx12_ok() && nq >= 16 && reach >= 16) {
         const dim3 grid((unsigned) ((reach + 63) / 64), (unsigned) ((nq + 15) / 16));
         block_scores_wmma_gfx12_kernel<<<grid, 128, 0, (hipStream_t) stream>>>(
             pooled, pooled_stride, dead, q_idx, steps, nq, max_blocks, reach, scores);

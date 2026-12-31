@@ -145,6 +145,21 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
 namespace basalt::kernels {
 namespace {
 
+// RDNA3 (gfx11*) dropped the m8n8k4 warp-matrix instructions: the native kernel takes an illegal instruction there
+// and the emulated one computes wrong shapes, so the union path refuses the card and the caller falls back to the
+// gated, batch and decode attention kernels, which are portable.
+bool union_arch_ok() {
+    static const bool ok = [] {
+        int dev = 0;
+        if (hipGetDevice(&dev) != hipSuccess) return true;
+        hipDeviceProp_t p{};
+        if (hipGetDeviceProperties(&p, dev) != hipSuccess) return true;
+        const char* a = p.gcnArchName;
+        return !(a[0] == 'g' && a[1] == 'f' && a[2] == 'x' && a[3] == '1' && a[4] == '1');
+    }();
+    return ok;
+}
+
 // The shared-memory opt-in of a kernel, once a device (it also loads the kernel: lazy loading takes tens of milliseconds
 // at the first call, which qsa_prompt_union_warm moves to the start)
 template <bool Q8, bool GATE, bool BF, int H = UHEADS>
@@ -295,6 +310,7 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
                            int64_t n_q, void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes,
                            float* q_scales) {
     if (n_q <= 0) return true;
+    if (!union_arch_ok()) return false;
 #if defined(BASALT_ROCM)
     // Flash-Next: 12 query heads a KV head, as two CTAs of six (INT8 KV; the o-projection's int8 image is not written)
     const bool heads12 = !BF && s.n_head == (int64_t) 12 * s.n_head_kv && pools.k_q && !pools.k_q4 && !q_codes;

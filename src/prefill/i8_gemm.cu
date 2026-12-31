@@ -870,6 +870,92 @@ __global__ void __launch_bounds__(VNT) volta_gemm_kernel(const __grid_constant__
 #endif
 }
 
+#ifdef BASALT_ROCM
+// The portable dp4a tile kernel for cards without the gfx12 native WMMA path (gfx1100 / RDNA3): 64 tokens x 64 rows a
+// CTA, the body above's geometry (the native VBT=128/VLD=BK+8 constants belong to the gfx12 kernel only).
+constexpr int VBT_DP = 64, VLD_DP = BK + 4;
+__global__ void __launch_bounds__(VNT) volta_gemm_dp4a_kernel(const __grid_constant__ Args p, const void* __restrict__ act,
+                                                              int64_t K) {
+    __shared__ __align__(16) unsigned char sa[VBT_DP * VLD_DP];
+    __shared__ __align__(16) unsigned char sw_[VBR * VLD_DP];
+    static_assert(VBT_DP * VLD_DP == 64 * 132 && VBR * VLD_DP == 64 * 132, "dp4a tile");
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    int tile = blockIdx.x, si = 0;
+    while (si + 1 < p.nseg && tile >= p.seg[si].rows / VBR) { tile -= p.seg[si].rows / VBR; ++si; }
+    const Seg sg = p.seg[si];
+    const int row0 = tile * VBR, tok0 = blockIdx.y * VBT_DP;
+    const int8_t* W = reinterpret_cast<const int8_t*>(p.tm[1 + si].w[0]);
+    const int8_t* A = static_cast<const int8_t*>(act);
+    int acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0;
+    for (int64_t k0 = 0; k0 < K; k0 += BK) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int it = tid + h * VNT, r = it >> 3, c = (it & 7) * 16;
+            const int tk = tok0 + r;
+            uint4 av = make_uint4(0, 0, 0, 0);
+            if (tk < p.ntok) av = __ldg(reinterpret_cast<const uint4*>(A + (int64_t) tk * K + k0 + c));
+            const uint4 wv = __ldg(reinterpret_cast<const uint4*>(W + (int64_t) (row0 + r) * K + k0 + c));
+            unsigned* da = reinterpret_cast<unsigned*>(sa + r * VLD_DP + c);
+            unsigned* dw = reinterpret_cast<unsigned*>(sw_ + r * VLD_DP + c);
+            da[0] = av.x; da[1] = av.y; da[2] = av.z; da[3] = av.w;
+            dw[0] = wv.x; dw[1] = wv.y; dw[2] = wv.z; dw[3] = wv.w;
+        }
+        __syncthreads();
+        if (sg.planes) {
+            const int r = tid >> 2, j = tid & 3;
+            const unsigned char* rb = sw_ + r * VLD_DP;
+            const unsigned* n = reinterpret_cast<const unsigned*>(rb + 16 * j);
+            const unsigned* t = reinterpret_cast<const unsigned*>(rb + 64 + 8 * j);
+            const unsigned* l = reinterpret_cast<const unsigned*>(rb + 96 + 8 * j);
+            basalt::kernels::i8p::Block b;
+            b.nib = make_uint4(n[0], n[1], n[2], n[3]);
+            b.top = make_uint2(t[0], t[1]);
+            b.low = make_uint2(l[0], l[1]);
+            uint32_t q[8];
+            basalt::kernels::i8p::codes(b, q);
+            __syncthreads();
+            unsigned* d = reinterpret_cast<unsigned*>(sw_ + r * VLD_DP + 32 * j);
+#pragma unroll
+            for (int x = 0; x < 8; ++x) d[x] = q[x];
+            __syncthreads();
+        }
+#pragma unroll 8
+        for (int w = 0; w < BK / 4; ++w) {
+            int a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = *reinterpret_cast<const int*>(sa + (ty + 16 * i) * VLD_DP + 4 * w);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) b[j] = *reinterpret_cast<const int*>(sw_ + (tx + 16 * j) * VLD_DP + 4 * w);
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = __dp4a(a[i], b[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int tk = tok0 + ty + 16 * i;
+        if (tk >= p.ntok) continue;
+        const float s_a = p.a_scale[tk];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = row0 + tx + 16 * j;
+            const float v = i8_value(acc[i][j], s_a, sg.scale[r]);
+            if (p.epi == (int) Epilogue::StoreBF16) {
+                static_cast<__hip_bfloat16*>(sg.dst)[(int64_t) tk * sg.ld + r] = __float2bfloat16_rn(v);
+            } else {
+                float* o = static_cast<float*>(sg.dst) + (int64_t) tk * sg.ld + r;
+                *o = p.epi == (int) Epilogue::Add ? __fadd_rn(*o, v) : v;
+            }
+        }
+    }
+}
+#endif
 
 // basalt-volta: the same product on Volta's tensor cores (mma.sync m8n8k4, FP16 x FP16 -> FP32), still exact. The int8
 // codes are widened to FP16 on their way to shared memory (integers -128..127, exact); a product is at most 2^14 in
@@ -1291,7 +1377,8 @@ void volta_dp4a(const Segment* seg, int nseg, int64_t w_cols, const void* act, i
     p.ntok = (int) tokens;
     p.epi = (int) epi;
 #ifdef BASALT_ROCM
-    bool use128 = (w_cols % VBK2 == 0);
+    const bool gfx12 = volta::is_gfx12();
+    bool use128 = gfx12 && (w_cols % VBK2 == 0);   // the 128x128 kernel is gfx12-only
     int tiles128 = 0;
     for (int i = 0; i < nseg; ++i) {
         if (seg[i].planes || seg[i].rows % VBR2 != 0) { use128 = false; break; }
@@ -1301,6 +1388,12 @@ void volta_dp4a(const Segment* seg, int nseg, int64_t w_cols, const void* act, i
         const dim3 grid128((unsigned) tiles128, (unsigned) ((tokens + VBT2 - 1) / VBT2));
         volta_gemm_128_kernel<<<grid128, VNT, 0, st>>>(p, act, w_cols);
         ck("volta gemm 128");
+        return;
+    }
+    if (!gfx12) {   // no native WMMA: the portable 64-token dp4a tile
+        const dim3 grid((unsigned) tiles, (unsigned) ((tokens + VBT_DP - 1) / VBT_DP));
+        volta_gemm_dp4a_kernel<<<grid, VNT, 0, st>>>(p, act, w_cols);
+        ck("volta gemm dp4a");
         return;
     }
 #endif

@@ -11,6 +11,7 @@
 #include "mmq/volta_hmma_q6k.cuh"
 #ifdef BASALT_ROCM
 #include "mmq/gfx12_wmma_q8_0.cuh"
+#include "mmq/nvfp4_wmma_rdna3.cuh"
 #endif
 #endif
 
@@ -379,6 +380,15 @@ void Context::run(const Product& p, void* stream) {
                         p.max_rows, opt, (const char* const*) p.w_ptrs};
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const hipStream_t s = (hipStream_t) stream;
+#ifdef BASALT_ROCM
+    // RDNA3 (gfx11): the NVFP4 expert products on the native int8 WMMA, bit for bit the dp4a MMQ's math, for both
+    // gathered weight buffers and per-expert pointers (in-place).  BASALT_NVFP4_GENERIC=1 keeps MMQ.
+    if (t == GGML_TYPE_NVFP4 && ::nvfp4_wmma_r3::can_run(p)) {
+        ::nvfp4_wmma_r3::launch(p, s);
+        ck(hipGetLastError(), "nvfp4_wmma_rdna3");
+        return;
+    }
+#endif
 #ifdef BASALT_VOLTA
     // basalt-volta: NVFP4 experts on the tensor cores with pre-scaled f16 weights (volta_hmma_nvfp4.cuh).
     // BASALT_VOLTA_PF_HMMA=0: the dp4a MMQ.  BASALT_VOLTA_PF_HMMA_SCALED=0: the exact kernel (the MMQ's bits; it
