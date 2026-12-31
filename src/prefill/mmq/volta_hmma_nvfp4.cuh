@@ -221,6 +221,18 @@ constexpr int kIdsWords = kBN / 4;
 constexpr int kSmemBytes = 16 * (2 * kStageWords + 2 * kRawBufWords + kIdsWords);
 #endif
 
+#ifdef BASALT_GFX11
+// gfx1100: the NVIDIA kernel's f16 staging layout (the ROCm constants above are gfx12's fp8 one); no SF plane, the
+// exact-mode check stays with the MMQ
+constexpr int kChunks11 = kBK / 8;
+constexpr int kAWords11 = kChunks11 * kBM;
+constexpr int kBWords11 = kChunks11 * kBN;
+constexpr int kSBWords11 = 2 * kBN / 4;
+constexpr int kStageWords11 = kAWords11 + kBWords11 + kSBWords11;
+constexpr int kSmemBytes11 = 16 * (2 * kStageWords11 + 2 * kRawBufWords + kIdsWords);
+static_assert(kSmemBytes11 <= 65536, "gfx1100 f16 staging LDS must fit 64 KiB");
+#endif
+
 // a tile row's place in its chunk: bits 2 and 3 swapped, so neither the 16-byte stores nor a quarter-warp's fragment
 // loads put two rows on one bank group (volta-revival's rs_perm)
 static __device__ __forceinline__ int perm(const int r) { return (r & ~12) | ((r & 4) << 1) | ((r & 8) >> 1); }
@@ -889,6 +901,241 @@ static __global__ void kernel_128x256(const char * __restrict__ x, const int * _
     (void) n_experts; (void) bpr; (void) ncols_y; (void) stride_col_dst; (void) stride_channel_x; (void) slot_base;
 #endif
 }
+#ifdef BASALT_GFX11
+// gfx1100 (RDNA3): the NVIDIA kernel's f16 staging (E2M1 x UE4M3 exact in f16, q8_1 as exact f16 integers) fed to
+// native WMMA f32_16x16x16_f16_w32, FP32 accumulate, dB folded once per 32-value block (scaled mode: the exact-mode
+// check and its split path stay with the MMQ).  The lane layout (identity-probe verified): A lane L holds
+// A[L % 16][k0..15] (the wavefront's two halves duplicated), B lane L holds B[k0..15][L % 16], C lane L holds the
+// column L % 16's rows (L / 16) + 2e, e = 0..7 - so a fragment is the row's two consecutive 8-value chunk words.
+template <bool has_x_ptrs, bool exact>
+__launch_bounds__(kThreads, 1)
+static __global__ void kernel_gfx11(const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
+                                    const int32_t * __restrict__ expert_bounds, float * __restrict__ dst, const int n_experts,
+                                    const int bpr, const int ncols_y, const int stride_col_dst, const int64_t stride_channel_x,
+                                    const int slot_base) {
+    extern __shared__ uint4 smem[];
+#ifdef __gfx1100__
+#define VHN_AS(st) (smem + (st) * kStageWords11)
+#define VHN_BS(st) (smem + (st) * kStageWords11 + kAWords11)
+#define VHN_SB(st) ((float *) (smem + (st) * kStageWords11 + kAWords11 + kBWords11))
+#define VHN_RAW(b) ((uint32_t *) (smem + 2 * kStageWords11 + (b) * kRawBufWords))
+    (void) exact;
+    int * ids = (int *) (smem + 2 * kStageWords11 + 2 * kRawBufWords);
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+
+    // the slot's expert and activation tile (mul_mat_q's compact grid: expert e starts at slot e + bounds[e]/kBN)
+    const int slot = blockIdx.y + slot_base;
+    const int endb = lane < n_experts ? expert_bounds[lane + 1] : 0;
+    const int expert = __popc(__ballot_sync(0xffffffff, lane < n_experts && slot > lane + endb / kBN));
+    if (expert >= n_experts) return;
+    const int first = expert_bounds[expert];
+    const int jt = slot - expert - first / kBN;
+    const int count = expert_bounds[expert + 1] - first - jt * kBN;   // activation rows in this tile (may exceed kBN)
+    if (jt < 0 || count <= 0) return;
+    const int row0 = first + jt * kBN;
+    const int it = blockIdx.x;
+
+    for (int j = tid; j < kBN && j < count; j += kThreads) ids[j] = ids_dst[row0 + j];
+
+    const char * xe;
+    if constexpr (has_x_ptrs) {
+        xe = reinterpret_cast<const char * const *>(x)[expert];
+    } else {
+        xe = x + (size_t) expert * stride_channel_x * sizeof(block_nvfp4);
+    }
+    const int nk = bpr;   // K steps of one NVFP4 block
+
+    // raw weight words: word q = tid + p kThreads of the step is word q % 9 of tile row q / 9
+    const uint32_t * xw = (const uint32_t *) xe + (size_t) it * kBM * bpr * 9;
+    uint32_t rr[kRPT];
+    auto load_raw = [&](const int s) {
+#pragma unroll
+        for (int p = 0; p < kRPT; ++p)
+            if (kRawWords % kThreads == 0 || p + 1 < kRPT || tid + p * kThreads < kRawWords) {
+                const int q = tid + p * kThreads;   // recomputed: registers are short
+                rr[p] = __ldg(xw + (q / 9) * bpr * 9 + q % 9 + s * 9);
+            }
+    };
+    auto store_raw = [&](const int b) {
+        uint32_t * r = VHN_RAW(b);
+#pragma unroll
+        for (int p = 0; p < kRPT; ++p)
+            if (kRawWords % kThreads == 0 || p + 1 < kRPT || tid + p * kThreads < kRawWords) r[tid + p * kThreads] = rr[p];
+    };
+
+    // conversion roles: weights - row tid/kTPR, sub-blocks kSPT*wh ..; activations - row (tid + v kThreads)/4, values 16q..
+    const int wr = tid / kTPR, wh = tid % kTPR;
+    const uint8_t * ab = (const uint8_t *) y + (size_t) row0 * sizeof(block_q8_1_mmq);
+    int aoff[kAPT];   // byte offsets from ab (int: registers are short)
+#pragma unroll
+    for (int v = 0; v < kAPT; ++v) aoff[v] = min((tid + v * kThreads) >> 2, count - 1) * (int) sizeof(block_q8_1_mmq);
+    const int aq = tid & 3;
+    const size_t a_kb_stride = (size_t) ncols_y * sizeof(block_q8_1_mmq);
+
+    // the f16 high bytes of ggml's doubled E2M1 values (0 1 2 3 4 6 8 12 and negatives), four a word
+    constexpr uint32_t t0 = 0x42403C00u, t1 = 0x4A484644u, t2 = 0xC2C0BC80u, t3 = 0xCAC8C6C4u;
+
+    uint4 ra[kAPT] = {};   // raw activations: 16 int8
+    float rs[kAPT] = {};   // activation scale (aq < 2)
+
+    // weight sub-block kSPT*wh + u of the step in raw buffer rb -> stage st (the row's f16 words, no perm: the WMMA
+    // fragments read the tile's rows in order)
+    auto conv_w = [&](const int st, const int rb, const int u) {
+        const uint32_t * r = VHN_RAW(rb) + wr * 9;
+        const int g = kSPT * wh + u;
+        const uint32_t rd = r[0];
+        const half sh = scale_f16((rd >> (8 * g)) & 0xFF);
+        const half2 s2 = __halves2half2(sh, sh);
+        const uint2 h0 = hi_bytes(r[1 + 2 * g], t0, t1, t2, t3), h1 = hi_bytes(r[2 + 2 * g], t0, t1, t2, t3);
+        const uint2 a = spread_scaled(h0.x, s2), b = spread_scaled(h1.x, s2), c = spread_scaled(h0.y, s2),
+                    d = spread_scaled(h1.y, s2);
+        uint4 * As = VHN_AS(st);
+        As[(2 * g + 0) * kBM + wr] = make_uint4(a.x, a.y, b.x, b.y);   // values 0..7
+        As[(2 * g + 1) * kBM + wr] = make_uint4(c.x, c.y, d.x, d.y);   // values 8..15
+    };
+    auto store_a = [&](const int st, const int v) {
+        if (kBN * 4 % kThreads != 0 && tid + v * kThreads >= kBN * 4) return;
+        uint4 * Bs = VHN_BS(st); float * sB = VHN_SB(st);
+        const int ar = (tid + v * kThreads) >> 2;
+        const uint2 a0 = i8_to_f16(ra[v].x), a1 = i8_to_f16(ra[v].y), a2 = i8_to_f16(ra[v].z), a3 = i8_to_f16(ra[v].w);
+        Bs[(2 * aq + 0) * kBN + ar] = make_uint4(a0.x, a0.y, a1.x, a1.y);
+        Bs[(2 * aq + 1) * kBN + ar] = make_uint4(a2.x, a2.y, a3.x, a3.y);
+        if (aq < 2) sB[aq * kBN + ar] = rs[v];
+    };
+    auto load_a = [&](const int s, const int v) {
+        if (kBN * 4 % kThreads != 0 && tid + v * kThreads >= kBN * 4) return;
+        const uint8_t * a = ab + aoff[v] + (size_t) (s >> 1) * a_kb_stride;
+        ra[v] = __ldg((const uint4 *) (a + 16 + 64 * (s & 1) + 16 * aq));
+        if (aq < 2) rs[v] = __ldg((const float *) a + 2 * (s & 1) + aq);
+    };
+    // half h of step s's staging: stage s+1 from raw buffer (s+1)&1 and the activation registers; then the next loads
+    auto stage_half = [&](const int s, const int h) {
+        const int st1 = (s + 1) & 1;
+#pragma unroll
+        for (int u = 0; u < kSPT; ++u)
+            if ((kSPT == 1 ? 0 : u * 2 / kSPT) == h && s + 1 < nk) conv_w(st1, st1, u);
+#pragma unroll
+        for (int v = 0; v < kAPT; ++v)
+            if ((kAPT == 1 ? 0 : v * 2 / kAPT) == h) {
+                if (s + 1 < nk) store_a(st1, v);
+                if (s + 2 < nk) load_a(s + 2, v);
+            }
+        if (h == 1) {
+            if (s + 2 < nk) store_raw(s & 1);   // step s+2's words, loaded a step ago
+            if (s + 3 < nk) load_raw(s + 3);
+        }
+    };
+
+    using v8f_t = float __attribute__((ext_vector_type(8)));
+    using v16h_t = _Float16 __attribute__((ext_vector_type(16)));
+    const int wm = warp % kWarpsM, wn = warp / kWarpsM;
+    const int r16 = lane & 15, hi = lane >> 4;
+    const int a_row = wm * 16 * kMI + r16;    // + 16 mi
+    const int b_row = wn * 16 * kNI + r16;    // + 16 ni
+    const int c_row = wm * 16 * kMI + hi;     // + 16 mi + 2e
+    const int c_col = wn * 16 * kNI + r16;    // + 16 ni
+    // a warp whose activation columns all lie past the tile's rows (an expert's last tile) skips the mma
+    const bool active = !VHN_SKIP || wn * 16 * kNI < count;
+
+    v8f_t sum[kMI][kNI];
+    const v8f_t zero8 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int mi = 0; mi < kMI; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < kNI; ++ni) sum[mi][ni] = zero8;
+    v8f_t acc[kMI][kNI];
+
+    // the lane's 16 K values of a row: the chunk pair (values 0..7, 8..15) of one 16-value group
+    auto frag16 = [](const uint4 lo, const uint4 up) -> v16h_t {
+        __attribute__((aligned(32))) uint4 p[2] = {lo, up};
+        return *reinterpret_cast<const v16h_t *>(p);
+    };
+    // the 32 values of block b: two 16-wide WMMA steps, the second chaining the first's accumulator
+    auto mma_block = [&](const uint4 * As, const uint4 * Bs, const int b) {
+#pragma unroll
+        for (int kh = 0; kh < 2; ++kh) {
+            const int kc = 4 * b + 2 * kh;
+            v16h_t fa[kMI], fb[kNI];
+#pragma unroll
+            for (int i = 0; i < kMI; ++i)
+                fa[i] = frag16(As[kc * kBM + a_row + 16 * i], As[(kc + 1) * kBM + a_row + 16 * i]);
+#pragma unroll
+            for (int i = 0; i < kNI; ++i)
+                fb[i] = frag16(Bs[kc * kBN + b_row + 16 * i], Bs[(kc + 1) * kBN + b_row + 16 * i]);
+#pragma unroll
+            for (int mi = 0; mi < kMI; ++mi)
+#pragma unroll
+                for (int ni = 0; ni < kNI; ++ni)
+                    acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fa[mi], fb[ni], kh == 0 ? zero8 : acc[mi][ni]);
+        }
+    };
+    // sum = fma(dB, acc, sum): the block's one rounding of its 32-value tensor-core sum
+    auto fold = [&](const float * sB, const int b) {
+#pragma unroll
+        for (int ni = 0; ni < kNI; ++ni) {
+            const float dB = sB[b * kBN + c_col + 16 * ni];
+#pragma unroll
+            for (int mi = 0; mi < kMI; ++mi)
+#pragma unroll
+                for (int e = 0; e < 8; ++e)
+                    sum[mi][ni][e] = __fmaf_rn(dB, acc[mi][ni][e], sum[mi][ni][e]);
+        }
+    };
+
+    // prologue: raw(0) -> buffer 0, raw(1) in registers; stage 0; raw(1) -> buffer 1, raw(2) and act(1) in registers
+    load_raw(0);
+#pragma unroll
+    for (int v = 0; v < kAPT; ++v) load_a(0, v);
+    store_raw(0);
+    if (nk > 1) load_raw(1);
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < kSPT; ++u) conv_w(0, 0, u);
+#pragma unroll
+    for (int v = 0; v < kAPT; ++v) {
+        store_a(0, v);
+        if (nk > 1) load_a(1, v);
+    }
+    if (nk > 1) store_raw(1);
+    if (nk > 2) load_raw(2);
+    __syncthreads();
+
+    for (int s = 0; s < nk; ++s) {
+        const int st = s & 1;
+        const uint4 * As = VHN_AS(st); const uint4 * Bs = VHN_BS(st);
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            if (active) mma_block(As, Bs, b);
+            stage_half(s, b);   // while the tensor cores finish
+            if (active) fold(VHN_SB(st), b);
+        }
+        __syncthreads();
+    }
+#undef VHN_AS
+#undef VHN_BS
+#undef VHN_SB
+#undef VHN_RAW
+
+    const int ncnt = min(count, kBN);
+    float * d = dst + it * kBM;
+#pragma unroll
+    for (int ni = 0; ni < kNI; ++ni) {
+        const int c = c_col + 16 * ni;
+        if (c < ncnt) {
+            const int64_t o = (int64_t) ids_dst[row0 + c] * stride_col_dst;
+#pragma unroll
+            for (int mi = 0; mi < kMI; ++mi)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) d[o + c_row + 16 * mi + 2 * e] = sum[mi][ni][e];
+        }
+    }
+#else
+    (void) smem; (void) x; (void) y; (void) ids_dst; (void) expert_bounds; (void) dst;
+    (void) n_experts; (void) bpr; (void) ncols_y; (void) stride_col_dst; (void) stride_channel_x; (void) slot_base;
+#endif
+}
+#endif
 #else
 // grid: x = kBM-row weight tile, y = slot (expert, kBN-row activation tile) as mul_mat_q's compact grid
 template <bool has_x_ptrs, bool exact>
@@ -1331,21 +1578,21 @@ static inline void launch(const char * x, const char * const * x_ptrs, const int
     const int64_t slot_end = slot_rows > 0 ? (slot_row0 + slot_rows - 1) / kBN : ncols_y / kBN;
     const int64_t slots = (slot_end - slot_base) + n_experts + 1;
     const dim3 grid((unsigned) (nrows_x / kBM), (unsigned) slots, 1);
-    auto go = [&](auto k, const int i, const char * xa) {
+    auto go = [&](auto k, const int i, const char * xa, const int smem) {
         int devNow = 0;
         hipGetDevice(&devNow);
         if (devNow < 0 || devNow >= 64 || !raised[devNow][i]) {
-            const hipError_t ae = hipFuncSetAttribute(reinterpret_cast<const void*>(k), hipFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes);
+            const hipError_t ae = hipFuncSetAttribute(reinterpret_cast<const void*>(k), hipFuncAttributeMaxDynamicSharedMemorySize, smem);
             if (ae != hipSuccess) {
                 hipGetLastError();
             } else if (devNow >= 0 && devNow < 64) {
                 raised[devNow][i] = true;
             }
         }
-        k<<<grid, kThreads, kSmemBytes, stream>>>(xa, y, ids_dst, expert_bounds, dst, n_experts, bpr, (int) ncols_y,
-                                                  (int) stride_col_dst, stride_channel_x, (int) slot_base);
+        k<<<grid, kThreads, smem, stream>>>(xa, y, ids_dst, expert_bounds, dst, n_experts, bpr, (int) ncols_y,
+                                            (int) stride_col_dst, stride_channel_x, (int) slot_base);
     };
-#if defined(BASALT_ROCM)
+#if defined(BASALT_ROCM) && !defined(BASALT_GFX11)
     if (nrows_x % kBM3 == 0) {
         const int64_t active_rows = slot_rows > 0 ? slot_rows : ncols_y;
         if (active_rows >= 192 * (int64_t) n_experts) {
@@ -1386,10 +1633,17 @@ static inline void launch(const char * x, const char * const * x_ptrs, const int
         return;
     }
 #endif
+#if defined(BASALT_ROCM) && defined(BASALT_GFX11)
+    // RDNA3: the f16 WMMA kernel, scaled mode (the exact-mode split path stays with the MMQ)
+    (void) exact;
+    if (x_ptrs != nullptr) go(kernel_gfx11<true, false>, 1, (const char *) x_ptrs, kSmemBytes11);
+    else go(kernel_gfx11<false, false>, 3, x, kSmemBytes11);
+    return;
+#endif
     if (x_ptrs != nullptr) {
-        if (exact) go(kernel<true, true>, 0, (const char *) x_ptrs); else go(kernel<true, false>, 1, (const char *) x_ptrs);
+        if (exact) go(kernel<true, true>, 0, (const char *) x_ptrs, kSmemBytes); else go(kernel<true, false>, 1, (const char *) x_ptrs, kSmemBytes);
     } else {
-        if (exact) go(kernel<false, true>, 2, x); else go(kernel<false, false>, 3, x);
+        if (exact) go(kernel<false, true>, 2, x, kSmemBytes); else go(kernel<false, false>, 3, x, kSmemBytes);
     }
 }
 

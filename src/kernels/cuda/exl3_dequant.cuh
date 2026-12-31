@@ -23,7 +23,12 @@ namespace {
 // banks.  Four passes, each with every thread busy: the 64 trellis tiles decoded with the inputs' stage of 1; the
 // inputs' stages 2 to 16; the inputs' stages 32 and 64 with the outputs' stages 1 to 4; the outputs' stages 8 to 32
 // with 64, whose pairing of rows r and r + 64, the scales and fp16(suh * svh * value / 128) finish in registers.
+// RDNA3 LDS opt-in is 64 KiB: kHad+1 rows would need 66048 bytes. Drop the bank pad there.
+#ifdef BASALT_GFX11
+constexpr int kDqRow = kHad;
+#else
 constexpr int kDqRow = kHad + 1;
+#endif
 constexpr int kDqHalf = kHad / 2;   // outputs a half
 constexpr int kDqT = 512;           // threads a block
 constexpr size_t kDqSmem = (size_t) kHad * kDqRow * sizeof(float);   // the tile's rows

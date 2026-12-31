@@ -254,7 +254,18 @@ bool launch_attn(const void* q, const QsaAttnPools& pools, const UnionTile* tile
                  const QsaShapes& s, float* attn, const void* qf, uint16_t* o16, RowQ rq, hipStream_t st) {
 #ifdef BASALT_VOLTA   // basalt-volta: the native m8n8k4 kernel unless BASALT_VOLTA_UNION_EMU=1 (the emulated sm_80 one)
     static const bool emu = [] { const char* e = std::getenv("BASALT_VOLTA_UNION_EMU"); return e && std::atoi(e) != 0; }();
-    if (!emu && union_attn_hmma_ready<Q8, GATE, BF, H>()) {
+#if defined(BASALT_ROCM) && !defined(BASALT_GFX12)
+    // The hmma kernel's INT8 path is the gfx1200/1201 WMMA one: UnionHmmaSmem<true> sizes its union's `dec` at one
+    // element because the WMMA body decodes INT8 codes straight from `codes`. The non-gfx12 device pass instead runs
+    // the emulated m8n8k4 body, whose expand() writes a full N*256 of FP16 into that same union: it overruns the
+    // union, corrupts the rows/mask staged after it, and the next fetch walks a page out of bounds (illegal access).
+    // INT8 tiles therefore take the portable emulated union_attn_kernel here (its UnionSmem<true> has the real
+    // dec[N*256]); FP16 KV keeps the hmma kernel, whose UnionHmmaSmem<false> layout is correct.
+    const bool hmma_ok = Q8 ? false : union_attn_hmma_ready<Q8, GATE, BF, H>();
+#else
+    const bool hmma_ok = union_attn_hmma_ready<Q8, GATE, BF, H>();
+#endif
+    if (!emu && hmma_ok) {
         union_attn_hmma_kernel<Q8, GATE, BF, H><<<dim3((unsigned) groups, (unsigned) s.n_head_kv * (H == UHEADS ? 1 : 2)), 256,
                                                sizeof(UnionHmmaSmem<Q8>), st>>>(q, pools, tiles, (int) n_q, (int) s.n_head_kv,
                                                                                (int) s.page_size, attn, qf, o16, rq);

@@ -29,6 +29,15 @@ endforeach()
 set(BASALT_ROCM ON)
 set(BASALT_VOLTA ON)          # reuse the portable software-emulation tier for the Blackwell-only instructions
 add_compile_definitions(BASALT_ROCM=1 BASALT_VOLTA=1)
+# Host-pass code in .cu files cannot see __gfx1100__ (device-pass only); expose the RDNA3 family as a macro.
+if(BASALT_HIP_ARCH MATCHES "^gfx110")
+  add_compile_definitions(BASALT_GFX11=1)
+endif()
+# The union attention's INT8 WMMA kernel and its shared-memory layout are gfx1200/1201-only (the device code is
+# guarded on __gfx1200__ / __gfx1201__); on every other target the INT8 tiles must take the portable emulated kernel.
+if(BASALT_HIP_ARCH MATCHES "^gfx12")
+  add_compile_definitions(BASALT_GFX12=1)
+endif()
 # The arch-specific FP4 / WMMA tensor-core targets are CUDA-only; under ROCm the emulation layer covers them.
 set(BASALT_CUDA_CC "rocm")
 set(BASALT_CUDA_ARCH_A "rocm")

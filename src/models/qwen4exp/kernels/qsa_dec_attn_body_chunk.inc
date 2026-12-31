@@ -60,8 +60,16 @@ template <int KV_MODE> struct ChunkSmem {
     static constexpr int Q4_ROW = (HD / QK4_0) * sizeof(block_q4_0);
     static constexpr int ROW = KV_MODE == 0 ? HD * 2 : (KV_MODE == 6) ? Q4_ROW : HD;
     static constexpr int NS = (KV_MODE == 6) ? 1 : NSC;
+    // RDNA3: the FP16 pool's staged V rows would put the block past the 64 KiB an RDNA3 block may have, and the
+    // value loop reads each V row once anyway: read it from the pool there (L1/L2-fed).  Other devices stage it.
+#ifdef BASALT_GFX11
+    static constexpr bool VPOOL = (KV_MODE == 0);
+#else
+    static constexpr bool VPOOL = false;
+#endif
+    static constexpr int VROWS = VPOOL ? 1 : CHUNK;
     alignas(16) unsigned char k[CHUNK][ROW];
-    alignas(16) unsigned char v[CHUNK][ROW];
+    alignas(16) unsigned char v[VROWS][ROW];
     alignas(16) uint16_t ks[CHUNK][NS];
     alignas(16) uint16_t vs[CHUNK][NS];
     float sp[G][CHUNK];        // scores
@@ -129,6 +137,7 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
     }
     const QsaAttnPools pools = SEG ? a.tab.slots[a.tab.rows[qi].slot].pools() : a.p;
     constexpr int ROW = ChunkSmem<KV_MODE>::ROW;
+    constexpr bool VPOOL = ChunkSmem<KV_MODE>::VPOOL;
     constexpr int PER = ROW / 16;
     const float* q = a.q + (size_t) qi * (size_t) (a.n_kv_heads * G) * HD;
     const int32_t* ids = a.ids + (size_t) qi * (size_t) a.cap;
@@ -162,22 +171,22 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
         sm.row[t] = r;
     }
     __syncthreads();
+    const unsigned char* kb = KV_MODE == 0 ? (const unsigned char*) pools.k_pool
+                           : (KV_MODE == 6) ? (const unsigned char*) pools.k_q4
+                                                            : (const unsigned char*) pools.k_q;
+    const unsigned char* vb = KV_MODE == 0 ? (const unsigned char*) pools.v_pool
+                           : (KV_MODE == 6) ? (const unsigned char*) pools.v_q4
+                                                            : (const unsigned char*) pools.v_q;
     {
-        const unsigned char* kb = KV_MODE == 0 ? (const unsigned char*) pools.k_pool
-                               : (KV_MODE == 6) ? (const unsigned char*) pools.k_q4
-                                                                : (const unsigned char*) pools.k_q;
-        const unsigned char* vb = KV_MODE == 0 ? (const unsigned char*) pools.v_pool
-                               : (KV_MODE == 6) ? (const unsigned char*) pools.v_q4
-                                                                : (const unsigned char*) pools.v_q;
         for (int i = t; i < CHUNK * PER; i += THREADS) {
             const int c = i / PER, j = i % PER;
             const long long r = sm.row[c];
             if (r < 0) {   // a masked or missing cell's values are zero, so the value loop needs no branch
-                *reinterpret_cast<uint4*>(&sm.v[c][j * 16]) = make_uint4(0, 0, 0, 0);
+                if constexpr (!VPOOL) *reinterpret_cast<uint4*>(&sm.v[c][j * 16]) = make_uint4(0, 0, 0, 0);
                 continue;
             }
             cp_async16(&sm.k[c][j * 16], kb + r * ROW + j * 16);
-            cp_async16(&sm.v[c][j * 16], vb + r * ROW + j * 16);
+            if constexpr (!VPOOL) cp_async16(&sm.v[c][j * 16], vb + r * ROW + j * 16);
         }
         if constexpr (KV_MODE == 1) {
             if (t < 2 * CHUNK) {
@@ -273,8 +282,17 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
     for (int c = 0; c < CHUNK; ++c) {
         float v0, v1;
         if constexpr (KV_MODE == 0) {
-            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&sm.v[c][t * 4]));
-            v0 = f.x; v1 = f.y;
+            if constexpr (VPOOL) {   // RDNA3: the row once, from the pool
+                const long long r = sm.row[c];
+                if (r < 0) { v0 = 0.0f; v1 = 0.0f; }
+                else {
+                    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(vb + (size_t) r * ROW + t * 4));
+                    v0 = f.x; v1 = f.y;
+                }
+            } else {
+                const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&sm.v[c][t * 4]));
+                v0 = f.x; v1 = f.y;
+            }
         } else if constexpr (KV_MODE == 6) {
             const auto* block = sm.v[c] + (t / Q4_BYTES) * sizeof(block_q4_0);
             const uint16_t d_bits = *reinterpret_cast<const uint16_t*>(block);

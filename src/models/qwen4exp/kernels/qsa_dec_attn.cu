@@ -54,7 +54,7 @@ static_assert(kA3b.heads == kMoe.heads, "the copy kA3bShape dispatches to has it
 
 // the entry points, to the active shape's copy
 bool qsa_dec_attn_supported(const QsaAttnPools& pools, const QsaShapes& s) {
-#if defined(BASALT_ROCM)
+#if defined(BASALT_ROCM) && !defined(BASALT_GFX11)
     (void) pools; (void) s;
     return false;
 #endif

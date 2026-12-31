@@ -12,6 +12,13 @@ constexpr int NSC = HD / KV_Q8_GROUP;   // int8 scales per row
 // The draft kernel's cells per CTA, from the window's width: a narrow window gets more CTAs of one tile, a wide one fewer
 // of up to four (the merge reads the same rule).
 constexpr int DT = 64;
+// the draft kernel's wide window stages 78 KiB of tiles, past the 64 KiB an RDNA3 block may have: the verify
+// kernel takes the wide window there
+#ifdef BASALT_GFX11
+constexpr bool kDraftWideFits = false;
+#else
+constexpr bool kDraftWideFits = true;
+#endif
 __device__ __forceinline__ int draft_tpc(int n_ids) {
     const int tiles = (n_ids + DT - 1) / DT;
     return tiles >= 256 ? 4 : tiles >= 96 ? 2 : 1;
@@ -76,7 +83,8 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
         constexpr size_t bytes = sizeof(ChunkSmem<6>);
         opt_in<6>(attn_chunk_v2<6, false>, bytes);
         launch_pdl(attn_chunk_v2<6, false>, grid, dim3(THREADS), bytes, st, a);
-    } else if (mode == 1 && n_q == 1 && cap >= 8192) {   // the draft layer's wide window (verify's cap is a few thousand cells)
+    } else if (mode == 1 && n_q == 1 && cap >= 8192 && kDraftWideFits) {   // the draft layer's wide window
+        // (verify's cap is a few thousand cells)
         a.chunk = 0;
         a.n_chunks = max_draft_chunks(cap);
         constexpr size_t bytes = sizeof(DSmem);
