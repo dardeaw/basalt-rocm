@@ -15,6 +15,10 @@ constexpr int kThreads = 256;
 constexpr int kWarpsM = 2, kWarpsN = 4, kMI = 4, kNI = 2;
 
 static inline bool covers(const int64_t w_rows, const int64_t w_cols, const int n_experts) {
+#ifdef BASALT_GFX11
+    // RDNA3: fall back to portable path (stub kernel would produce zeros)
+    return false;
+#endif
     return w_rows > 0 && (w_rows % kBM == 0) && w_cols > 0 && (w_cols % 128 == 0) && n_experts >= 1 && n_experts <= 32;
 }
 

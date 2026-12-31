@@ -294,6 +294,10 @@ static __global__ void kernel(const char * __restrict__ x, const int * __restric
 // Whether `kernel` covers the product: whole kBM-row weight tiles, whole Q6_K blocks, per-expert activation rows (ids)
 // and at most 32 experts (the slot search is one warp's ballot).
 static inline bool covers(const int64_t nrows_x, const int64_t ncols_x, const int n_experts, const bool has_ids) {
+#ifdef BASALT_GFX11
+    // RDNA3: fall back to portable path (stub kernel would produce zeros)
+    return false;
+#endif
     return has_ids && nrows_x % kBM == 0 && ncols_x % 256 == 0 && n_experts >= 1 && n_experts <= 32;
 }
 
