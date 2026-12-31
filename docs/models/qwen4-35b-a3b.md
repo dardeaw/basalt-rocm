@@ -86,7 +86,7 @@ Given on the command line or in a config file ([configuration](../configuration/
 | `--kv` | `fp16` (default), `int8` (recommended) or `nvfp4` (7.0 KB a token against int8's 11.8; opt-in, [KV cache](#kv-cache-formats)). `k8v4` and `k8v5` are accepted as on Flash-Next and are not measured on this model. |
 | `--max-context` | Default 8,192, up to 1,048,576. |
 | `--drafter`, `--spec` | `dflash2` (the default) or `mtp`; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |
-| `--max-running` | The most requests that run at once, 1 to 64, default 1 (continuous batching: every slot's cells and state come from the KV pool; the batch windows are sized for N). |
+| `--max-running` | The most requests that run at once, 1 to 64, default 4 on ROCm builds and 1 on CUDA builds (continuous batching: every slot's cells and state come from the KV pool; the batch windows are sized for N). |
 | `gpu`, `gpu-mode`, `gpu-share` | Cards and what they do together: `peer` and `split` as on Flash-Next, and the server's `pool` (one engine per card). One card by default. |
 | `--vision`, `--video-max-tokens` | Images and video ([images and video](#images-and-video)). |
 

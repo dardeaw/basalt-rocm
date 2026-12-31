@@ -68,8 +68,17 @@ void Session::draft_rows(int rows, int n) {
         add(w.upd, b.dr.res, w.upd, (int64_t) rows * E, stream_);
         bk::rms_norm_rows(w.upd, mt.norm, rows, E, eps, w.hn, stream_);
         const Mx8& head = m_.draft_head();
-        mx8(w, head, w.hn, rows, b.logits);
         float* lp = b.dr.lp + (size_t) j * S * bk::kLogprobStride;   // a subset's probabilities side by side
+#if defined(BASALT_ROCM)   // no thread-block clusters: each row's pick through the head's 2-bit copy, as draft_chain's
+        for (int r = 0; r < rows; ++r) {
+            bk::native_quantize_q8_1(w.hn + (size_t) r * E, w.xq, E, 1, stream_);
+            bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, pick + r,
+                               m_.draft_map() ? lp + r : nullptr,
+                               m_.draft_map() ? nullptr : lp + (size_t) r * bk::kLogprobStride, stream_);
+        }
+        continue;
+#endif
+        mx8(w, head, w.hn, rows, b.logits);
         if (m_.draft_map() && bk::sample_greedy_top_prob(b.logits, rows, (int) head.rows, m_.draft_map(), pick, lp, stream_))
             continue;
         if (m_.draft_map()) throw std::runtime_error("the draft head's pick needs thread-block clusters");

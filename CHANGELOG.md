@@ -4,6 +4,11 @@ All notable ROCm/HIP (`gfx1200`/`gfx1201`) port milestones, performance optimiza
 
 ## Unreleased — ROCm / RDNA4 (`gfx1201`) Performance Port
 
+### Concurrent requests: 4 slots by default
+
+- ROCm builds now serve 4 requests at once by default on every model with a KV pool. For the fastest single request use `--max-running 1`.
+- Mistral 5 now drafts for several requests together on RDNA4: 4 at once give 89 tok/s in all (RX 9070 16 GiB, ROCm 7.2.4, `basalt serve --kv int8 --vision dynamic --max-context 262144`).
+
 ### Mistral 5 Nano (`Mistral-5-Nano-Preview-MXFP4.basalt`, RX 9070 16 GiB at 220 W, ROCm 7.2.4)
 
 `basalt-bench --fixtures data/bench/mistral5 --seed 1 -p 4096,8192,16384,32768,65536,131072,262144 -t conv,struct,prose`, one run:

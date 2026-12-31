@@ -224,7 +224,7 @@ threshold stays 3.
 
 ## Parallel slots
 
-A served pack runs one request at a time unless `--max-running N` asks for up to 64 slots, on one card or two, each with its own
+A served pack runs 4 requests at a time on ROCm builds and one on CUDA builds; `--max-running N` asks for up to 64 slots, on one card or two, each with its own
 caches, rings and drafter context, its batch windows sized for N (16 rows a slot up to 320);
 outside `gpu-mode split`, the slots whose own buffers and the batch's shared ones do not fit beside one conversation of the whole `--max-context`
 (with every expert that must leave in RAM) are not made, and the start log says how many were;

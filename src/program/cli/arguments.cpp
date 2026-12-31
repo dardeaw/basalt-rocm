@@ -345,10 +345,10 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)
         basalt::log::warn("basalt", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
-    // a served start runs --max-running slots; 1 given is the same as unset (flag_rules.hpp): a pooled start runs one slot
-    // over the KV pool, any other its solo session; a model of one slot has no slot flags
+    // a served start runs --max-running slots; unset, a pooled start runs kDefaultSlots (flag_rules.hpp) over the KV pool,
+    // any other its solo session; a model of one slot has no slot flags
     if (adapter != nullptr && adapter->max_slots() > 1)
-        o.batch = resolve_batch_slots(o.max_running, o.serve, adapter->pooled_slots(o));
+        o.batch = resolve_batch_slots(o.max_running, o.serve, adapter->pooled_slots(o), adapter->max_slots());
     if (adapter != nullptr)
         if (const std::optional<int> code = adapter->finish_flags(o)) return code;
     if (adapter != nullptr && o.batch > adapter->max_slots()) {

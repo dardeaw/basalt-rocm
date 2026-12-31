@@ -9,11 +9,19 @@
 
 namespace basalt::program {
 
-/// The batch slots a start runs from `--max-running`. 1 given is the same as unset: a pooled served start runs one slot
-/// over the KV pool, any other start runs its solo session (0). 2 or more are that many slots.
-inline int resolve_batch_slots(int max_running, bool serve, bool pooled) {
+/// The slots of a pooled served start without `--max-running`.
+#if defined(BASALT_ROCM)
+inline constexpr int kDefaultSlots = 4;
+#else
+inline constexpr int kDefaultSlots = 1;
+#endif
+
+/// The batch slots a start runs from `--max-running`. Unset (0): a pooled served start runs kDefaultSlots over the KV pool,
+/// at most the model's `most`. 1 given: one slot. Any other start runs its solo session (0). 2 or more are that many slots.
+inline int resolve_batch_slots(int max_running, bool serve, bool pooled, int most = kDefaultSlots) {
     if (max_running > 1) return max_running;
-    return serve && pooled ? 1 : 0;
+    if (!serve || !pooled) return 0;
+    return max_running == 1 ? 1 : std::min(kDefaultSlots, most);
 }
 
 /// What `--vram-reserve-mib` comes to on a model: the VRAM the main card leaves free.

@@ -176,9 +176,8 @@ std::optional<int> finish_flags(Options& o) {
     if (o.serve) o.batch = std::max(o.batch, 1);
     // basalt-volta (local fix): default a served start to mixed batching (4 slots) so a long prefill
     // chunks between decode windows instead of stalling a running decode whole. o.batch was already
-    // resolved by resolve_batch_slots (unset/1 -> 1 for a pooled start); an explicit --max-running >= 2
-    // always wins (max_running <= 1 means "not given" per flag_rules.hpp).
-    if (o.serve && o.max_running <= 1) o.batch = 4;
+    // resolved by resolve_batch_slots; an explicit --max-running always wins, 1 included.
+    if (o.serve && o.max_running < 1) o.batch = 4;
     if (o.resident_budget_given) {   // the resident mode with a RAM budget
         o.mmap_experts = o.resident_cpu_experts = o.resident_pin = true;
         o.resident_headroom = 0;
