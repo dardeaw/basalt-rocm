@@ -306,6 +306,9 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
                            int64_t n_q, void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes,
                            float* q_scales) {
     if (n_q <= 0) return true;
+#ifdef BASALT_GFX11
+    return false;   // the union tiles have no RDNA3 kernel: the caller takes the batch attention (f16 WMMA) instead
+#endif
 #if defined(BASALT_ROCM)
     // Flash-Next: 12 query heads a KV head, as two CTAs of six (INT8 KV; the o-projection's int8 image is not written)
     const bool heads12 = !BF && s.n_head == (int64_t) 12 * s.n_head_kv && pools.k_q && !pools.k_q4 && !q_codes;

@@ -7,6 +7,19 @@
 
 namespace volta {
 
+// The architecture this build targets (one gfx target a build: cmake/rocm_arch.cmake). The kernels on RDNA4's FP8 / BF16
+// matrix instructions are empty on other targets, so their dispatchers ask first.
+#ifdef BASALT_GFX12
+__host__ __device__ constexpr bool is_gfx12() { return true; }
+#else
+__host__ __device__ constexpr bool is_gfx12() { return false; }
+#endif
+#ifdef BASALT_GFX11
+__host__ __device__ constexpr bool is_gfx11() { return true; }
+#else
+__host__ __device__ constexpr bool is_gfx11() { return false; }
+#endif
+
 // a shared-memory byte address: a real generic pointer under HIP (vs uint32_t window offset under CUDA)
 using shared_addr = const char*;
 
@@ -41,8 +54,25 @@ __device__ __forceinline__ void st_shared_4x32(shared_addr a, uint32_t x, uint32
 
 // dp4a: four product-and-accumulate forms. a and b are four signed/unsigned i8 in a 32-bit word, little-endian
 // (byte 0 = bits 7..0). c is the running signed sum.
+// RDNA3 and RDNA4 do it in one instruction, both operands signed (the plain v_dot4_i32_i8 mnemonic assembles to the
+// unsigned form there). The unsigned-a form is exact through the signed one: (a_i - 128) * b_i summed, plus 128 * sum(b_i).
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(BASALT_GFX11) || defined(BASALT_GFX12))
+__device__ __forceinline__ int dot4_i8_hw(uint32_t a, uint32_t b, int c) {
+    return __builtin_amdgcn_sudot4(true, (int) a, true, (int) b, c, false);
+}
+#define VOLTA_DP4A_HW 1
+#endif
 template <bool AU8>
 __device__ __forceinline__ int dp4a(int a, int b, int c) {
+#ifdef VOLTA_DP4A_HW
+    if constexpr (!AU8) {
+        return dot4_i8_hw((uint32_t) a, (uint32_t) b, c);
+    } else {
+        const int t = dot4_i8_hw((uint32_t) a ^ 0x80808080u, (uint32_t) b, 0);
+        const int sb = dot4_i8_hw((uint32_t) b, 0x01010101u, 0);
+        return t + (sb << 7) + c;
+    }
+#else
     uint32_t ua = (uint32_t) a, ub = (uint32_t) b;
     int32_t t = 0;
     if constexpr (AU8) {
@@ -59,6 +89,7 @@ __device__ __forceinline__ int dp4a(int a, int b, int c) {
         }
     }
     return c + t;
+#endif
 }
 
 }  // namespace volta
