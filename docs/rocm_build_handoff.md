@@ -29,6 +29,10 @@ Example benchmark invocation for `Agent-Venus-35BA3B-NVFP4.basalt`:
   --max-context 16896 --max-new 256
 ```
 
+A pack whose experts do not fit in VRAM keeps them in locked RAM: raise the limit first (`ulimit -l unlimited`, or
+`LimitMEMLOCK=infinity` in a systemd unit). The kernel can swap pages that are registered with HIP but not locked, and
+that stops the GPU's queues.
+
 ## Key RDNA4 / ROCm Implementation Notes
 
 - **WGP vs CU reporting**: On `gfx1201`, `hipDeviceAttributeMultiprocessorCount` returns **28** (WGP count), not **56** (CU count). Persistent and SM-scaled kernels under `BASALT_ROCM` (`kCommitBlocks = 224`, `i8p_head` `g[dev][0] = sms * 4`) account for this explicitly.

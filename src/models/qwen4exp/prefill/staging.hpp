@@ -18,10 +18,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <functional>
 #include <thread>
 #include <utility>
 #include <vector>
 #include <memory>
+#include "basalt/core/direct_staging.hpp"
 #include <mutex>
 #include <condition_variable>
 #include <cerrno>
@@ -35,15 +37,35 @@ using namespace detail;
 // j - kRing (recorded by the launching thread, `issued`) is done.
 struct Stager {
     // the pinned ring's depth: how far the host copies can run ahead of the DMAs of the unpinned experts' blobs
+#if defined(BASALT_ROCM)
+    int kRing = 64;
+#else
     int kRing = 32;
+#endif
     // how many jobs ahead of the one being copied the OS is asked to read from the file
     static constexpr size_t kAhead = 64;
     // a job whose bytes are only in the model file (fd >= 0) is read into the buffer with pread at `off`; the others
     // are copied from `src`
-    struct Job { const uint8_t* src; size_t bytes; int fd = -1; uint64_t off = 0; };
+    struct Job { const uint8_t* src; size_t bytes; int fd = -1; uint64_t off = 0; int32_t l = -1, e = -1; };
     // reader threads for the file-backed jobs: each blocks in its read, so the threads are the reads in flight
+#if defined(BASALT_ROCM)
+    static constexpr int kIoThreads = 6;   // direct reads of a whole expert each: more of them slow an NVMe drive down
+#else
     static constexpr int kIoThreads = 16;
+#endif
     std::vector<uint8_t*> buf;
+#if defined(BASALT_ROCM)
+    // The file-backed jobs are read around the file cache: beside a RAM copy that leaves the cache a few GiB, every
+    // buffered read evicts what the next chunk reads again.  A read is rounded out to whole pages: `at` is where the
+    // blob starts in its buffer.  (core::direct_staging_alloc)
+    static constexpr size_t kPage = 4096;
+    int direct_fd = -1, direct_of = -1;
+    std::vector<size_t> at;
+    // Whether a file-backed job's expert is known to get no row of this chunk, asked right before its read (any reader
+    // thread; set between finish() and start()): such a job ends unread (dropped()).
+    std::function<bool(const Job&)> unneeded;
+    bool dropped(int j) const { return ready[(size_t) j].load(std::memory_order_acquire) == 2; }
+#endif
     std::vector<char> pinned;
     std::vector<std::vector<uint8_t>> pageable;   // the fallback when no more RAM can be pinned
     std::vector<hipEvent_t> dma_done;
@@ -68,8 +90,16 @@ struct Stager {
         pinned.assign((size_t) kRing, 0);
         dma_done.assign((size_t) kRing, nullptr);
         pageable.resize(kRing);
+#if defined(BASALT_ROCM)
+        at.assign((size_t) kRing, 0);
+#endif
         for (int i = 0; i < kRing; ++i) {
+#if defined(BASALT_ROCM)
+            buf[i] = core::direct_staging_alloc((blob_bytes + 3 * kPage - 1) / kPage * kPage);
+            pinned[i] = buf[i] != nullptr;
+#else
             pinned[i] = hipHostAlloc((void**) &buf[i], blob_bytes, hipHostMallocDefault) == hipSuccess;
+#endif
             if (!pinned[i]) {
                 hipGetLastError();
                 pageable[(size_t) i].resize(blob_bytes);
@@ -89,7 +119,12 @@ struct Stager {
         for (size_t i = 0; i < dma_done.size(); ++i)
             if (dma_done[i]) hipEventDestroy(dma_done[i]);
         for (size_t i = 0; i < buf.size(); ++i)
+#if defined(BASALT_ROCM)
+            if (buf[i] && i < pinned.size() && pinned[i]) core::direct_staging_free(buf[i]);
+        if (direct_fd >= 0) basalt::platform::close_fd(direct_fd);
+#else
             if (buf[i] && i < pinned.size() && pinned[i]) hipHostFree(buf[i]);
+#endif
     }
     void work() {
         hipSetDevice(device);
@@ -118,6 +153,20 @@ struct Stager {
                 // was a ring entry the routing skipped (an event never recorded returns at once)
                 hipEventSynchronize(dma_done[b]);
                 const Job& jb = jobs[(size_t) j];
+#if defined(BASALT_ROCM)
+                at[(size_t) b] = 0;
+                if (jb.fd >= 0 && unneeded && unneeded(jb)) {
+                    ready[(size_t) j].store(2, std::memory_order_release);
+                    active.fetch_sub(1, std::memory_order_acq_rel);
+                    continue;
+                }
+                if (jb.fd >= 0 && pinned[(size_t) b] && read_direct(jb, b)) {
+                    ready[(size_t) j].store(1, std::memory_order_release);
+                    core::progress_beat();
+                    active.fetch_sub(1, std::memory_order_acq_rel);
+                    continue;
+                }
+#endif
                 if (jb.fd >= 0) {
                     if (!read_file(jb, buf[b])) std::memcpy(buf[b], jb.src, jb.bytes);   // the mapping as the fallback
                 } else {
@@ -131,6 +180,23 @@ struct Stager {
             }
         }
     }
+#if defined(BASALT_ROCM)
+    bool read_direct(const Job& jb, int b) {
+        if (direct_fd < 0 || direct_of != jb.fd) return false;
+        const uint64_t lo = jb.off / kPage * kPage, skip = jb.off - lo;
+        const size_t want = (size_t) skip + jb.bytes, len = (want + kPage - 1) / kPage * kPage;
+        size_t done = 0;
+        while (done < want) {
+            const int64_t n = basalt::platform::pread(direct_fd, buf[(size_t) b] + done, len - done, lo + done);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            done += (size_t) n;
+            if (done < want && done % kPage != 0) return false;
+        }
+        at[(size_t) b] = (size_t) skip;
+        return true;
+    }
+#endif
     static bool read_file(const Job& jb, uint8_t* dst) {
         size_t done = 0;
         while (done < jb.bytes) {
@@ -166,6 +232,11 @@ struct Stager {
             if (jobs[i].fd >= 0) any_file = true;
             else if (i < kAhead) basalt::platform::advise_willneed(jobs[i].src, jobs[i].bytes);
         }
+#if defined(BASALT_ROCM)
+        if (any_file && direct_of < 0)
+            for (const Job& jb : jobs)
+                if (jb.fd >= 0) { direct_of = jb.fd; direct_fd = basalt::platform::open_unbuffered(jb.fd); break; }
+#endif
         while (any_file && (int) threads.size() < kIoThreads) threads.emplace_back([this] { work(); });
         abort.store(false, std::memory_order_relaxed);
         issued.store(0);
@@ -176,7 +247,11 @@ struct Stager {
     /// Job j's bytes, in a pinned buffer (waits for the copy).
     const uint8_t* wait(int j) {
         while (!ready[(size_t) j].load(std::memory_order_acquire)) std::this_thread::yield();
+#if defined(BASALT_ROCM)
+        return buf[j % kRing] + at[(size_t) (j % kRing)];
+#else
         return buf[j % kRing];
+#endif
     }
     /// The launching thread queued job j's DMA on `copy`: its buffer is free once that is done.
     void issued_one(int j, hipStream_t copy) {
@@ -193,6 +268,8 @@ struct Stager {
 // A stager job for the expert's blob `b`: read from the model file when that is where it lives.
 inline Stager::Job make_job(core::ExpertSource& src, int64_t l, int32_t e, const uint8_t* b, size_t bytes) {
     Stager::Job j{b, bytes};
+    j.l = (int32_t) l;
+    j.e = e;
     int fd = -1;
     uint64_t off = 0;
     if (src.file_extent(l, e, fd, off)) { j.fd = fd; j.off = off; }

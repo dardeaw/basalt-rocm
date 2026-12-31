@@ -494,6 +494,48 @@ bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int
     return true;
 }
 
+#if defined(BASALT_ROCM)
+bool refill_from_files(ExpertSource& src, ExpertCache& cache, int device, const std::vector<std::pair<int32_t, int32_t>>& lent,
+                       int64_t n_expert, bool& done, std::string& err) {
+    done = false;
+    int fd = -1;
+    uint64_t off = 0;
+    if (std::none_of(lent.begin(), lent.end(), [&](const auto& x) {
+            return src.file_extent(x.first / n_expert, x.first % n_expert, fd, off);
+        }))
+        return true;
+    if (device < 0 && hipGetDevice(&device) != hipSuccess) {   // the calling thread's
+        (void) hipGetLastError();
+        err = "refilling lent slots: no current device";
+        return false;
+    }
+    auto order = lent;   // file order
+    std::sort(order.begin(), order.end());
+    std::vector<std::pair<int32_t, int32_t>> pairs;
+    std::vector<int32_t> slots;
+    for (const auto& [i, slot] : order) {
+        pairs.emplace_back((int32_t) (i / n_expert), (int32_t) (i % n_expert));
+        slots.push_back(slot);
+    }
+    LoadPlan reads, plan;
+    if (!plan_cache_slots(reads, src, cache, device, pairs.data(), slots.data(), (int64_t) pairs.size(), err)) return false;
+    for (LoadItem it : reads.items()) {   // not part of the start's total
+        if (it.from == nullptr) it.file = plan.file_fd(reads.files()[(size_t) it.file].fd);
+        it.count = 0;
+        plan.add(it);
+    }
+    // the loader copies on streams of its own: the prompt's work in the lent slots ends first
+    if (const hipError_t e = hipDeviceSynchronize(); e != hipSuccess) {
+        err = std::string("refilling lent slots: ") + hipGetErrorString(e);
+        return false;
+    }
+    Loader loader;
+    if (!loader.run(plan, err)) return false;
+    done = true;
+    return true;
+}
+#endif
+
 bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
     if (base_ == nullptr || !basalt::platform::read_ahead_enabled()) return false;
     for (int64_t i = 0; pairs != nullptr && i < n; ++i) {

@@ -728,8 +728,18 @@ __global__ void
     }
 }
 
+#if defined(BASALT_ROCM)
+#include "q8_gemm_wmma_gfx12.cuh"
+#endif
+
 void volta_q8_gemm(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi,
                    hipStream_t st) {
+#if defined(BASALT_ROCM)
+    const bool wide = wmma_q8_takes(rows);
+    const int br = wide ? WQ_B : VBR, bt = wide ? WQ_B : VBT;
+#else
+    constexpr int br = VBR, bt = VBT;
+#endif
     VArgs p{};
     int tiles = 0;
     for (int i = 0; i < nseg; ++i) {
@@ -737,18 +747,25 @@ void volta_q8_gemm(const Segment* seg, int nseg, int64_t w_cols, const void* act
         p.w[i] = s.w;
         p.seg[i] = {reinterpret_cast<const __half*>(s.w_scales_t), s.dst, s.ld_dst, (int) s.rows,
                     (int) scale_plane_ld(s.rows), tiles};
-        tiles += (int) ((s.rows + VBR - 1) / VBR);
+        tiles += (int) ((s.rows + br - 1) / br);
     }
     p.a = static_cast<const int8_t*>(act);
     p.a_scale = reinterpret_cast<const float*>(static_cast<const uint8_t*>(act) + scale_off(rows, w_cols));
     p.K = w_cols;
     p.nseg = nseg;
     p.ntok = (int) rows;
-    p.tok_tiles = (int) ((rows + VBT - 1) / VBT);
+    p.tok_tiles = (int) ((rows + bt - 1) / bt);
     p.total_tiles = tiles;
     p.k_blocks = (int) (w_cols >> 5);
     p.a_sc_ld = (int) act_scale_ld(rows);
     p.epi = (int) epi;
+#if defined(BASALT_ROCM)
+    if (wide) {
+        wmma_q8_gemm_kernel<<<(unsigned) (p.tok_tiles * p.total_tiles), WQ_NT, 0, st>>>(p);
+        ck("wmma gemm");
+        return;
+    }
+#endif
     volta_q8_gemm_kernel<<<(unsigned) (p.tok_tiles * p.total_tiles), VNT, 0, st>>>(p);
     ck("volta gemm");
 }
@@ -1118,6 +1135,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         basalt::log::error("basalt", "prefill q8: %d segments of %lld columns", nseg, (long long) w_cols);
         std::exit(1);
     }
+#ifndef BASALT_VOLTA   // the Volta build launches neither kernel, and HIP refuses their size
     static std::atomic<bool> configured[64];
     int dev = 0;
     hipGetDevice(&dev);
@@ -1126,6 +1144,7 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         hipFuncSetAttribute(reinterpret_cast<const void*>(gemm_128x128_u16_kernel), hipFuncAttributeMaxDynamicSharedMemorySize, smem_bytes<128, 128>());
         configured[dev].store(true, std::memory_order_release);
     }
+#endif
     int tiles_128 = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];

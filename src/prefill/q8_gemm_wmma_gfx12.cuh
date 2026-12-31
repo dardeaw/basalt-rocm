@@ -1,0 +1,146 @@
+#include "hip/hip_runtime.h"
+// src/prefill/q8_gemm_wmma_gfx12.cuh - the Q8 plane product on RDNA4's INT8 WMMA, included by q8_gemm.cu inside its
+// namespace. The dp4a kernel's arithmetic: each 32-value block's exact int32 sum (two 16x16x16 products from zero),
+// widened exactly to fp32, then acc = fmaf(sum, a_scale * w_scale, acc) block by block in K order, and its epilogue, so
+// the stored bits are the same. A block: 128 tokens x 128 rows, 8 waves of 32 tokens x 64 rows, K in 64-value stages
+// through two buffers (i8_gemm.cu's volta_gemm_128_kernel), a stage's block scales beside them.
+#pragma once
+
+constexpr int WQ_B = 128, WQ_K = 64, WQ_NT = 256;
+
+__global__ void __launch_bounds__(WQ_NT) wmma_q8_gemm_kernel(const __grid_constant__ VArgs p) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    __shared__ __align__(16) unsigned char sa[2][WQ_B * WQ_K];
+    __shared__ __align__(16) unsigned char sw_[2][WQ_B * WQ_K];
+    __shared__ __align__(16) float ssa[2][2][WQ_B];
+    __shared__ __align__(16) float ssw[2][2][WQ_B];
+    using v2i_t = int __attribute__((ext_vector_type(2)));
+    using v8i_t = int __attribute__((ext_vector_type(8)));
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31;
+    const int id16 = lane & 15, hi = lane >> 4;
+
+    // the dp4a kernel's raster: VG row tiles a group, every token tile of the group before the next group
+    const int gsz = VG * p.tok_tiles;
+    const int grp = (int) blockIdx.x / gsz;
+    const int rem = (int) blockIdx.x - grp * gsz;
+    const int rg = (grp + 1) * VG <= p.total_tiles ? VG : (p.total_tiles - grp * VG);
+    const int rt = grp * VG + rem % rg, tt = rem / rg;
+    int si = 0;
+    for (int i = 1; i < p.nseg; ++i) if (rt >= p.seg[i].tile0) si = i;
+    const Seg sg = p.seg[si];
+    const int8_t* W = p.w[si];
+    const int row0 = (rt - sg.tile0) * WQ_B, tok0 = tt * WQ_B;
+    const int64_t K = p.K;
+
+    // a thread's loads a stage: two 16-byte chunks of tokens, two of rows, one token scale, one row scale
+    const int r0 = tid >> 2, c0 = tid & 3, r1 = r0 + WQ_B / 2;
+    const int s0 = r0 * WQ_K + ((c0 ^ ((r0 >> 1) & 3)) << 4), s1 = r1 * WQ_K + ((c0 ^ ((r1 >> 1) & 3)) << 4);
+    const bool ta0 = tok0 + r0 < p.ntok, ta1 = tok0 + r1 < p.ntok, wa0 = row0 + r0 < sg.rows, wa1 = row0 + r1 < sg.rows;
+    const int8_t *a0p = p.a + (int64_t) (tok0 + r0) * K + c0 * 16, *a1p = p.a + (int64_t) (tok0 + r1) * K + c0 * 16;
+    const int8_t *w0p = W + (int64_t) (row0 + r0) * K + c0 * 16, *w1p = W + (int64_t) (row0 + r1) * K + c0 * 16;
+    const int skb = tid >> 7, sx = tid & 127;
+    uint4 ra0, ra1, rw0, rw1;
+    float rsa, rsw;
+    const auto fetch = [&](int64_t k) {
+        const uint4 z = make_uint4(0, 0, 0, 0);
+        ra0 = ta0 ? __ldg(reinterpret_cast<const uint4*>(a0p + k)) : z;
+        ra1 = ta1 ? __ldg(reinterpret_cast<const uint4*>(a1p + k)) : z;
+        rw0 = wa0 ? __ldg(reinterpret_cast<const uint4*>(w0p + k)) : z;
+        rw1 = wa1 ? __ldg(reinterpret_cast<const uint4*>(w1p + k)) : z;
+        const int64_t kb = (k >> 5) + skb;
+        rsa = __ldg(p.a_scale + kb * p.a_sc_ld + tok0 + sx);   // both planes are padded to 128
+        rsw = __half2float(__ldg(sg.w_scale + kb * sg.w_sc_ld + row0 + sx));
+    };
+    const auto put = [&](int b) {
+        *reinterpret_cast<uint4*>(sa[b] + s0) = ra0;
+        *reinterpret_cast<uint4*>(sa[b] + s1) = ra1;
+        *reinterpret_cast<uint4*>(sw_[b] + s0) = rw0;
+        *reinterpret_cast<uint4*>(sw_[b] + s1) = rw1;
+        ssa[b][skb][sx] = rsa;
+        ssw[b][skb][sx] = rsw;
+    };
+
+    const int wm = wave & 3, wn = wave >> 2;
+    const int ar = wm * 32 + id16, wr = wn * 64 + id16, tk8 = wm * 32 + 8 * hi;
+    const int swz = (id16 >> 1) & 3;   // the tiles' first rows are multiples of 16: one swizzle for all
+    float acc[2][4][8];
+#pragma unroll
+    for (int m = 0; m < 2; ++m)
+#pragma unroll
+        for (int n = 0; n < 4; ++n)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[m][n][e] = 0.0f;
+
+    fetch(0);
+    put(0);
+    __syncthreads();
+    if (WQ_K < K) fetch(WQ_K);
+    const v8i_t zero = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int64_t k0 = 0; k0 < K; k0 += WQ_K) {
+        const int b = (int) ((k0 >> 6) & 1);
+#pragma unroll
+        for (int kb = 0; kb < 2; ++kb) {
+            v2i_t a[2][2];
+            float da[2][8];
+            const int o0 = (((2 * kb) ^ swz) << 4) + (hi << 3), o1 = (((2 * kb + 1) ^ swz) << 4) + (hi << 3);
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                a[m][0] = *reinterpret_cast<const v2i_t*>(sa[b] + (ar + 16 * m) * WQ_K + o0);
+                a[m][1] = *reinterpret_cast<const v2i_t*>(sa[b] + (ar + 16 * m) * WQ_K + o1);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) da[m][e] = ssa[b][kb][tk8 + 16 * m + e];
+            }
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const v2i_t w0 = *reinterpret_cast<const v2i_t*>(sw_[b] + (wr + 16 * n) * WQ_K + o0);
+                const v2i_t w1 = *reinterpret_cast<const v2i_t*>(sw_[b] + (wr + 16 * n) * WQ_K + o1);
+                const float dw = ssw[b][kb][wr + 16 * n];
+#pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    v8i_t c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a[m][0], true, w0, zero, false);
+                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a[m][1], true, w1, c, false);
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) acc[m][n][e] = fmaf((float) c[e], __fmul_rn(da[m][e], dw), acc[m][n][e]);
+                }
+            }
+        }
+        if (k0 + WQ_K < K) {
+            put(b ^ 1);
+            __syncthreads();
+            if (k0 + 2 * WQ_K < K) fetch(k0 + 2 * WQ_K);
+        }
+    }
+
+#pragma unroll
+    for (int n = 0; n < 4; ++n) {
+        const int r = row0 + wr + 16 * n;
+        if (r < sg.rows) {
+#pragma unroll
+            for (int m = 0; m < 2; ++m)
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int tk = tok0 + tk8 + 16 * m + e;
+                    if (tk < p.ntok) {
+                        if (p.epi == (int) Epilogue::StoreBF16) {
+                            reinterpret_cast<__hip_bfloat16*>(sg.dst)[(int64_t) tk * sg.ld + r] = __float2bfloat16_rn(acc[m][n][e]);
+                        } else {
+                            float* o = sg.dst + (int64_t) tk * sg.ld + r;
+                            *o = p.epi == (int) Epilogue::Add ? __fadd_rn(*o, acc[m][n][e]) : acc[m][n][e];
+                        }
+                    }
+                }
+        }
+    }
+#else
+    (void) p;
+#endif
+}
+
+// 96 tokens or more; BASALT_Q8_DP4A=1 keeps the dp4a kernel
+bool wmma_q8_takes(int64_t rows) {
+    static const bool off = [] {
+        const char* e = std::getenv("BASALT_Q8_DP4A");
+        return e != nullptr && *e != '\0' && *e != '0';
+    }();
+    return !off && rows >= 96;
+}

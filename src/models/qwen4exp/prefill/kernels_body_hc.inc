@@ -207,6 +207,9 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_kernel(const uint16_t* __res
     gr_up_mix_block(lo16, w_up, R, rs, w, mixed, mixed16, mixed_h, mixed16_lo, T, (int) blockIdx.x,
                     (int64_t) blockIdx.y, um_smem);
 }
+#if defined(BASALT_ROCM)
+#include "gr_up_mix_wmma_gfx12.inc"
+#endif
 // gr_up_mix on the int8 tensor cores (the pack's int8 hc up rows, prefill/i8_gemm.hpp's planes): the same tiles and
 // smem layout with a 16-byte chunk holding 16 int8 values (an m16n8k32 s8 fragment reads what an m16n8k16 b16 one
 // does), the gate value i8_gemm's epilogue, (float) sum * s_token * s_row, and the mix gr_mix_r_kernel's arithmetic -

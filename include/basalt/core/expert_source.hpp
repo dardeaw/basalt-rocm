@@ -208,6 +208,13 @@ public:
 /// nothing, so a card's copies of them are counted here.  The cache counts the slots as filled.
 bool plan_cache_slots(LoadPlan& reads, ExpertSource& src, ExpertCache& cache, int device, const std::pair<int32_t, int32_t>* pairs,
                       const int32_t* slots, int64_t n, std::string& err);
+#if defined(BASALT_ROCM)
+/// Puts lent experts back into their slots (`lent`: layer * n_expert + expert, slot) with the loader, which reads the ones
+/// no RAM copy holds around the file cache and several at a time.  `done` false: none is in the files, nothing was copied
+/// and the caller queues its copies as before.
+bool refill_from_files(ExpertSource& src, ExpertCache& cache, int device, const std::vector<std::pair<int32_t, int32_t>>& lent,
+                       int64_t n_expert, bool& done, std::string& err);
+#endif
 
 /// What the GPU computes in a verify window's layer, written by the pool (mapped host memory) right after the ring
 /// and published before the CPU starts its own share.  Groups of entries that share a blob; the blob is a VRAM slot or
@@ -409,6 +416,10 @@ public:
     /// free less than a region or the RAM cannot take the copy).  Only with no exchange in flight.
     uint64_t homes_compact();
     uint64_t homes_bytes() const;
+#if defined(BASALT_ROCM)
+    /// Places from here on lie in home regions, which homes_reclaim and homes_compact may free.
+    uint64_t homes_from() const { return homes_start(); }
+#endif
     /// RAM above the reserve that a take leaves free (the engine's later allocations).
     void set_homes_reserve(uint64_t bytes) { homes_reserve_ = bytes; }
     /// The shape of the file cache the experts left in the file read through: the top-up leaves its floor free.

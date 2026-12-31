@@ -228,7 +228,11 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_rows_kernel(const uint8_t* __
 // stay live).  The MMA's k slots hold a quarter of the block for each lane group t: slot 4t.. the values 8t..8t+3 and slot
 // 16 + 4t.. the values 8t+4..8t+7, on both sides, so a fragment is two aligned 8-byte reads of a decoded row and of a
 // column's codes.  The tiles of a warp share a column group's fragments.
+#if defined(BASALT_ROCM)
+constexpr int kWideWarps = 8, kWideMt = 1;   // two tiles need 91 KiB of shared memory, gfx12 has 64 (the same bits)
+#else
 constexpr int kWideWarps = 8, kWideMt = 2;
+#endif
 constexpr int kWideFrom = 6;   // q80p_mmvq runs windows of this many columns or more on the wide pass (the same bits)
 template <int NB>
 constexpr int kTileStride = 32 * NB + 32;   // bytes of a decoded row: padded so a half warp's 8-byte reads hit 32 banks
@@ -462,7 +466,15 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
         for (int j = 0; j < 2 * P; ++j) v[j] = 0.0f;
 #pragma unroll
         for (int i = 0; i < ScreenRow<NB>::N; ++i) {
+#if defined(BASALT_ROCM)
+            int b = lane + 32 * i;
+#if defined(__HIP_DEVICE_COMPILE__)
+            // the codes are read again for every row: kept in registers over the rows, eight columns of them spill 2 KB a lane
+            asm volatile("" : "+v"(b));
+#endif
+#else
             const int b = lane + 32 * i;
+#endif
             if (b < NB) {
                 const uint32_t nb[4] = {cur.nib[i].x, cur.nib[i].y, cur.nib[i].z, cur.nib[i].w};
                 const uint32_t tp[2] = {cur.top[i].x, cur.top[i].y};

@@ -77,6 +77,38 @@ Not ported: `mid_chain` (the GDN layer's middle as one kernel). It asks for 1013
 
 Known: `elastic KV: the KV pools did not shrink` is logged after a conversation ends (HIP keeps a partly released mapping); the memory is reused.
 
+### Qwen4-125B-A6B with experts on the SSD (`Agent-Venus-125BA6B-NVFP4-DQ8.basalt`, RX 9070 16 GiB at 220 W, 64 GB DDR5, ROCm 7.2.4)
+
+The pack's 63.3 GiB of experts do not fit beside the system: about 7.9 GiB sit in VRAM, 50 GiB in locked RAM and 5.2 GiB (8%) stay on a PCIe NVMe drive.
+
+`basalt serve MODEL --kv int8 --vision dynamic --vram-reserve-mib 1536 --max-context 36864`, one request at a time, rates at the client. Prompts: input tokens over the time to the first token, one run of a new build:
+
+| prompt | tok/s |
+|---|---:|
+| 4096 | 784 |
+| 8192 | 1364 |
+| 16384 | 2170 |
+| 32768 | 2131 |
+
+Decode, 256 tokens, first and second answer: prose 44.7 / 47.4, Fibonacci 39.5 / 43.7 (the server's own `tg=`: 38.5 / 41.6 and 29.9 / 37.5). The first answer of a kind reads more experts from the drive.
+
+**Raise the locked-memory limit** (`ulimit -l unlimited`, or `LimitMEMLOCK=infinity` in a systemd unit): the experts in RAM are locked, since swapping a registered page stops the GPU's queues. About 3 GiB of RAM stays available during a run, so leave no other large program open.
+
+Kept:
+- **Prefill**: Q8_0 products on INT8 WMMA; the 12-head attention's prompt union and the residual up-mix on WMMA; wider MoE tiles.
+- **Expert reads around the file cache**: prompts and refills read the drive directly into locked buffers, six at a time.
+- **Experts lent to a prompt wait in RAM**: the coldest RAM experts give up their places and are read back while the slots decode. The places come from the layers with the fewest experts on the drive, so the drive keeps one pace.
+- **Experts without a row in the prompt are not read**: the routing counts of a layer are checked right before each read.
+- **Decode moves the drive's experts it uses into RAM** and asks for a window's drive experts together (`BASALT_DECODE_READ_AHEAD=0` turns the latter off).
+- **RAM budget**: 46.7 to 50.8 GiB of experts, from the measured cost of registered pages and a file cache of 1 GiB.
+- **A reply's first token no longer waits for idle conversations to leave VRAM**: the move, only made for the experts' speed, runs after it. A 32K prompt from 1923 to about 2130 tok/s. The move itself (0.1 to 0.6 s a conversation) is not shorter and falls in the decode or the next request. A move that a window needs to run at all is still made at once.
+
+Tried and reverted:
+- Conversation copies to RAM through a page-locked buffer: no faster. The time goes to fresh host pages with RAM nearly full, not to PCIe.
+- Decode sharing the RAM experts with the GPU over PCIe (`BASALT_VOLTA_PCIE=1`): prose 38.2 / 38.9, Fibonacci 31.7 / 38.7 against 37.6 / 39.5 and 29.9 / 40.0, no clear gain.
+
+Known: with several requests at once each one decodes at about 4 to 15 tok/s.
+
 ### Decode through `serve`, both models (RX 9070 16 GiB at 220 W, ROCm 7.2.4)
 
 `basalt serve MODEL --kv int8 --vision dynamic --vram-reserve-mib 1536 --max-context 36864` (the 35B also with `--ple-io ram`), one request at a time, tok/s at the client from the first to the last streamed token, 451 to 512 tokens an answer, two runs:

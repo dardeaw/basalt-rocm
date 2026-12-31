@@ -116,7 +116,11 @@ inline uint64_t plan_reserve(uint64_t reserve) { return reserve > 0 ? reserve + 
 /// when some experts stay in the file.
 inline uint64_t ram_tier_room(uint64_t avail, uint64_t reserve, bool pinned) {
     const uint64_t above = avail > reserve ? avail - reserve : 0;
+#if defined(BASALT_ROCM)
+    return pinned ? above - (above + 255) / 256 : above;   // amdgpu tracks a registered range by the page: under 0.4% of it
+#else
     return pinned ? above - (above + 36) / 37 : above;
+#endif
 }
 
 /// The bytes of experts a tier or copy of experts may pack into `room_bytes` when `spare_bytes` of free places, none
@@ -142,7 +146,13 @@ struct FileCache {
 };
 
 /// The least RAM left to the OS file cache while any expert is read from the file.
+#if defined(BASALT_ROCM)
+// Prompts read the file's experts with direct reads and decoding moves the ones it uses into the RAM copy
+// (ExpertParking::promote), so the cache holds only what is being read.
+inline constexpr uint64_t kMinFileCacheBytes = 1ull << 30;
+#else
 inline constexpr uint64_t kMinFileCacheBytes = 4ull << 30;
+#endif
 
 /// The file cache's floor while `file_bytes` of `want_bytes` experts are read from the file: one prompt chunk's reads
 /// and the file-held share of two layers (the one computed and the one read ahead), at least kMinFileCacheBytes; 0
@@ -151,7 +161,11 @@ inline constexpr uint64_t kMinFileCacheBytes = 4ull << 30;
 inline uint64_t file_cache_floor(uint64_t file_bytes, uint64_t want_bytes, const FileCache& c) {
     if (file_bytes == 0) return 0;
     const double share = want_bytes > file_bytes ? (double) file_bytes / (double) want_bytes : 1.0;
+#if defined(BASALT_ROCM)
+    const uint64_t pass = 2 * ((uint64_t) ((double) c.layer_bytes * share) + 1);   // a prompt's reads bypass the cache
+#else
     const uint64_t pass = c.prompt_file_bytes + 2 * ((uint64_t) ((double) c.layer_bytes * share) + 1);
+#endif
     return pass > kMinFileCacheBytes ? pass : kMinFileCacheBytes;
 }
 

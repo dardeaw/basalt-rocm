@@ -72,6 +72,15 @@ bool gr_up_mix_t(const uint16_t* lo16, const uint16_t* w_up, const RT* R, const 
         return false;
     if (T <= 0) return true;
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
+#if defined(BASALT_ROCM)
+    static const bool wmma = [] { const char* e = std::getenv("BASALT_UPMIX_WMMA"); return !(e && e[0] == '0'); }();
+    if (wmma && mixed16_lo == nullptr) {   // grid is this kernel's too (128 tokens x 32 columns)
+        gr_up_mix_wmma_kernel<RT><<<dim3(N / GW_BD, (unsigned) ((T + GW_BM - 1) / GW_BM)), GW_NT, 0, (hipStream_t) stream>>>(
+            lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+        check("gr_up_mix_wmma");
+        return true;
+    }
+#endif
     gr_up_mix_kernel<RT><<<grid, 256, UM_SMEM, (hipStream_t) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h,
                                                                         mixed16_lo, T);
     check("gr_up_mix");

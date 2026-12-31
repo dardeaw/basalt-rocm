@@ -6,23 +6,58 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/region_copy.hpp"
 
+#if defined(BASALT_ROCM)
+#include "basalt/platform/memory.hpp"
+
+#include <map>
+#include <mutex>
+#endif
 #include <cstring>
 #include <limits>
 
 namespace basalt::core {
 namespace {
 
+#if defined(BASALT_ROCM)
+// HIP's registration alone leaves the pages swappable, and swapping one stops the GPU's queues (ram_load.cpp): they are
+// locked too.  The bytes each block holds locked:
+std::mutex g_block_mu;
+std::map<void*, uint64_t> g_block_locked;
+
+void release_block(void* p) {
+    uint64_t locked = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_block_mu);
+        if (auto it = g_block_locked.find(p); it != g_block_locked.end()) { locked = it->second; g_block_locked.erase(it); }
+    }
+    platform::unlock_resident(p, locked);
+}
+#endif
+
 bool lock_block(void* p, size_t bytes) {
     uint64_t allowance = 0;
     std::string why;
     if (host_pin_budget(allowance, why) && allowance < bytes) return false;
+#if defined(BASALT_ROCM)
+    {
+        const platform::LockResult lr = platform::lock_resident(p, bytes);
+        std::lock_guard<std::mutex> lk(g_block_mu);
+        g_block_locked[p] = lr.locked_bytes;
+    }
+#endif
     if (hipHostRegister(p, bytes, hipHostRegisterPortable) == hipSuccess) return true;
     hipGetLastError();
+#if defined(BASALT_ROCM)
+    release_block(p);
+#endif
     return false;
 }
 
 void unlock_block(void* p) {
     if (hipHostUnregister(p) != hipSuccess) hipGetLastError();
+#if defined(BASALT_ROCM)
+    release_block(p);
+#endif
 }
 
 bool fail(std::string& error, const char* what, hipError_t status) {

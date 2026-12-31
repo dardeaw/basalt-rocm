@@ -213,7 +213,14 @@ void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* 
 }
 
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
-    if (e.hidden != kHidden || e.ff != kFf || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs ||
+#if defined(BASALT_ROCM)
+    const bool widths = (e.hidden == kHidden && e.ff == kFf) || (e.type == xt::kNvfp4 && e.hidden == 2560 && e.ff == 640);
+    const int max_experts = e.hidden == 2560 ? 512 : xt::kMaxGroups;   // find_tile walks any number of groups
+#else
+    const bool widths = e.hidden == kHidden && e.ff == kFf;
+    const int max_experts = xt::kMaxGroups;
+#endif
+    if (!widths || e.n_expert > max_experts || p.pairs > kPlanMaxPairs ||
         (e.type != xt::kNvfp4 && e.type != xt::kMxfp8)) {
         basalt::log::error("basalt", "%s: type %d, hidden %d, width %d, %d experts, %d pairs (built for NVFP4 / MXFP8 %d x %d, "
                            "%d experts)", what, e.type, e.hidden, e.ff, e.n_expert, p.pairs, kHidden, kFf, xt::kMaxGroups);
@@ -563,6 +570,7 @@ constexpr int kWsRow = 176, kWsWarp = 16 * kWsRow;
 struct Pieces {
     uint32_t go[5], so[5];   // the lane's pieces: byte offsets in the blob (batch 0), in the warp's rows
     uint4 v[5];
+    int part4[5];   // the piece's 16 bytes in its row's batch
     template<class RowOff>
     __device__ __forceinline__ void init(int lane, RowOff row_off) {
 #pragma unroll
@@ -570,12 +578,15 @@ struct Pieces {
             const int p = min(lane + 32 * k, 143), r = p / 9, part = p - 9 * r;
             go[k] = row_off(r) + 16 * part;
             so[k] = r * kWsRow + 16 * part;
+            part4[k] = part;
         }
     }
+    // PARTS: the pieces a row's batch has (9; fewer in a last batch of less than 4 blocks)
+    template<int PARTS = 9>
     __device__ __forceinline__ void load(const uint8_t* blob, int boff, int lane) {
 #pragma unroll
         for (int k = 0; k < 5; ++k)
-            if (k < 4 || lane < 16) v[k] = __ldg(reinterpret_cast<const uint4*>(blob + go[k] + boff));
+            if ((k < 4 || lane < 16) && (PARTS == 9 || part4[k] < PARTS)) v[k] = __ldg(reinterpret_cast<const uint4*>(blob + go[k] + boff));
     }
     __device__ __forceinline__ void store(uint8_t* ws, int lane) const {
 #pragma unroll
@@ -614,11 +625,12 @@ __device__ __forceinline__ void block_fma(const uint8_t* ws, int r0, int r1, int
 // The shapes. Gate/up: a group of 8 channels (warp rows 0..7 their gate rows, 8..15 the up rows), KS = 2 warps over K
 // (16 blocks each), 4 groups a block. Down: a group of 16 channels (one row each), KS = 2 (4 blocks each) below 4
 // entries a pass, else 1; 4 groups a block. Past 2 entries a pass the rows stage as f16 (the shared memory).
-template<bool GU, int NT>
+// W: the widths, 0 kHidden x kFf, 1 2560 x 640 (a down row is then 10 blocks: one warp takes it, the last batch 2 blocks).
+template<bool GU, int NT, int W = 0>
 struct Cfg {
-    static constexpr int K = GU ? kHidden : kFf, NB = K / 64, ROWB = NB * 36;
-    static constexpr int KS = GU ? 2 : NT >= 4 ? 1 : 2, CG = GU ? 8 / 2 : 4, WARPS = KS * CG, THREADS = 32 * WARPS;
-    static constexpr int BPW = NB / KS, NBAT = BPW / 4;
+    static constexpr int K = W ? (GU ? 2560 : 640) : (GU ? kHidden : kFf), NB = K / 64, ROWB = NB * 36;
+    static constexpr int KS = GU ? 2 : NT >= 4 || W ? 1 : 2, CG = GU ? 8 / 2 : 4, WARPS = KS * CG, THREADS = 32 * WARPS;
+    static constexpr int BPW = NB / KS, NBAT = (BPW + 3) / 4;
     static constexpr int CH = GU ? 8 : 16, CHB = CG * CH;
 #ifdef BASALT_ROCM
     static constexpr bool F32 = NT <= 1;  // NT=2 stages FP16 X -> 30.7 KiB <= 32 KiB LDS (2 blocks/CU, bit-exact)
@@ -629,16 +641,18 @@ struct Cfg {
     static constexpr int WS = WARPS * kWsWarp, RED = WARPS * NT * 4 * 32 * 4;
     static constexpr int SMEM = XS + (WS > RED ? WS : RED);
     static constexpr int MINB = NT <= 1 ? 3 : NT <= 2 ? 2 : NT <= 4 ? 2 : 1;   // blocks an SM (registers <= 85 at 3, 128 at 2)
-    static_assert(BPW % 4 == 0, "batches of 4 blocks");
+    static constexpr int LAST = BPW - 4 * (NBAT - 1);   // the last batch's blocks
+    static_assert(LAST == 4 || KS == 1, "a warp's blocks start on a batch of 4");
+    __host__ __device__ static constexpr int blocks(int b) { return LAST == 4 || b + 1 < NBAT ? 4 : LAST; }
 };
 constexpr int kGuCh = Cfg<true, 1>::CHB, kDnCh = Cfg<false, 1>::CHB;
 
 // NT: the entries a pass (a tile of more takes several passes over its rows; the launcher picks NT >= the window's
 // rows). GU: gate/up -> H (f16, SwiGLU, at xh_pos); else down -> out (fp32, out[dst][n_embd]).
-template<bool GU, int NT>
-__global__ void __launch_bounds__(Cfg<GU, NT>::THREADS, Cfg<GU, NT>::MINB)
+template<bool GU, int NT, int W>
+__global__ void __launch_bounds__(Cfg<GU, NT, W>::THREADS, Cfg<GU, NT, W>::MINB)
 expert_kernel(xt::Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X, uint16_t* __restrict__ H, float* __restrict__ out) {
-    using C = Cfg<GU, NT>;
+    using C = Cfg<GU, NT, W>;
     extern __shared__ __align__(16) uint8_t smem[];
     const int nblk = (int) (GU ? L.n_ff : L.n_embd) / C::CHB;
     const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
@@ -679,13 +693,18 @@ expert_kernel(xt::Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X, 
             __syncwarp();
             pc.store(ws, lane);
             __syncwarp();
-            if (b + 1 < C::NBAT) pc.load(blob, (kb0 + 4 * (b + 1)) * 36, lane);
+            if constexpr (C::LAST == 4) {
+                if (b + 1 < C::NBAT) pc.load(blob, (kb0 + 4 * (b + 1)) * 36, lane);
+            } else {
+                if (b + 2 < C::NBAT) pc.load(blob, (kb0 + 4 * (b + 1)) * 36, lane);
+                else if (b + 1 < C::NBAT) pc.template load<(C::LAST * 36 + 15) / 16>(blob, (kb0 + 4 * (b + 1)) * 36, lane);
+            }
 #if defined(BASALT_ROCM)
 #pragma unroll 1
 #else
 #pragma unroll
 #endif
-            for (int jb = 0; jb < 4; ++jb) block_fma<NT, C::F32, C::K>(ws, ch, 8 + ch, jb, c, hb, smem, xo + (4 * b + jb) * 64, m, acc);
+            for (int jb = 0; jb < C::blocks(b); ++jb) block_fma<NT, C::F32, C::K>(ws, ch, 8 + ch, jb, c, hb, smem, xo + (4 * b + jb) * 64, m, acc);
         }
         // the KS warps' partials, added in ks order by warp ks = 0 of the group
         __syncthreads();
@@ -727,9 +746,9 @@ expert_kernel(xt::Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X, 
 
 // launches (host): the kernel of NT entries a pass, its shared memory opted in once (past 48 KB, and the carveout that
 // lets several blocks an SM hold it)
-template<bool GU, int NT>
+template<bool GU, int NT, int W>
 void launch(unsigned items, xt::Plan P, const NativeExpertLayout& L, const uint16_t* X, uint16_t* H, float* out, hipStream_t s) {
-    using C = Cfg<GU, NT>;
+    using C = Cfg<GU, NT, W>;
     // per-device opt-in: the smem attribute and carveout are per-device state;
     // a function-local static alone left the second GPU at the 48 KB default
     // (bf16s_volta.cuh pattern). Only mark prepped on success so a failed
@@ -738,31 +757,37 @@ void launch(unsigned items, xt::Plan P, const NativeExpertLayout& L, const uint1
     int dev = 0;
     (void) hipGetDevice(&dev);
     if (dev < 0 || dev >= 64 || !prepped[dev]) {
-        const hipError_t e1 = hipFuncSetAttribute(reinterpret_cast<const void*>(&expert_kernel<GU, NT>), hipFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
-        const hipError_t e2 = hipFuncSetAttribute(reinterpret_cast<const void*>(&expert_kernel<GU, NT>), hipFuncAttributePreferredSharedMemoryCarveout, 100);
+        const hipError_t e1 = hipFuncSetAttribute(reinterpret_cast<const void*>(&expert_kernel<GU, NT, W>), hipFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
+        const hipError_t e2 = hipFuncSetAttribute(reinterpret_cast<const void*>(&expert_kernel<GU, NT, W>), hipFuncAttributePreferredSharedMemoryCarveout, 100);
         if (e1 == hipSuccess && e2 == hipSuccess && dev >= 0 && dev < 64) prepped[dev] = true;
         else { (void) hipGetLastError(); }
     }
-    expert_kernel<GU, NT><<<items, C::THREADS, C::SMEM, s>>>(P, L, X, H, out);
+    expert_kernel<GU, NT, W><<<items, C::THREADS, C::SMEM, s>>>(P, L, X, H, out);
 }
 // NT from a bound on a tile's entries (the window's rows: an expert takes a row once)
-template<bool GU>
+template<bool GU, int W>
 void launch_nt(int bound, unsigned items, xt::Plan P, const NativeExpertLayout& L, const uint16_t* X, uint16_t* H, float* out,
                hipStream_t s) {
-    if (bound <= 1) launch<GU, 1>(items, P, L, X, H, out, s);
-    else if (bound <= 2) launch<GU, 2>(items, P, L, X, H, out, s);
-    else if (bound <= 4) launch<GU, 4>(items, P, L, X, H, out, s);
+    if (bound <= 1) launch<GU, 1, W>(items, P, L, X, H, out, s);
+    else if (bound <= 2) launch<GU, 2, W>(items, P, L, X, H, out, s);
+    else if (bound <= 4) launch<GU, 4, W>(items, P, L, X, H, out, s);
 #if defined(BASALT_ROCM)
-    else launch<GU, 4>(items, P, L, X, H, out, s);  // gfx1201 LDS is 64 KiB; NT=8 requests 65536 B dynamic smem
+    else launch<GU, 4, W>(items, P, L, X, H, out, s);  // gfx1201 LDS is 64 KiB; NT=8 requests 65536 B dynamic smem
 #else
-    else launch<GU, 8>(items, P, L, X, H, out, s);
+    else launch<GU, 8, W>(items, P, L, X, H, out, s);
 #endif
 }
 inline void gate_up(int bound, unsigned items, xt::Plan P, const NativeExpertLayout& L, const uint16_t* X, uint16_t* H, hipStream_t s) {
-    launch_nt<true>(bound, items, P, L, X, H, nullptr, s);
+#if defined(BASALT_ROCM)
+    if (L.n_embd == 2560) return launch_nt<true, 1>(bound, items, P, L, X, H, nullptr, s);
+#endif
+    launch_nt<true, 0>(bound, items, P, L, X, H, nullptr, s);
 }
 inline void down(int bound, unsigned items, xt::Plan P, const NativeExpertLayout& L, const uint16_t* Hin, float* out, hipStream_t s) {
-    launch_nt<false>(bound, items, P, L, Hin, nullptr, out, s);
+#if defined(BASALT_ROCM)
+    if (L.n_embd == 2560) return launch_nt<false, 1>(bound, items, P, L, Hin, nullptr, out, s);
+#endif
+    launch_nt<false, 0>(bound, items, P, L, Hin, nullptr, out, s);
 }
 }  // namespace vx
 
@@ -773,26 +798,33 @@ struct RowsHint {
 };
 thread_local RowsHint g_rows_hint;
 
+static bool vx_widths(const NativeExpertLayout& L) {
+#if defined(BASALT_ROCM)
+    if (L.n_ff == 640 && L.n_embd == 2560) return true;
+#endif
+    return L.n_ff == kFf && L.n_embd == kHidden;
+}
+
 static void volta_gate_up(const Experts& e, const TilePlan& p, const float* x, int rows, uint16_t* xh, uint16_t* h, hipStream_t s) {
-    const int words = rows * kHidden / 2;
+    const int words = rows * e.hidden / 2;
     launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
     const NativeExpertLayout L = layout_of(e);
-    if (L.n_ff != kFf || L.n_embd != kHidden) {
+    if (!vx_widths(L)) {
         layout_gate_up_by_pairs<xt::kNvfp4, kHidden, kFf>(L, e.n_expert, p, xh, h, s);
         return;
     }
-    const int items = xt::max_tiles(p.pairs, e.n_expert, vx::kTT) * (kFf / vx::kGuCh);
+    const int items = xt::max_tiles(p.pairs, e.n_expert, vx::kTT) * ((int) L.n_ff / vx::kGuCh);
     (void) pdl_consume_plain();
     g_rows_hint = {p.start, p.pairs, rows};
     vx::gate_up(rows, (unsigned) items, plan_of(p), L, xh, h, s);
 }
 static void volta_down(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, hipStream_t s) {
     const NativeExpertLayout L = layout_of(e);
-    if (L.n_ff != kFf || L.n_embd != kHidden) {
+    if (!vx_widths(L)) {
         layout_down_by_pairs<xt::kNvfp4, kHidden, kFf>(L, e.n_expert, p, h, y, s);
         return;
     }
-    const int items = xt::max_tiles(p.pairs, e.n_expert, vx::kTT) * (kHidden / vx::kDnCh);
+    const int items = xt::max_tiles(p.pairs, e.n_expert, vx::kTT) * ((int) L.n_embd / vx::kDnCh);
     (void) pdl_consume_plain();
     // a tile has at most the window's rows of entries (an expert takes a row once): the rows of the gate/up just run on this
     // plan, else a tile's 8 (any bound is correct: a tile of more entries takes several passes)

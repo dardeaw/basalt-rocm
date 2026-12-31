@@ -38,7 +38,7 @@ struct SplitSmem {
 // go through each warp's expired K slice (NInfer's ReuseKeyTile) to stay within it
 static_assert(sizeof(SplitSmem<true>) + 64 <= 50176, "split-D INT8 shared memory past two CTAs an SM");
 
-template <bool Q8, bool GATE, bool BF>
+template <bool Q8, bool GATE, bool BF, int H = UHEADS>   // H: as union_attn_hmma_kernel's
 __global__ void __launch_bounds__(256, 2)
     split_d_kernel(const void* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
                    const int32_t* __restrict__ steps, int cap, const UnionTile* __restrict__ tiles, int n_q,
@@ -51,18 +51,22 @@ __global__ void __launch_bounds__(256, 2)
     constexpr int N = S::N;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     S& s = *reinterpret_cast<S*>(smem_raw);
-    const int qi = blockIdx.x, head = blockIdx.z;
+    const int qi = blockIdx.x, grp = blockIdx.z, head = H == UHEADS ? grp : grp / 2;
     if (tiles[qi / UQ].count != UFALLBACK) return;
     const int end = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     if (end <= 0) return;
     const int32_t* my = ids + (size_t) qi * cap;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
     const int seq = warp >> 1, slice = warp & 1;
-    const int n_head = n_kv_heads * UHEADS;
+    const int n_head = n_kv_heads * (H == UHEADS ? 1 : 2) * H;
 
     for (int i = t; i < UHEADS * 32; i += 256) {
         const int h = i / 32, d = (i % 32) * 8;
-        const size_t at = ((size_t) qi * n_head + head * UHEADS + h) * 256 + d;
+        if (h >= H) {
+            *reinterpret_cast<uint4*>(s.queries + h * 256 + swz(h, d)) = make_uint4(0, 0, 0, 0);
+            continue;
+        }
+        const size_t at = ((size_t) qi * n_head + grp * H + h) * 256 + d;
         if constexpr (BF) {
             const uint4 r = __ldg(reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(q) + at));
             *reinterpret_cast<uint4*>(s.queries + h * 256 + swz(h, d)) =
@@ -287,7 +291,7 @@ __global__ void __launch_bounds__(256, 2)
             s.fin.out[(seq * UHEADS + lid * 2 + j % 2) * 256 + (slice * 8 + n) * 16 + gid + (j / 2) * 8] = acc[n][j];
     __syncthreads();
     float pmax = 0.0f;   // this thread's largest |stored value| (as FP16)
-    {
+    if (warp < H) {
         const int h = warp;
         float M = -INFINITY;
 #pragma unroll
@@ -308,7 +312,7 @@ __global__ void __launch_bounds__(256, 2)
             for (int w = 0; w < 4; ++w) a = __fmaf_rn(wt[w], s.fin.out[(w * UHEADS + h) * 256 + lane * 8 + i], a);
             v[i] = a * inv;
         }
-        const int hh = head * UHEADS + h;
+        const int hh = grp * H + h;
         const size_t at = ((size_t) qi * n_head + hh) * 256 + lane * 8;
         if constexpr (GATE) {
             const size_t gat = ((size_t) qi * n_head + hh) * 512 + 256 + lane * 8;

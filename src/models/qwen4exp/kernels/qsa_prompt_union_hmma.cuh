@@ -77,7 +77,7 @@ struct UnionHmmaSmem {
 };
 #endif
 
-template <bool Q8, bool GATE, bool BF>
+template <bool Q8, bool GATE, bool BF, int H = UHEADS>
 #if defined(BASALT_ROCM)
 __global__ void __launch_bounds__(256, 2)
 #else
@@ -93,7 +93,9 @@ __global__ void __launch_bounds__(256, 1)
     extern __shared__ __align__(16) unsigned char smem_raw[];
     UnionHmmaSmem<Q8>& sh = *reinterpret_cast<UnionHmmaSmem<Q8>*>(smem_raw);
     S& s = sh.u;
-    const int group = (int) gridDim.x - 1 - (int) blockIdx.x, head = blockIdx.y;
+    // H: the query heads this CTA serves.  UHEADS: a CTA a KV head.  Fewer (Flash-Next's 12 heads a KV head on ROCm): two CTAs
+    // a KV head, H = 6 each, the columns past H zero.
+    const int group = (int) gridDim.x - 1 - (int) blockIdx.x, grp = blockIdx.y, head = H == UHEADS ? grp : grp / 2;
     pdl_launch_dependents();
     const UnionTile& tile = tiles[group];
     const int count = tile.count;
@@ -103,7 +105,7 @@ __global__ void __launch_bounds__(256, 1)
     const int pos = (lane & 3) + 4 * b4, qp = (lane >> 2) & 3;
     const int qi = group * UQ + warp;
     const bool live = qi < n_q && ((tile.live >> warp) & 1u);
-    const int n_head = n_kv_heads * UHEADS;
+    const int n_head = n_kv_heads * (H == UHEADS ? 1 : 2) * H;
     const int end = count * 4;
 
 #if defined(__gfx1200__) || defined(__gfx1201__)
@@ -114,7 +116,7 @@ __global__ void __launch_bounds__(256, 1)
     const int id16 = lane & 15, hi = lane >> 4;
     const int qq12 = qi < n_q ? qi : 0;
     const int hh12 = id16 < UHEADS ? id16 : 0;
-    const size_t q_at12 = ((size_t) qq12 * n_head + head * UHEADS + hh12) * 256 + 8 * hi;
+    const size_t q_at12 = ((size_t) qq12 * n_head + grp * H + hh12) * 256 + 8 * hi;
     auto swz_q = [](int row16, int col8) -> int { return col8 ^ ((row16 & 15) * 8); };
     auto swz_k = [](int row, int col8) -> int { return col8 ^ ((row & 15) * 8); };
     auto swz_vt = [](int d, int r_off) -> int { return r_off ^ (((d >> 2) & 3) * 8); };
@@ -140,8 +142,8 @@ __global__ void __launch_bounds__(256, 1)
 #pragma unroll 1
         for (int h = 0; h < UHEADS; ++h) {
             float qf[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-            if (qi < n_q) {
-                const size_t base = ((size_t) qq12 * n_head + head * UHEADS + h) * 256 + blk * 64 + sub * 8;
+            if (qi < n_q && h < H) {
+                const size_t base = ((size_t) qq12 * n_head + grp * H + h) * 256 + blk * 64 + sub * 8;
                 if constexpr (BF) {
                     const uint4 r = __ldg(reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(q) + base));
                     qf[0] = bf_lo(r.x); qf[1] = bf_hi(r.x); qf[2] = bf_lo(r.y); qf[3] = bf_hi(r.y);
@@ -177,7 +179,7 @@ __global__ void __launch_bounds__(256, 1)
     uint4 qb[8];
     {
         const int qq = qi < n_q ? qi : 0;
-        const size_t at = ((size_t) qq * n_head + head * UHEADS + pos) * 256 + 64 * qp;
+        const size_t at = ((size_t) qq * n_head + grp * H + pos) * 256 + 64 * qp;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
             uint4 v = make_uint4(0, 0, 0, 0);
@@ -564,7 +566,8 @@ __global__ void __launch_bounds__(256, 1)
         if (pv_live) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                const int h = head * UHEADS + e;
+                const int h = grp * H + e;
+                if (e >= H) continue;
                 const float inv = inv_l[e];
 #pragma unroll
                 for (int slot = 0; slot < 8; ++slot) {
@@ -708,7 +711,7 @@ __global__ void __launch_bounds__(256, 1)
         for (int e = 0; e < 8; ++e) inv_l[e] = sh.alpha[warp][e];
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-            const int h = head * UHEADS + e;
+            const int h = grp * H + e;
             const float inv = inv_l[e];
 #pragma unroll
             for (int p_idx = 0; p_idx < 8; ++p_idx) {
@@ -927,7 +930,7 @@ __global__ void __launch_bounds__(256, 1)
                     const float inv = (i & 2) ? invb : inva;
                     const float x = acc[m][e][i] * inv, y = acc[m][e][i + 1] * inv;
                     const int c = 2 * b1 + 4 * (i >> 2);   // (i & 1) = 0: the pair's first column
-                    const int h = head * UHEADS + ((i & 2) | b0 | 4 * b4);
+                    const int h = grp * H + ((i & 2) | b0 | 4 * b4);
                     const int d = 64 * qp + 8 * m + 4 * e + (c & 3) + 32 * (c >> 2);
                     const size_t at = ((size_t) qi * n_head + h) * 256 + d;
                     if constexpr (GATE) {

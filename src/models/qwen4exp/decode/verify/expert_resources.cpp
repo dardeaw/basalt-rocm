@@ -45,9 +45,14 @@ int Verifier::tile_format(int64_t l) const {
     const auto& lay = basalt::kernels::cpu::expert_layout();
     if (!lay.native || (size_t) l >= lay.fmt.size() || lay.has_per_expert(l)) return 0;
     const auto& f = lay.fmt[(size_t) l];
-    if (f.n_embd != 2048 || f.n_ff != 512 || f.up_type != f.gu_type || f.d_type != f.gu_type) return 0;
+#if defined(BASALT_ROCM)
+    const bool wide = f.n_embd == 2560 && f.n_ff == 640 && f.gu_type == 40;
+#else
+    const bool wide = false;
+#endif
+    if ((!wide && (f.n_embd != 2048 || f.n_ff != 512)) || f.up_type != f.gu_type || f.d_type != f.gu_type) return 0;
     const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
-    if (f.gu_type == 40 && L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16) return 40;
+    if (f.gu_type == 40 && L.bytes == basalt::kernels::moe::tail_offset((int) f.n_embd, (int) f.n_ff) + 16) return 40;
     if (f.gu_type == 46 && L.bytes == lay.blob_bytes(l)) return 46;
     return 0;
 }

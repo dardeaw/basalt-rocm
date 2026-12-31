@@ -127,6 +127,9 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const TokBlk* tb, floa
     for (int ib = 0; ib < nb; ++ib) {
         Blk b[R];
         for (int k = 0; k < R; ++k) b[k] = decode<(NT >= 2)>(w[k] + ib);
+#if defined(BASALT_ROCM)
+        for (int k = 0; k < R; ++k) _mm_prefetch((const char*) (w[k] + ib) + 2048, _MM_HINT_T0);
+#endif
         const TokBlk* tk = tb + (size_t) ib * NT;
         for (int t = 0; t < NT; ++t) {
             const __m256i ya = tk[t].ya;

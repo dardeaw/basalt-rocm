@@ -28,6 +28,12 @@ int run(int argc, char** argv) {
 #if defined(BASALT_ROCM)
     // read by the HIP runtime at the first HIP call, which the GPU choice below makes; a value the user set stays
     if (adapter != nullptr && adapter->one_hw_queue()) setenv("GPU_MAX_HW_QUEUES", "1", 0);
+    // the runtime's host allocations as driver memory: by default they are ordinary pages, and swapping or moving one stops
+    // the GPU queues until it is back
+    setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0);
+    // a copy from pageable memory goes through the runtime's staging (MiB from which it maps the pages instead): a cold
+    // expert's pages lie in the model file's mapping, which the kernel reclaims all the time, with the same stop (up to 19 s)
+    setenv("GPU_PINNED_MIN_XFER_SIZE", "100000", 0);
 #endif
     // ---- the GPUs: chosen before any CUDA call, which then sees only them, the main card as device 0
     std::vector<basalt::program::GpuCard> chosen_cards;

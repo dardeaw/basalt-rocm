@@ -151,7 +151,11 @@ int q80d_sms() {
     return v;
 }
 
+#if defined(BASALT_ROCM)
+constexpr int kQ80dSmem = 64 * 1024;   // a block's most; a workgroup processor holds 128 KiB
+#else
 constexpr int kQ80dSmem = 96 * 1024;
+#endif
 
 std::size_t q80d_smem(int ncols, int n_in, int nwarp) {
     const int nb = n_in / 32;
@@ -169,7 +173,11 @@ void q80d_launch(const Q80dMats& m, const Q81Block* x, int n_in, hipStream_t s) 
         big[dev].store(true, std::memory_order_release);
     }
     // persistent warps, at most two blocks an SM
+#if defined(BASALT_ROCM)
+    const int per_sm = int(std::size_t(128 * 1024) / smem < 6 ? std::size_t(128 * 1024) / smem : 6);   // registers: six of 8 warps
+#else
     const int per_sm = smem * 2 <= kQ80dSmem ? 2 : 1;
+#endif
     const int want = (m.end[2] + NWARP - 1) / NWARP, cap = per_sm * q80d_sms();
     const unsigned blocks = unsigned(want < cap ? want : cap);
     launch_pdl(q80d_kernel<NCA, NCB, NU, NWARP>, dim3(blocks), dim3(NWARP * WARP), smem, s, m, x, n_in);

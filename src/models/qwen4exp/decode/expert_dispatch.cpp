@@ -371,6 +371,26 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             ++jb.nt;
             ++d.multi_entries;
         }
+#if defined(BASALT_ROCM)
+    // The layer's experts that are only in the file: whole reads, all at once, before the workers fault on them.
+    static const bool read_ahead = [] { const char* e = std::getenv("BASALT_DECODE_READ_AHEAD"); return !(e && e[0] == '0'); }();
+    if (read_ahead && !d.prompt) {
+        const void* at[32];
+        uint64_t bytes[32];
+        size_t nf = 0;
+        for (int64_t i = 0; i < n && nf < 32; ++i) {
+            const int64_t e = ids[i];
+            if (kind[i] >= 0 || e < 0 || d.src->resident_blob(d.layers, e) != nullptr) continue;
+            const void* b = d.src->blob(d.layers, e);
+            bool seen = false;
+            for (size_t q = 0; q < nf; ++q) seen |= at[q] == b;
+            if (seen) continue;
+            at[nf] = b;
+            bytes[nf++] = (uint64_t) lay.blob_size(d.layers, e);
+        }
+        if (nf > 0) basalt::platform::advise_willneed(at, bytes, nf);
+    }
+#endif
     const auto c3 = std::chrono::steady_clock::now();
     // the pool takes at most kMaxSplitMulti jobs a batch
     for (int j0 = 0; j0 < njobs; j0 += ExpertPool::kMaxSplitMulti)

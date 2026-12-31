@@ -96,7 +96,15 @@ int prefill(Context& context) {
         // refill the lent slots from the arena and give them back to the decode tier
         if (!lent.empty()) {
             const Clock::time_point tr = Clock::now();
+            bool from_files = false;
+#if defined(BASALT_ROCM)
+            if (!basalt::core::refill_from_files(*srcp, xcache, 0, lent, g.n_expert, from_files, err)) {
+                basalt::log::error("basalt generate", "refilling the lent slots failed: %s", err.c_str());
+                return 1;
+            }
+#endif
             for (const auto& [i, slot] : lent) {   // queued, one wait
+                if (from_files) { host_res[(size_t) i] = slot; continue; }
                 const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);
                 const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / g.n_expert, i % g.n_expert);
                 if (b == nullptr || !(xcache.fill_slot_queued(slot, b, err, nb))) {

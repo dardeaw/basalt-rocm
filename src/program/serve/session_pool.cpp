@@ -289,6 +289,11 @@ bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& faile
     // the cells a back needs come from the expert cache, a few slots against moving the conversation out and back at its
     // next turn (both stall the running slot, and each move halves the expert cache for a moment). Past that time it goes
     // before the expert cache, as the design says; one no tier keeps stays (pool_park's yield).
+#if defined(BASALT_ROCM)
+    // The room is for the experts' speed, not for the window to run: a reply's first token does not wait for the moves.
+    if (first_window_ || (in_window_ && b >= 0 && b < (int) bs.size() && bs[(size_t) b].active && bs[(size_t) b].windows == 0))
+        return false;
+#endif
     const double now = busy_now();
     std::vector<std::pair<double, int>> idle;
     for (const auto& it : pool_idle(b, solo))

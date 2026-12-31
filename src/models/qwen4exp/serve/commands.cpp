@@ -177,6 +177,10 @@ bool Engine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
 }
 
 Engine::~Engine() {
+#if defined(BASALT_ROCM)
+    parking_.stop();
+    ram_adapt_.stop();
+#endif
     if (loan_return_.worker.joinable()) loan_return_.worker.join();
     ba_join();
     {

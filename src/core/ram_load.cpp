@@ -216,8 +216,37 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
 }
 }  // namespace
 
+#if defined(BASALT_ROCM)
+// A HIP registration is a userptr mapping: the kernel may still swap or migrate its pages, and each time it does the
+// driver stops the process's GPU queues until the pages are back (seconds, for tens of GiB).  A page lock keeps the
+// reclaim off them, so the range is locked before it is registered.
+static platform::LockResult lock_registered(void* base, uint64_t bytes) {
+    const platform::LockResult lr = platform::lock_resident(base, bytes);
+    if (lr.locked_bytes < bytes)
+        basalt::log::warn("RAM registration", "the kernel may swap %llu MiB the GPU reads, which stalls it: %s",
+                          (unsigned long long) ((bytes - lr.locked_bytes) >> 20), lr.note.c_str());
+    return lr;
+}
+static RamPin register_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds,
+                           bool mapped, const uint8_t** device);
 RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds, bool mapped,
                const uint8_t** device) {
+    if (register_bytes == 0) return register_ram(base, register_bytes, lock_bytes, bounds, mapped, device);
+    const uint64_t bytes = std::max(register_bytes, lock_bytes);
+    const platform::LockResult lr = lock_registered(base, bytes);
+    RamPin p = register_ram(base, register_bytes, 0, bounds, mapped, device);
+    p.lock_off = 0;
+    p.locked_bytes = lr.locked_bytes;
+    p.lock_note = lr.note;
+    return p;
+}
+
+static RamPin register_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds,
+                           bool mapped, const uint8_t** device) {
+#else
+RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds, bool mapped,
+               const uint8_t** device) {
+#endif
     if (platform::kBoundHostRegistration || bounds.size() >= 2)
         return pin_ram_bounded(base, register_bytes, lock_bytes, bounds, mapped, device);
     RamPin p;
@@ -271,6 +300,9 @@ bool hold_ram(void* base, uint64_t bytes, std::string& note) {
         return lr.ok && lr.locked_bytes >= bytes;
     } else {
         // mapped: a card that gathers the table's rows itself reads this one registration (held_ram_device)
+#if defined(BASALT_ROCM)
+        (void) lock_registered(base, bytes);
+#endif
         const hipError_t e = hipHostRegister(base, (size_t) bytes, hipHostRegisterMapped | hipHostRegisterPortable);
         if (e == hipSuccess) {
             note = "page-locked by the GPU driver";
@@ -287,7 +319,11 @@ void release_ram(void* base, uint64_t bytes) {
     if constexpr (platform::kBoundHostRegistration) {
         platform::unlock_resident(base, bytes);
     } else {
+#if defined(BASALT_ROCM)
+        platform::unlock_resident(base, bytes);
+#else
         (void) bytes;
+#endif
         if (hipHostUnregister(base) != hipSuccess) (void) hipGetLastError();
     }
 }

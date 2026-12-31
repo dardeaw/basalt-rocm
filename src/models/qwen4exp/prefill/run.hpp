@@ -160,7 +160,27 @@ struct Prefill::Run::Chunk {
         hipStream_t stream = nullptr;
         std::vector<hipEvent_t> ready;
         std::atomic<int64_t> recorded{-1};
+#if defined(BASALT_ROCM)
+        std::atomic<int64_t> landed{-1};   // the last layer whose row was seen here
+        Stager* readers = nullptr;         // they ask unrouted() until finish()
+        /// The layer's counts are here and give the expert no row.  From any thread.
+        bool unrouted(int64_t l, int64_t e, int64_t n_expert) {
+            if (counts == nullptr) return false;
+            if (l > landed.load(std::memory_order_acquire)) {
+                if (l > recorded.load(std::memory_order_acquire) || hipEventQuery(ready[(size_t) l]) != hipSuccess) return false;
+                int64_t cur = landed.load(std::memory_order_relaxed);
+                while (cur < l && !landed.compare_exchange_weak(cur, l, std::memory_order_acq_rel)) {}
+            }
+            return counts[(size_t) (l * n_expert + e)] == 0;
+        }
+#endif
         ~RouteSnapshot() {
+#if defined(BASALT_ROCM)
+            if (readers != nullptr) {
+                readers->finish();
+                readers->unneeded = nullptr;
+            }
+#endif
             if (recorded.load() >= 0) hipStreamSynchronize(stream);
             for (hipEvent_t event : ready) if (event) hipEventDestroy(event);
             if (counts) hipHostFree(counts);

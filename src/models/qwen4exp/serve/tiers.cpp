@@ -83,7 +83,26 @@ const std::vector<int>& warm_burst_at() {
 
 // At a round's start (nothing in flight): a burst falls due at its window count after the prompt, while that slot
 // decodes alone; another slot joining ends them.
+#if defined(BASALT_ROCM)
+void Engine::parking_round() {
+    static const bool ram_adapt = [] { const char* e = std::getenv("BASALT_RAM_ADAPT"); return !(e && e[0] == '0'); }();
+    if (ram_adapt && batch_adapt && !multi_gpu && !peer.valid() && !o.reproducible && srcp == &src && !loan_return_.state.active() &&
+        !loan_return_.residency_pending && xq_spare_released.empty()) {
+        std::vector<int32_t> busy;
+        for (const XSwap& x : xq) busy.push_back((int32_t) (x.layer * g.n_expert + x.in));
+        for (const auto& [i, slot] : pending) busy.push_back(i);
+        ram_adapt_.promote(src, host_res, drive.d.usage, prof_rank, busy, g.n_expert);
+    }
+    if (loan_return_.state.active() || loan_return_.residency_pending || !pending.empty() || xq_stage != 0) return;
+    parking_.poll(src, host_res, g.n_expert);
+    if (parking_.parked()) parking_.restore(src, host_res, g.n_expert);   // after an asynchronous loan return
+}
+#endif
+
 void Engine::warm_rounds() {
+#if defined(BASALT_ROCM)
+    parking_round();
+#endif
     if (warm_at_.empty()) return;
     if (slots_running_ > 1) { warm_at_.clear(); return; }
     ++warm_win_;
@@ -504,6 +523,11 @@ bool Engine::xq_round() {
             const uint64_t cap = (slot + 1 < xcache.full_slots() ? soff[slot + 1] : (uint64_t) xcache.full_bytes()) - soff[slot];
             if (lay.blob_size(s.layer, s.in) > cap) return true;
         }
+#if defined(BASALT_ROCM)
+        // a file expert goes to RAM first (parking_round): copied from the file here, it would hold this thread for the
+        // SSD and leave the one it replaces without a RAM place
+        if (srcp == &src && src.complement_ready() && !p2p && !multi_gpu && !peer.valid() && !src.has_resident(s.layer, s.in)) return true;
+#endif
         const bool xchg = src.complement_ready() && (p2p || src.has_resident(s.layer, s.in)) &&
                           !src.has_resident(s.lout, s.out);
         uint64_t off = 0;

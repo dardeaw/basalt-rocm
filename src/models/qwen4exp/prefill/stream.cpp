@@ -47,7 +47,13 @@ bool Prefill::Run::Chunk::start_stream() {
     // snapshot stays off until a cheaper host view of routing exists; elsewhere the flag is false
     // and the snapshot path runs unchanged.
     const bool readbacks_stall = basalt::platform::gpu_memory_pages();
-    if (stream_all && first_stage && single_chunk && LB == 0 && LE == g.n_layers && !ppc && m.hist_on
+#if defined(BASALT_ROCM)
+    // The counts add up over a prompt's chunks: an expert without a row in the sum has none in this chunk either.
+    const bool counts_fit = true;
+#else
+    const bool counts_fit = single_chunk;
+#endif
+    if (stream_all && first_stage && counts_fit && LB == 0 && LE == g.n_layers && !ppc && m.hist_on
         && !readbacks_stall) {
         const size_t bytes = (size_t) g.n_layers * g.n_expert * sizeof(uint32_t);
         route_snapshot.stream = cs;
@@ -98,6 +104,12 @@ bool Prefill::Run::Chunk::start_stream() {
         for (int64_t l = LE; l <= g.n_layers; ++l) {
             seq_start[(size_t) l] = seq.size();
         }
+#if defined(BASALT_ROCM)
+        if (route_snapshot.counts != nullptr) {
+            route_snapshot.readers = m.stager.get();
+            m.stager->unneeded = [this](const Stager::Job& j) { return route_snapshot.unrouted(j.l, j.e, g.n_expert); };
+        }
+#endif
         m.stager->start(std::move(js));
     }
     chunk_stager_done.st = stream_all ? m.stager.get() : nullptr;
@@ -136,6 +148,9 @@ bool Prefill::Run::Chunk::start_stream() {
                         ++iss_dma;
                     } else {
                         const uint8_t* hb = m.stager->wait(en.job);
+#if defined(BASALT_ROCM)
+                        if (!m.stager->dropped(en.job))
+#endif
                         hipMemcpyAsync(m.stage_dev[sl], hb, bytes, hipMemcpyHostToDevice, m.copy);
                         m.stager->issued_one(en.job, m.copy);
                     }

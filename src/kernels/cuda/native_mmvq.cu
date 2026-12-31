@@ -752,6 +752,15 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     if (ggml_type == 46) return native_mxfp8_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
     if (ggml_type == 30) return native_bf16_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 #ifdef BASALT_VOLTA
+#if defined(BASALT_ROCM)
+    // one or two columns on the persistent warps too, the same bits as the layout below
+    if (ggml_type == 8 && g_multi_exact && ncols <= 2 && n_out >= 512) {
+        const void* w1[1] = {weights};
+        float* y1[1] = {y};
+        const int no1[1] = {n_out};
+        if (native_q8_0_multi_volta(w1, y1, no1, 1, x_q8_1, n_in, ncols, stream)) return;
+    }
+#endif
     // basalt-volta: Q8_0 at 3..8 columns of wide products, bitwise the exact layout below (native_mmvq_q80_volta.cuh)
     if (ggml_type == 8 && g_multi_exact && stream && y && ((uintptr_t) y & 3) == 0 &&
         volta_q80_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) {

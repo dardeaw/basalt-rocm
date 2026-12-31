@@ -80,7 +80,11 @@ extern bool g_commit_async;
 void note_fallback(const char* what, int a, int b);
 // a batch window's GDN layers run the segmented split recurrence, where a one-row segment writes its state back in place
 // and its commit is the conv history alone; Flash-Next's width keeps its own batch path
+#if defined(BASALT_ROCM)
+inline bool batch_gdn_in_place(int64_t n_embd) { return n_embd == 2048 || n_embd == 2560; }   // the fused one is not ported
+#else
 inline bool batch_gdn_in_place(int64_t n_embd) { return n_embd == 2048; }
+#endif
 void dense_proj(int bit, int type, const void* w, const void* xq, float* y, int n_in, int n_out, int n, void* s);
 double card_bandwidth(int dev);
 

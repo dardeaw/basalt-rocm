@@ -147,14 +147,14 @@ namespace {
 
 // The shared-memory opt-in of a kernel, once a device (it also loads the kernel: lazy loading takes tens of milliseconds
 // at the first call, which qsa_prompt_union_warm moves to the start)
-template <bool Q8, bool GATE, bool BF>
+template <bool Q8, bool GATE, bool BF, int H = UHEADS>
 bool split_d_ready() {
     static std::atomic<bool> attr[64];
     int dev = 0;
     hipGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (hipFuncSetAttribute(reinterpret_cast<const void*>(&split_d_kernel<Q8, GATE, BF>), hipFuncAttributeMaxDynamicSharedMemorySize,
+        if (hipFuncSetAttribute(reinterpret_cast<const void*>(&split_d_kernel<Q8, GATE, BF, H>), hipFuncAttributeMaxDynamicSharedMemorySize,
                                  (int) sizeof(SplitSmem<Q8>)) != hipSuccess) {
             hipGetLastError();
             return false;
@@ -180,14 +180,14 @@ bool union_attn_ready() {
     return true;
 }
 #ifdef BASALT_VOLTA   // basalt-volta
-template <bool Q8, bool GATE, bool BF>
+template <bool Q8, bool GATE, bool BF, int H = UHEADS>
 bool union_attn_hmma_ready() {
     static std::atomic<bool> attr[64];
     int dev = 0;
     hipGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (hipFuncSetAttribute(reinterpret_cast<const void*>(&union_attn_hmma_kernel<Q8, GATE, BF>), hipFuncAttributeMaxDynamicSharedMemorySize,
+        if (hipFuncSetAttribute(reinterpret_cast<const void*>(&union_attn_hmma_kernel<Q8, GATE, BF, H>), hipFuncAttributeMaxDynamicSharedMemorySize,
                                  (int) sizeof(UnionHmmaSmem<Q8>)) != hipSuccess) {
             hipGetLastError();
             return false;
@@ -214,19 +214,19 @@ bool split_d_nvfp4_ready() {
     return true;
 }
 
-template <bool Q8, bool GATE, bool BF>
+template <bool Q8, bool GATE, bool BF, int H = UHEADS>
 bool launch_split_d(const void* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                     const UnionTile* tiles, int64_t n_q, const QsaShapes& s, float* attn, const void* qf,
                     uint16_t* o16, RowQ rq, hipStream_t st) {
-    if (!split_d_ready<Q8, GATE, BF>()) return false;
+    if (!split_d_ready<Q8, GATE, BF, H>()) return false;
     const int bytes = (int) sizeof(SplitSmem<Q8>);
     // One KV head's pages stay resident across neighboring query CTAs (z is the head).  Launched as a programmatic
     // dependent of the union walk just before it: the two share no bytes (split-D reads the tiles the union kernel
     // wrote before the walk began, and writes only the rows of the tiles the walk skips), so it needs no grid
     // dependency wait and fills the SMs a call of few union tiles leaves idle while their CTAs walk.  A query's bits
     // are its kernel's alone, as with a plain launch.
-    const dim3 grid((unsigned) n_q, 1, (unsigned) s.n_head_kv);
-    auto* kernel = split_d_kernel<Q8, GATE, BF>;
+    const dim3 grid((unsigned) n_q, 1, (unsigned) s.n_head_kv * (H == UHEADS ? 1 : 2));
+    auto* kernel = split_d_kernel<Q8, GATE, BF, H>;
 #if defined(PDL_LAUNCH)
     if (pdl_kernel_ok((const void*) kernel)) {
         hipLaunchAttribute at[1];
@@ -249,19 +249,19 @@ bool launch_split_d(const void* q, const QsaAttnPools& pools, const int32_t* ids
     return true;
 }
 
-template <bool Q8, bool GATE, bool BF>
+template <bool Q8, bool GATE, bool BF, int H = UHEADS>
 bool launch_attn(const void* q, const QsaAttnPools& pools, const UnionTile* tiles, int groups, int64_t n_q,
                  const QsaShapes& s, float* attn, const void* qf, uint16_t* o16, RowQ rq, hipStream_t st) {
 #ifdef BASALT_VOLTA   // basalt-volta: the native m8n8k4 kernel unless BASALT_VOLTA_UNION_EMU=1 (the emulated sm_80 one)
     static const bool emu = [] { const char* e = std::getenv("BASALT_VOLTA_UNION_EMU"); return e && std::atoi(e) != 0; }();
-    if (!emu && union_attn_hmma_ready<Q8, GATE, BF>()) {
-        union_attn_hmma_kernel<Q8, GATE, BF><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256,
+    if (!emu && union_attn_hmma_ready<Q8, GATE, BF, H>()) {
+        union_attn_hmma_kernel<Q8, GATE, BF, H><<<dim3((unsigned) groups, (unsigned) s.n_head_kv * (H == UHEADS ? 1 : 2)), 256,
                                                sizeof(UnionHmmaSmem<Q8>), st>>>(q, pools, tiles, (int) n_q, (int) s.n_head_kv,
                                                                                (int) s.page_size, attn, qf, o16, rq);
         return true;
     }
 #endif   // basalt-volta
-    if (!union_attn_ready<Q8, GATE, BF>()) return false;
+    if (H != UHEADS || !union_attn_ready<Q8, GATE, BF>()) return false;
     const int bytes = (int) sizeof(UnionSmem<Q8>);
     union_attn_kernel<Q8, GATE, BF><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, bytes, st>>>(
         q, pools, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
@@ -295,7 +295,13 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
                            int64_t n_q, void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes,
                            float* q_scales) {
     if (n_q <= 0) return true;
-    if (s.head_dim != 256 || s.n_head != (int64_t) UHEADS * s.n_head_kv || s.idx_block != 4 || cap <= 0 || !ids ||
+#if defined(BASALT_ROCM)
+    // Flash-Next: 12 query heads a KV head, as two CTAs of six (INT8 KV; the o-projection's int8 image is not written)
+    const bool heads12 = !BF && s.n_head == (int64_t) 12 * s.n_head_kv && pools.k_q && !pools.k_q4 && !q_codes;
+#else
+    constexpr bool heads12 = false;
+#endif
+    if (s.head_dim != 256 || (s.n_head != (int64_t) UHEADS * s.n_head_kv && !heads12) || s.idx_block != 4 || cap <= 0 || !ids ||
         !steps || !pools.page_table || cap > 4 * 513 || scratch == nullptr ||
         scratch_bytes < qsa_prompt_union_scratch_bytes(n_q) || (q_codes && (!q_full || !q_scales || s.n_head_kv > 8)))
         return false;
@@ -332,6 +338,17 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
         }();
         union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, limit, tiles);
         // the tiles within the cap walk their union; the wider ones take split-D, per query
+#if defined(BASALT_ROCM)
+        if constexpr (!BF) {
+            if (heads12)
+                ok = gate ? launch_attn<true, true, BF, 6>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                                launch_split_d<true, true, BF, 6>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
+                          : launch_attn<true, false, BF, 6>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                                launch_split_d<true, false, BF, 6>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
+        }
+        if (heads12) {
+        } else
+#endif
         if (q8)
             ok = gate ? launch_attn<true, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
                             launch_split_d<true, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)

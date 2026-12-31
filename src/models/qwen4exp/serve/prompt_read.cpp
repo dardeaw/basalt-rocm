@@ -74,6 +74,15 @@ struct Engine::LoanEvents {
 // (split in two halves so a layer split can queue every stage's copies before it waits for any)
 bool PromptRead::refill_issue(PfPart& p, std::string& e, bool assign) {
     const basalt::core::OnDevice on(p.dev);
+#if defined(BASALT_ROCM)
+    bool from_files = false;
+    if (!basalt::core::refill_from_files(*rt_.srcp, *p.cache, p.dev, p.lent, rt_.g.n_expert, from_files, e)) return false;
+    if (from_files) {
+        if (assign)
+            for (const auto& [i, slot] : p.lent) rt_.host_res[(size_t) i] = slot;
+        return true;
+    }
+#endif
     for (const auto& [i, slot] : p.lent) {   // queued, one wait
         const uint8_t* b = rt_.srcp->blob(i / rt_.g.n_expert, i % rt_.g.n_expert);
         const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_size(i / rt_.g.n_expert, i % rt_.g.n_expert);
@@ -135,6 +144,9 @@ bool PromptRead::refill(std::string& e) {
             if (!p.lent.empty() && !refill_one(p, e)) return false;
     }
     if (n_parts > 0) rt_.res_upload();
+#if defined(BASALT_ROCM)
+    rt_.parking_.restore(rt_.src, rt_.host_res, rt_.g.n_expert);
+#endif
     ov_copied = false;
     return true;
 }
@@ -492,6 +504,27 @@ bool PromptRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t hea
             if (!rt_.move_routed_below(first, "prompt loan", e, &again)) return false;
             any = true;
         }
+#if defined(BASALT_ROCM)
+        // before the layout overwrites the slots: their experts to RAM
+        if (!beside_ && rt_.pf_parts.size() == 1 && !rt_.multi_gpu && rt_.srcp == &rt_.src && p.cache == &rt_.xcache) {
+            rt_.ba_join();
+            if (!rt_.xq_drain()) { e = "an adaptive refill failed"; return false; }
+            rt_.apply_pending(true);
+            std::vector<std::pair<int32_t, int32_t>> out;
+            for (size_t i = 0; i < rt_.host_res.size(); ++i)
+                if (rt_.host_res[i] >= first) out.emplace_back((int32_t) i, rt_.host_res[i]);
+            if (rt_.pending.empty() && !out.empty()) {
+                const auto t0 = std::chrono::steady_clock::now();
+                rt_.ram_adapt_.settle(rt_.src, rt_.host_res, rt_.g.n_expert);
+                const int64_t n = rt_.parking_.park(rt_.src, rt_.xcache, out, rt_.host_res, rt_.drive.d.usage, rt_.prof_rank,
+                                                    rt_.g.n_expert, e);
+                if (n < 0) return false;
+                if (n > 0)
+                    basalt::log::info("basalt batch", "%lld of %zu lent experts wait in RAM (%.0f ms)", (long long) n, out.size(),
+                                      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            }
+        }
+#endif
         if (want != p.sp->chunk() || first != p.first_now || p.sp->ring_depth() != ring_now) {
             // the layout straddles [device_slot(first), +part_bytes): the cache's mapped extent must
             // cover the whole span - a shrunk tail's slots keep their addresses but hold no segments

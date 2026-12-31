@@ -2,6 +2,7 @@
 // src/models/qwen4exp/serve/engine.hpp - Flash-Next's serving state, ordered by resource lifetime.
 #pragma once
 
+#include "basalt/core/expert_parking.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/state.hpp"
 #include "runtime_figures.hpp"
@@ -239,6 +240,11 @@ private:
         bool reserves(size_t expert) const { return state.reserves(expert); }
     } loan_return_;
     struct LoanEvents;
+#if defined(BASALT_ROCM)
+    basalt::core::ExpertParking parking_;   // the lent experts' RAM copies when the RAM holds only some of the experts
+    basalt::core::ExpertParking ram_adapt_;  // the decode's file experts into RAM (ExpertParking::promote)
+    void parking_round();                   // at a round's start, nothing in flight
+#endif
     bool loan_return_ready_ = false;
     bool loan_part_complete_ = false;   // the batched read and its side consumers drained
     bool begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist);

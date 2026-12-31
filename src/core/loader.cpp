@@ -1,6 +1,7 @@
 #include "hip/hip_runtime.h"
 // src/core/loader.cpp - see loader.hpp.
 #include "basalt/core/loader.hpp"
+#include "basalt/core/direct_staging.hpp"
 
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -362,13 +363,22 @@ struct Loader::Impl {
 
     void release(uint8_t* p) {
         if (p == nullptr) return;
+#if defined(BASALT_ROCM)
+        if (pinned) direct_staging_free(p);
+#else
         if (pinned) (void) hipHostFree(p);
+#endif
         else platform::free_aligned(p);
     }
 
     bool alloc(uint8_t*& alloc, uint8_t*& aligned, uint64_t bytes) {
         if (pinned) {
+#if defined(BASALT_ROCM)
+            alloc = fail_pinned ? nullptr : direct_staging_alloc((size_t) (bytes + kAlign));
+            if (alloc == nullptr) {
+#else
             if (fail_pinned || hipHostAlloc((void**) &alloc, (size_t) (bytes + kAlign), hipHostMallocPortable) != hipSuccess) {
+#endif
                 (void) hipGetLastError();
                 alloc = nullptr;
                 return false;
