@@ -56,7 +56,7 @@ Tokens per second at the client, first to last streamed token, 451 to 512 tokens
 
 Requirements:
 - Linux with ROCm 7.x (`hipcc` / `/opt/rocm/lib/llvm/bin/clang++`, `hipify-perl` present for CMake check)
-- hipBLAS and hipBLASLt headers (`hipblas-dev hipblaslt-dev` in AMD's Ubuntu packages, which also need `-DCMAKE_PREFIX_PATH=/opt/rocm` below)
+- hipBLAS, hipBLASLt and hipCUB headers (`hipblas-dev hipblaslt-dev hipcub-dev` in AMD's Ubuntu packages, which also need `-DCMAKE_PREFIX_PATH=/opt/rocm` below)
 - CMake >= 3.24, Ninja, Python 3 (optional `uv` for server venv)
 
 ```bash

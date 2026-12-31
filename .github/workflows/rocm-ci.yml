@@ -35,7 +35,7 @@ jobs:
       - name: Build tools
         run: |
           apt-get update -qq
-          apt-get install -y -qq --no-install-recommends cmake ninja-build git hipblas-dev hipblaslt-dev
+          apt-get install -y -qq --no-install-recommends cmake ninja-build git hipblas-dev hipblaslt-dev hipcub-dev
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
@@ -47,7 +47,7 @@ jobs:
       # HIP's headers warn on every file: only the errors and the end are shown
       - name: Build
         run: |
-          cmake --build build -j "$(nproc)" > build.log 2>&1 || { grep -nE 'error:|FAILED' build.log | head -50; tail -30 build.log; exit 1; }
+          cmake --build build -j "$(nproc)" -- -k 0 > build.log 2>&1 || { grep -nE 'error:|FAILED' build.log | head -50; tail -30 build.log; exit 1; }
           tail -1 build.log
       - name: The matrix kernels are not empty
         run: python3 tools/rocm/check_wmma.py build ${{ matrix.gfx }}
