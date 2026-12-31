@@ -6,6 +6,8 @@
 
 This repository contains the ready-to-build **hipified** ROCm source tree so it configures and compiles directly with CMake and ROCm (`hipcc` / AMD `clang++`) without a separate hipify step.
 
+**RDNA3 (`gfx1100`, `gfx1101`) support is experimental.**
+
 Basalt is created by Jesús Gulfo ([jesdga95](https://github.com/jesdga95)) and released under the MIT license; see [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES). Optimization history and reverted experiments are tracked in [CHANGELOG.md](CHANGELOG.md).
 
 ## Current Performance (`Agent-Venus-35BA3B-NVFP4.basalt`)
@@ -66,7 +68,7 @@ cmake -S . -B build -G Ninja \
 cmake --build build -j $(nproc)
 ```
 
-For RX 9070 / RX 9070 XT use `gfx1201`; for RX 9060 series use `gfx1200`. See [docs/rocm_build_handoff.md](docs/rocm_build_handoff.md) for architecture details and tuning notes.
+For RX 9070 / RX 9070 XT use `gfx1201`; for RX 9060 series use `gfx1200`. RDNA3 (experimental): `gfx1100` or `gfx1101`. See [docs/rocm_build_handoff.md](docs/rocm_build_handoff.md) for architecture details and tuning notes.
 
 ## License
 

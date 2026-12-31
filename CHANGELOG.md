@@ -4,6 +4,12 @@ All notable ROCm/HIP (`gfx1200`/`gfx1201`) port milestones, performance optimiza
 
 ## Unreleased — ROCm / RDNA4 (`gfx1201`) Performance Port
 
+### RDNA3 support
+
+- RDNA3 cards run the NVFP4 experts on their own WMMA kernel, and the shared-memory and INT8 KV crashes there are fixed. The build picks the kernels from the gfx target; RDNA4 keeps its own.
+- The console and `/metrics` show GPU readings on AMD cards.
+- Tried and left off on RDNA4: the fused decode attention, about 14% slower decode on the 35B (RX 9070 16 GiB, ROCm 7.2.4, `basalt serve --kv int8 --ple-io ram --max-context 65536`).
+
 ### Concurrent requests: 4 slots by default
 
 - ROCm builds now serve 4 requests at once by default on every model with a KV pool. For the fastest single request use `--max-running 1`.

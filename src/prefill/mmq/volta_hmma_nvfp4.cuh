@@ -914,7 +914,7 @@ static __global__ void kernel_gfx11(const char * __restrict__ x, const int * __r
                                     const int bpr, const int ncols_y, const int stride_col_dst, const int64_t stride_channel_x,
                                     const int slot_base) {
     extern __shared__ uint4 smem[];
-#ifdef __gfx1100__
+#ifdef __HIP_DEVICE_COMPILE__   // every BASALT_GFX11 target has this WMMA
 #define VHN_AS(st) (smem + (st) * kStageWords11)
 #define VHN_BS(st) (smem + (st) * kStageWords11 + kAWords11)
 #define VHN_SB(st) ((float *) (smem + (st) * kStageWords11 + kAWords11 + kBWords11))
@@ -1532,6 +1532,9 @@ static __global__ void kernel(const char * __restrict__ x, const int * __restric
 // Whether `kernel` covers the product: whole kBM-row weight tiles, whole NVFP4 blocks, per-expert activation rows (ids)
 // and at most 32 experts (the slot search is one warp's ballot).
 static inline bool covers(const int64_t nrows_x, const int64_t ncols_x, const int n_experts, const bool has_ids) {
+#if defined(BASALT_ROCM) && !defined(BASALT_GFX11) && !defined(BASALT_GFX12)
+    return false;   // no WMMA kernel for this target: the MMQ runs
+#endif
     return has_ids && nrows_x % kBM == 0 && ncols_x % kBK == 0 && n_experts >= 1 && n_experts <= 32;
 }
 
