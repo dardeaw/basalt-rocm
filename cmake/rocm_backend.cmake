@@ -43,6 +43,12 @@ add_compile_options(-include "${CMAKE_SOURCE_DIR}/include/rocm/hip_cuda_compat.h
 set(_gpu_runtime_target hip::host)
 set(_gpu_include_directories ${CMAKE_CURRENT_SOURCE_DIR}/include)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
+# The plain C++ targets include <hip/hip_runtime.h> without linking HIP: AMD's packages keep it out of /usr/include.
+foreach(_dir IN LISTS hip_INCLUDE_DIRS)
+  if(NOT _dir STREQUAL "/usr/include")
+    include_directories(SYSTEM "${_dir}")
+  endif()
+endforeach()
 
 # HIP/AMD clang diagnostics: the Basalt tree is CUDA-clean, but HIP's headers and the emulation layer emit
 # benign wave32/legacy-asm warnings; keep the build readable without hiding real errors.
