@@ -1,7 +1,7 @@
 """Hardware readings for GET /metrics, sampled once a second on a background thread.
 
-GPU readings come from NVML through ctypes; CPU, RAM and disk from psutil, falling back to /proc (no disk rate).
-Unreadable values are None and never stop the server.
+GPU readings come from NVML through ctypes, falling back to the amdgpu driver's sysfs on ROCm; CPU, RAM and disk
+from psutil, falling back to /proc (no disk rate). Unreadable values are None and never stop the server.
 """
 from __future__ import annotations
 
@@ -203,9 +203,181 @@ THROTTLE_REASONS = ((0x4, "power cap"), (0x8, "hardware slowdown"), (0x10, "sync
                     (0x40, "hardware thermal"), (0x80, "power brake"))
 
 
+# ------------------------------------------------------------------------------------------------ AMD (amdgpu sysfs)
+# NVML is NVIDIA's; on ROCm the amdgpu driver exposes the same readings through its DRM device directory and its
+# hwmon. The engine's card ordinals are HIP's, and the KFD topology enumerates the same cards in the same order:
+# a GPU node's `location_id` is its PCI address, which names its /sys/bus/pci/devices directory.
+
+def _amdgpu_pci_addresses():
+    """The ROCm-visible cards' PCI addresses in KFD (HIP) order; every amdgpu DRM card in PCI order when the
+    KFD topology says nothing; [] without either."""
+    addrs, nodes = [], "/sys/class/kfd/kfd/topology/nodes"
+    try:
+        names = sorted((n for n in os.listdir(nodes) if n.isdigit()), key=int)
+    except OSError:
+        names = []
+    for n in names:
+        try:
+            with open(os.path.join(nodes, n, "properties"), encoding="ascii", errors="replace") as fp:
+                p = dict(line.split(None, 1) for line in fp if line.strip() and " " in line)
+        except OSError:
+            continue
+        try:                                   # a CPU node has cores and no SIMDS; a GPU the other way round
+            if int(p.get("cpu_cores_count", 0)) or not int(p.get("simd_count", 0)):
+                continue
+            loc, dom = int(p["location_id"]), int(p.get("domain", 0))
+            addrs.append("%04x:%02x:%02x.%d" % (dom, loc >> 8, (loc >> 3) & 0x1F, loc & 7))
+        except (KeyError, ValueError):
+            continue
+    if addrs:
+        return addrs
+    out = []
+    try:
+        pci_devs = os.listdir("/sys/bus/pci/devices")
+    except OSError:
+        return out
+    for a in sorted(pci_devs):
+        try:
+            with open(os.path.join("/sys/bus/pci/devices", a, "vendor"), encoding="ascii", errors="replace") as fp:
+                amd = fp.read().strip() == "0x1002"
+        except OSError:
+            continue
+        if amd and os.path.exists(os.path.join("/sys/bus/pci/devices", a, "drm")):
+            out.append(a)
+    return out
+
+
+def _read_int(path, scale=1):
+    try:
+        with open(path, encoding="ascii", errors="replace") as fp:
+            return int(fp.read().strip()) // scale
+    except (OSError, ValueError):
+        return None
+
+
+class _AmdSysfs:
+    """One card's readings from the amdgpu driver's sysfs files; the keys of _Nvml.read() where the driver
+    has the value, None where it does not (PCIe throughput, clock event reasons)."""
+
+    _names: dict = {}                          # PCI address -> the card's marketing name, from lspci, once
+
+    def __init__(self, index=0):
+        self.pci = None
+        self.dev = None
+        addrs = _amdgpu_pci_addresses()
+        if index < len(addrs):
+            self.pci = addrs[index]
+            drm = os.path.join("/sys/bus/pci/devices", self.pci, "drm")
+            try:
+                cards = sorted(os.listdir(drm))
+            except OSError:
+                cards = []
+            for c in cards:                    # any of the card's DRM nodes walks back to the device directory
+                d = os.path.realpath(os.path.join(drm, c, os.pardir, os.pardir))
+                if os.path.exists(os.path.join(d, "mem_info_vram_total")):
+                    self.dev = d
+                    break
+
+    def ok(self):
+        return self.dev is not None
+
+    def bus_id(self):
+        return self.pci
+
+    def name(self):
+        if not self.pci:
+            return None
+        if self.pci in _AmdSysfs._names:
+            return _AmdSysfs._names[self.pci]
+        n = None
+        try:
+            import subprocess
+            out = subprocess.run(["lspci", "-s", ":".join(self.pci.split(":")[1:])],
+                                 capture_output=True, text=True, timeout=3).stdout
+            if ": " in out:                    # "05:00.0 VGA compatible controller: <vendor> <name> (rev c8)"
+                n = out.split(": ", 1)[1].strip().split("(rev")[0].strip() or None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        n = n or "AMD GPU"
+        _AmdSysfs._names[self.pci] = n
+        return n
+
+    def driver_version(self):
+        return platform.release()              # amdgpu is an in-tree driver: the kernel is its version
+
+    def cuda_version(self):
+        return None                            # no CUDA on this card; the panel leaves the slot out
+
+    def _hwmon(self):
+        try:
+            for h in sorted(os.listdir(os.path.join(self.dev, "hwmon"))):
+                return os.path.join(self.dev, "hwmon", h)
+        except OSError:
+            pass
+        return None
+
+    def read(self):
+        d, h = self.dev, self._hwmon()
+        out = {"util": _read_int(os.path.join(d, "gpu_busy_percent")),
+               "mem_used": _read_int(os.path.join(d, "mem_info_vram_used")),
+               "mem_total": _read_int(os.path.join(d, "mem_info_vram_total")),
+               "temp": _read_int(os.path.join(h, "temp1_input"), 1000) if h else None}
+        pw = _read_int(os.path.join(d, "power_avg"), 1000000)
+        if pw is None and h:
+            pw = _read_int(os.path.join(h, "power1_average"), 1000000)
+        out["power"] = pw                      # W, as NVML's reading
+        lim = _read_int(os.path.join(d, "power_cap"), 1000000)
+        if lim is None and h:
+            lim = _read_int(os.path.join(h, "power1_cap"), 1000000)
+        out["power_limit"] = lim
+        # the PCIe link's sysfs names its speed in GT/s; the encoding names the generation
+        gen = {"2.5": 1, "5.0": 2, "8.0": 3, "16.0": 4, "32.0": 5, "64.0": 6}
+
+        def link_gen(field):
+            try:
+                with open(os.path.join("/sys/bus/pci/devices", self.pci, field), encoding="ascii",
+                          errors="replace") as fp:
+                    return gen.get(fp.read().split()[0])
+            except (OSError, IndexError):
+                return None
+        out["pcie_gen"] = link_gen("current_link_speed")
+        out["pcie_gen_max"] = link_gen("max_link_speed")
+        out["pcie_width"] = _read_int(os.path.join("/sys/bus/pci/devices", self.pci, "current_link_width"))
+        out["pcie_rx_mb"] = out["pcie_tx_mb"] = out["throttle"] = None
+        # the hwmon's clock inputs carry a label: sclk the shader clock, mclk the VRAM's. Newer kernels write
+        # them in Hz, older ones in MHz; NVML's reading (and the panel) is MHz
+        def mhz(v):
+            if v is None:
+                return None
+            return v // 1000000 if v >= 1000000 else v // 1000 if v >= 10000 else v
+        out["sm_clock"] = out["mem_clock"] = None
+        if h:
+            try:
+                for f in os.listdir(h):
+                    if not (f.startswith("freq") and f.endswith("_input")):
+                        continue
+                    try:
+                        with open(os.path.join(h, f[:-6] + "_label"), encoding="ascii", errors="replace") as fp:
+                            label = fp.read().strip()
+                    except OSError:
+                        continue
+                    v = mhz(_read_int(os.path.join(h, f)))
+                    if label == "sclk":
+                        out["sm_clock"] = v
+                    elif label == "mclk":
+                        out["mem_clock"] = v
+            except OSError:
+                pass
+        return out
+
+
 def gpu_reader(index=0):
-    """The card's readings, from NVML."""
-    return _Nvml(index)
+    """The card's readings: NVML where it exists (NVIDIA), the amdgpu sysfs where it does not (ROCm)."""
+    nv = _Nvml(index)
+    if nv.ok():
+        return nv
+    amd = _AmdSysfs(index)
+    return amd if amd.ok() else nv
 
 
 # ------------------------------------------------------------------------------------------------ CPU / RAM
