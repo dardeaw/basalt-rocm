@@ -15,6 +15,7 @@
 #include <utility>
 
 #include "basalt/log.hpp"
+#include "window_gemm_small_r3.cuh"
 
 namespace basalt::kernels::wgemm {
 namespace {
@@ -407,6 +408,12 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
 
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
     if (T <= 0) return;
+#if defined(BASALT_GFX11)
+    if (detail::gemm_small(c, act, T, (hipStream_t) stream)) {
+        check("window gemm: small");
+        return;
+    }
+#endif
     const int groups = (T + kRows - 1) / kRows;
     if (groups > 1 && c.fmt == Format::F8) {   // FP8 slices K inside a block: its row groups run as calls of their own
         for (int r0 = 0; r0 < T; r0 += kRows) {

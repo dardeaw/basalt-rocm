@@ -554,7 +554,7 @@ __device__ __forceinline__ void quad_sum(const float (&acc)[NT][2][2], int c, fl
         float k[2];
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            const float mv = h ? acc[t][1][j] : acc[t][0][j], ov = h ? acc[t][0][j] : acc[t][1][j];
+            const float mv = basalt_pick(h, acc[t][1][j], acc[t][0][j]), ov = basalt_pick(h, acc[t][0][j], acc[t][1][j]);
             k[j] = mv + __shfl_xor_sync(0xffffffffffffffffULL, ov, 2);
         }
         const float s = __fadd_rn(k[0], k[1]);                     // (c0 + c1) on q = 0 lanes, (c2 + c3) on q = 1

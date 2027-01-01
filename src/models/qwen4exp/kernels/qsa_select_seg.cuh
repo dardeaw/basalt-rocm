@@ -102,8 +102,8 @@ struct XorTree {
             const bool up = (lane & O) != 0;
 #pragma unroll
             for (int j = 0; j < C / 2; ++j) {
-                const float r = __shfl_xor_sync(0xffffffffffffffffULL, up ? x[j] : x[j + C / 2], O);
-                x[j] = (up ? x[j + C / 2] : x[j]) + r;
+                const float r = __shfl_xor_sync(0xffffffffffffffffULL, basalt_pick(up, x[j], x[j + C / 2]), O);
+                x[j] = (basalt_pick(up, x[j + C / 2], x[j])) + r;
             }
         } else {
             x[0] += __shfl_xor_sync(0xffffffffffffffffULL, x[0], O);

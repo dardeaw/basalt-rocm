@@ -99,7 +99,7 @@ __device__ __forceinline__ float reduce_scatter(float (&a)[V], int lane) {
 #pragma unroll
             for (int i = 0; i < V / 2; ++i)
                 if (i < half) {
-                    const float send = upper ? a[i] : a[i + half], keep = upper ? a[i + half] : a[i];
+                    const float send = basalt_pick(upper, a[i], a[i + half]), keep = basalt_pick(upper, a[i + half], a[i]);
                     a[i] = keep + __shfl_xor_sync(0xffffffffffffffffULL, send, o);
                 }
             count = half;

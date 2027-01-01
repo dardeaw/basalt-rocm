@@ -23,22 +23,22 @@ __device__ __forceinline__ float reduce12(const float (&part)[16], int lane) {
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const bool hi = (lane & 16) != 0;
-        r8[i] = (hi ? part[i + 8] : part[i]) + __shfl_xor_sync(0xffffffffu, hi ? part[i] : part[i + 8], 16);
+        r8[i] = (basalt_pick(hi, part[i + 8], part[i])) + __shfl_xor_sync(0xffffffffu, basalt_pick(hi, part[i], part[i + 8]), 16);
     }
     float r4[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const bool hi = (lane & 8) != 0;
-        r4[i] = (hi ? r8[i + 4] : r8[i]) + __shfl_xor_sync(0xffffffffu, hi ? r8[i] : r8[i + 4], 8);
+        r4[i] = (basalt_pick(hi, r8[i + 4], r8[i])) + __shfl_xor_sync(0xffffffffu, basalt_pick(hi, r8[i], r8[i + 4]), 8);
     }
     float r2[2];
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const bool hi = (lane & 4) != 0;
-        r2[i] = (hi ? r4[i + 2] : r4[i]) + __shfl_xor_sync(0xffffffffu, hi ? r4[i] : r4[i + 2], 4);
+        r2[i] = (basalt_pick(hi, r4[i + 2], r4[i])) + __shfl_xor_sync(0xffffffffu, basalt_pick(hi, r4[i], r4[i + 2]), 4);
     }
     const bool hi2 = (lane & 2) != 0;
-    const float r1 = (hi2 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, hi2 ? r2[0] : r2[1], 2);
+    const float r1 = (basalt_pick(hi2, r2[1], r2[0])) + __shfl_xor_sync(0xffffffffu, basalt_pick(hi2, r2[0], r2[1]), 2);
     return r1 + __shfl_xor_sync(0xffffffffu, r1, 1);
 }
 __device__ __forceinline__ int head_of_lane(int lane) {

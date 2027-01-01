@@ -589,8 +589,8 @@ __device__ __forceinline__ void butterfly(float (&v)[V], int lane, int& index) {
         const bool up = (lane & O) != 0;
 #pragma unroll
         for (int i = 0; i < L / 2; ++i) {
-            const float send = up ? v[i] : v[i + L / 2];
-            const float keep = up ? v[i + L / 2] : v[i];
+            const float send = basalt_pick(up, v[i], v[i + L / 2]);
+            const float keep = basalt_pick(up, v[i + L / 2], v[i]);
             v[i] = keep + __shfl_xor_sync(0xffffffffffffffffULL, send, O);
         }
         if (up) index += L / 2;

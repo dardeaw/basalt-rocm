@@ -343,8 +343,8 @@ __device__ __forceinline__ int volta_warp_sums(int (&v)[VP2<NC>::v], int lane) {
         const bool up = (lane & o) != 0;
 #pragma unroll
         for (int j = 0; j < half; ++j) {
-            const int send = up ? v[j] : v[j + half];
-            const int keep = up ? v[j + half] : v[j];
+            const int send = basalt_pick(up, v[j], v[j + half]);
+            const int keep = basalt_pick(up, v[j + half], v[j]);
             v[j] = keep + __shfl_xor_sync(0xffffffffffffffffULL, send, o);
         }
     }

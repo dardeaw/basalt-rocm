@@ -117,8 +117,8 @@ template <int N>
 __device__ __forceinline__ void halve_heads(float* v, int lane, int off) {
 #pragma unroll
     for (int i = 0; i < N; ++i) {
-        const float send = (lane & off) ? v[i] : v[i + N];
-        const float keep = (lane & off) ? v[i + N] : v[i];
+        const float send = basalt_pick((lane & off), v[i], v[i + N]);
+        const float keep = basalt_pick((lane & off), v[i + N], v[i]);
         v[i] = keep + __shfl_xor_sync(0xffffffffffffffffULL, send, off);
     }
 }

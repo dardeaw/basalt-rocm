@@ -191,14 +191,14 @@ __global__ void __launch_bounds__(256, 2)
             float r1[8];
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const float send = b2 ? sacc[0][i] : sacc[1][i];
-                const float keep = b2 ? sacc[1][i] : sacc[0][i];
+                const float send = basalt_pick(b2, sacc[0][i], sacc[1][i]);
+                const float keep = basalt_pick(b2, sacc[1][i], sacc[0][i]);
                 r1[i] = keep + __shfl_xor_sync(0xffffffffffffffffULL, send, 4);
             }
 #pragma unroll
             for (int ii = 0; ii < 4; ++ii) {
-                const float send = b3 ? r1[ii] : r1[4 + ii];
-                const float keep = b3 ? r1[4 + ii] : r1[ii];
+                const float send = basalt_pick(b3, r1[ii], r1[4 + ii]);
+                const float keep = basalt_pick(b3, r1[4 + ii], r1[ii]);
                 score[ii] = keep + __shfl_xor_sync(0xffffffffffffffffULL, send, 8);
             }
         }

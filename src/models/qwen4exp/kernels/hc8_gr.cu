@@ -85,8 +85,8 @@ __device__ __forceinline__ float warp_reduce_scatter(float (&v)[P], int lane) {
         const bool upper = (lane & o) != 0;
 #pragma unroll
         for (int i = 0; i < m / 2; ++i) {
-            const float send = upper ? v[i] : v[i + m / 2];
-            const float keep = upper ? v[i + m / 2] : v[i];
+            const float send = basalt_pick(upper, v[i], v[i + m / 2]);
+            const float keep = basalt_pick(upper, v[i + m / 2], v[i]);
             v[i] = keep + __shfl_xor_sync(0xffffffffffffffffULL, send, o);
         }
     }

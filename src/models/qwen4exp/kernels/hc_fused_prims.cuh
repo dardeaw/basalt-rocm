@@ -171,7 +171,7 @@ __device__ __forceinline__ float warp_sum16(float (&v)[16], int lane) {
         const bool h = (lane & o) != 0;
 #pragma unroll
         for (int j = 0; j < n; ++j) {
-            const float keep = h ? v[j + n] : v[j], send = h ? v[j] : v[j + n];
+            const float keep = basalt_pick(h, v[j + n], v[j]), send = basalt_pick(h, v[j], v[j + n]);
             v[j] = keep + __shfl_xor_sync(0xffffffffffffffffULL, send, o);
         }
     }

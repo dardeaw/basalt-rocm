@@ -61,8 +61,8 @@ __device__ __forceinline__ float mmvf_warp_scatter(float (&a)[P]) {
         const bool up = (lane & half) != 0;
 #pragma unroll
         for (int i = 0; i < half; ++i) {
-            const float mine = up ? a[i + half] : a[i];
-            const float other = up ? a[i] : a[i + half];
+            const float mine = basalt_pick(up, a[i + half], a[i]);
+            const float other = basalt_pick(up, a[i], a[i + half]);
             a[i] = mine + __shfl_xor_sync(0xffffffffffffffffULL, other, half, 32);
         }
     }
@@ -270,8 +270,8 @@ __device__ __forceinline__ float mmvf_reduce_scatter(float (&v)[P], int lane) {
         const bool upper = (lane & o) != 0;
 #pragma unroll
         for (int i = 0; i < m / 2; ++i) {
-            const float send = upper ? v[i] : v[i + m / 2];
-            const float keep = upper ? v[i + m / 2] : v[i];
+            const float send = basalt_pick(upper, v[i], v[i + m / 2]);
+            const float keep = basalt_pick(upper, v[i + m / 2], v[i]);
             v[i] = keep + __shfl_xor_sync(0xffffffffffffffffULL, send, o);
         }
     }

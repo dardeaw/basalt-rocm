@@ -6,6 +6,7 @@
 //
 // Fragment layouts follow the PTX ISA (mma.m16n8k16 / m16n8k32 / m16n8k8, ldmatrix.m8n8): g = lane / 4, t = lane % 4.
 #pragma once
+#include "basalt/kernels/pick.cuh"
 // BASALT_VOLTA (CUDA sm_70) or BASALT_ROCM (AMD HIP): both reuse the same pure-software emulation of the
 // Blackwell-only instructions; only the low-level primitives below differ per backend (see rocm/rocm_compat.cuh).
 #if (defined(BASALT_VOLTA) || defined(BASALT_ROCM)) && (defined(__HIPCC__) || defined(__HIPCC__))

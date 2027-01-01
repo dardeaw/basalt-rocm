@@ -78,8 +78,8 @@ __device__ __forceinline__ float sum_scatter(float (&v)[M], int lane) {
         const bool up = (lane & mask) != 0;
 #pragma unroll
         for (int i = 0; i < h; ++i) {
-            const float send = up ? v[i] : v[i + h];
-            v[i] = (up ? v[i + h] : v[i]) + __shfl_xor_sync(0xffffffffffffffffULL, send, mask);
+            const float send = basalt_pick(up, v[i], v[i + h]);
+            v[i] = (basalt_pick(up, v[i + h], v[i])) + __shfl_xor_sync(0xffffffffffffffffULL, send, mask);
         }
     }
     float r = v[0];
