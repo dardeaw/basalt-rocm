@@ -26,11 +26,19 @@ All notable ROCm/HIP (`gfx1200`/`gfx1201`) port milestones, performance optimiza
 | 250K | 2100 |
 
   Prefill is the median of repeated runs. Decode with the DFlash2 drafter (`--drafter dflash2`), 256 tokens, mean of two runs: story 66, Fibonacci 145, code 158 tok/s.
-- RDNA3 prefill: prompt attention over the union of the selected blocks, the indexer's scores, the recurrence and the INT8 and BF16 products have faster kernels. RDNA4 keeps its own; the union attention is there behind `BASALT_GFX12_QSA_UNION=1` and is off by default.
+- RDNA3 prefill: prompt attention over the union of the selected blocks, the indexer's scores, the recurrence and the INT8 and BF16 products have faster kernels. RDNA4 keeps its own.
 - RDNA3 decode: the DFlash2 drafter's small products have their own kernel, about 7 to 1.8 ms a round.
 - Reading one of two elements of a register array no longer compiles to a search through the whole array on AMD. A verify window of 8 tokens takes 36.8 ms, from 45.9 with the drafter's kernel above (Radeon 8060S).
 - On ROCm, the memory of a conversation pushed out of the cache is released when no request is waiting, instead of before the next prompt (`BASALT_LATE_PARK_FREE=0` turns it off).
-- These shared changes are compiled for RDNA4 (`gfx1201`) and have not been measured there yet.
+- On RDNA4 these shared changes leave the 35B (INT8 KV) and Mistral 5 as fast as before.
+- RDNA4 prefill with NVFP4 KV now uses the union prompt attention too, about 6 times faster on the 35B (RX 9070 16 GiB, ROCm 7.2.4, `basalt-bench --fixtures data/bench --seed 1 -p 4096,16384,32768 -- --kv nvfp4 --ple-io ram --max-context 65536`; `BASALT_GFX12_QSA_UNION=0` turns it off):
+
+| prompt | before | now |
+|---|---:|---:|
+| 4K | 1342 | 6181 |
+| 16K | 1187 | 7340 |
+| 32K | 1161 | 7369 |
+
 - INT8 dot products use the hardware instruction on RDNA3 and RDNA4. 35B decode on RDNA4: prose 130 to 133 tok/s, code 131 to 136, six runs each (RX 9070 16 GiB, ROCm 7.2.4, `basalt serve --kv int8 --ple-io ram --max-context 65536`); prefill and Mistral 5 are unchanged.
 - The console and `/metrics` show GPU readings on AMD cards.
 - Tried and left off on RDNA4: the fused decode attention, about 14% slower decode on the 35B (RX 9070 16 GiB, ROCm 7.2.4, `basalt serve --kv int8 --ple-io ram --max-context 65536`).

@@ -288,7 +288,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                 m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs,
                                                                 (int8_t*) plane, i8::plane_scales(plane, T, ZV)));
     const bool gated = m.qsa_bf16 || rows_i8 ||
-#ifdef BASALT_GFX11
+#ifdef BASALT_ROCM   // NVFP4 KV has a union kernel here
                        (fused && basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
                                                                         m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs)) ||
 #endif

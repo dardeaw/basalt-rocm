@@ -378,8 +378,9 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
     if (q_codes) hipMemsetAsync(rq.count, 0, (size_t) n_q * sizeof(int), st);
     const bool gate = q_full != nullptr;
 #ifdef BASALT_GFX12
-    // The union walk in f16 WMMA with whole tiles, for NVFP4 KV (else a walk per query) and FP16 KV.  Off until it is measured.
-    static const bool whole = [] { const char* e = std::getenv("BASALT_GFX12_QSA_UNION"); return e && std::atoi(e) != 0; }();
+    // The union walk in f16 WMMA with whole tiles: NVFP4 KV, and FP16 KV only with BASALT_GFX12_QSA_UNION=1 (0: neither)
+    static const int want = [] { const char* e = std::getenv("BASALT_GFX12_QSA_UNION"); return e ? std::atoi(e) != 0 : -1; }();
+    const bool whole = want < 0 ? fp4 : want != 0;
     if (whole && gate && out16 && !q8 && !heads12 && n_q >= 160 && s.page_size >= 4 && (s.page_size & (s.page_size - 1)) == 0 &&
         (((uintptr_t) pools.k_pool | (uintptr_t) pools.v_pool) & 15) == 0 &&
         (fp4 ? union_attn_r3_ready<UR3_NVFP4, BF>() : union_attn_r3_ready<UR3_FP16, BF>())) {
@@ -395,6 +396,8 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
         }
         return true;
     }
+    if constexpr (!BF)
+        if (fp4) return false;   // the caller's kernel per query takes the rest
 #endif
     bool ok;
     if (fp4) {
