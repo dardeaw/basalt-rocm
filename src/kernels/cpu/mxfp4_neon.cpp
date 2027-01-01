@@ -11,6 +11,7 @@
 #define GGML_COMMON_IMPL_CPP
 #include "basalt/ggml/ggml_common.h"
 
+#include <memory>
 #include <bit>
 #include <cstring>
 
@@ -42,8 +43,8 @@ struct alignas(16) TokQuad {
 };
 
 TokQuad* tok_buf() {
-    alignas(16) static thread_local TokQuad buf[kMaxT * kMaxN / (4 * QK_MXFP4)];
-    return buf;
+    static thread_local const std::unique_ptr<TokQuad[]> buf(new TokQuad[kMaxT * kMaxN / (4 * QK_MXFP4)]);   // not static thread storage (pool.cpp)
+    return buf.get();
 }
 
 template <int NT>

@@ -42,8 +42,8 @@ struct alignas(32) TokBlk {
 };
 
 TokBlk* tok_buf() {
-    alignas(32) static thread_local TokBlk buf[kMaxT * kMaxN / 64];
-    return buf;
+    static thread_local const std::unique_ptr<TokBlk[]> buf(new TokBlk[kMaxT * kMaxN / 64]);   // not static thread storage (pool.cpp)
+    return buf.get();
 }
 
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
