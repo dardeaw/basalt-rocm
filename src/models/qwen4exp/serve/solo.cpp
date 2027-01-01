@@ -69,6 +69,12 @@ void Engine::warm_solo_graphs() {
     if (!solo_enter(0, 0)) return;
     std::string e;
     solo_leave(e);
+    // the other slots' sets too where the card shares the system's memory and has it to spare: a slot's first prompt
+    // otherwise captures its set at the end of the read
+    for (int b = 1; b < (int) bslot_ss[0].size() && own_may_stay(); ++b) {
+        if (!solo_enter(b, 0)) return;
+        solo_leave(e);
+    }
 }
 
 // The block drafter's commit kernels' first launch is taken here, at the start and on an idle device.  The engine

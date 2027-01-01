@@ -239,10 +239,116 @@ __device__ __forceinline__ int s8_at(uint32_t v, int i) { return (int) (int8_t) 
 // ---- mma.m16n8k16, f16/bf16 inputs, f32 accumulators: D = A(16x16) B(16x8) + C ------------------------------------
 // A: a0 (g, 2t..), a1 (g+8, 2t..), a2 (g, 2t+8..), a3 (g+8, 2t+8..). B: b0 (k 2t.., col g), b1 (k 2t+8.., col g).
 // C/D: c0,c1 (g, 2t, 2t+1), c2,c3 (g+8, 2t, 2t+1).
+#if defined(BASALT_ROCM) && defined(BASALT_GFX11)
+// Paired RDNA3/3.5 (gfx1100/1101/1102/1103/1150/1151) helper: executes two m16n8k16 sharing A in one wave32 WMMA.
+template <bool BF16>
+__device__ __forceinline__ void mma_161616_pair_f32(float* c0, float* c1, const uint32_t* a,
+                                                    uint32_t b00, uint32_t b01, uint32_t b10, uint32_t b11) {
+#ifdef __HIP_DEVICE_COMPILE__
+    const int l = lane_id(), id16 = l & 15, g = l >> 2, t = l & 3;
+    const int r = id16 & 7;
+    uint32_t aw[8], bw[8];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int src = r * 4 + q;
+        const uint32_t ta0 = __shfl_sync(kFull, a[0], src), ta1 = __shfl_sync(kFull, a[1], src);
+        const uint32_t ta2 = __shfl_sync(kFull, a[2], src), ta3 = __shfl_sync(kFull, a[3], src);
+        const uint32_t tb00 = __shfl_sync(kFull, b00, src), tb01 = __shfl_sync(kFull, b01, src);
+        const uint32_t tb10 = __shfl_sync(kFull, b10, src), tb11 = __shfl_sync(kFull, b11, src);
+        aw[q]     = (id16 < 8) ? ta0 : ta1;
+        aw[q + 4] = (id16 < 8) ? ta2 : ta3;
+        bw[q]     = (id16 < 8) ? tb00 : tb10;
+        bw[q + 4] = (id16 < 8) ? tb01 : tb11;
+    }
+    using v8f_t = float __attribute__((ext_vector_type(8)));
+    const v8f_t z = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    v8f_t vd;
+    if constexpr (BF16) {
+        using v16s_t = short __attribute__((ext_vector_type(16)));
+        vd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+            *reinterpret_cast<const v16s_t*>(aw), *reinterpret_cast<const v16s_t*>(bw), z);
+    } else {
+        using v16h_t = _Float16 __attribute__((ext_vector_type(16)));
+        vd = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+            *reinterpret_cast<const v16h_t*>(aw), *reinterpret_cast<const v16h_t*>(bw), z);
+    }
+    const int s0 = (2 * t) + 16 * (g & 1);
+    const int s1 = (2 * t + 1) + 16 * (g & 1);
+    const int s2 = (2 * t + 8) + 16 * (g & 1);
+    const int s3 = (2 * t + 9) + 16 * (g & 1);
+    float r00=0, r01=0, r02=0, r03=0, r10=0, r11=0, r12=0, r13=0;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const float v0a = __shfl_sync(kFull, vd[e],     s0);
+        const float v0b = __shfl_sync(kFull, vd[e],     s1);
+        const float v0c = __shfl_sync(kFull, vd[e],     s2);
+        const float v0d = __shfl_sync(kFull, vd[e],     s3);
+        const float v1a = __shfl_sync(kFull, vd[e + 4], s0);
+        const float v1b = __shfl_sync(kFull, vd[e + 4], s1);
+        const float v1c = __shfl_sync(kFull, vd[e + 4], s2);
+        const float v1d = __shfl_sync(kFull, vd[e + 4], s3);
+        if ((g >> 1) == e) {
+            r00 = v0a; r01 = v0b; r02 = v1a; r03 = v1b;
+            r10 = v0c; r11 = v0d; r12 = v1c; r13 = v1d;
+        }
+    }
+    c0[0] += r00; c0[1] += r01; c0[2] += r02; c0[3] += r03;
+    c1[0] += r10; c1[1] += r11; c1[2] += r12; c1[3] += r13;
+#else
+    (void) c0; (void) c1; (void) a; (void) b00; (void) b01; (void) b10; (void) b11;
+#endif
+}
+#endif
+
 template <bool BF16>
 __device__ __forceinline__ void mma_16816_f32_emu(float& d0, float& d1, float& d2, float& d3, uint32_t a0, uint32_t a1,
                                               uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1, float c0, float c1,
                                               float c2, float c3) {
+#if defined(BASALT_ROCM) && defined(BASALT_GFX11) && defined(__HIP_DEVICE_COMPILE__)
+    // RDNA3/3.5 (gfx1100/1101/1102/1103/1150/1151): execute m16n8k16 on native wave32 WMMA.
+    // All __shfl_sync calls stay unconditional so every lane participates cleanly.
+    const int l = lane_id(), id16 = l & 15, g = l >> 2, t = l & 3;
+    const int r = id16 & 7;
+    uint32_t aw[8], bw[8];
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const int src = r * 4 + q;
+        const uint32_t ta0 = __shfl_sync(kFull, a0, src), ta1 = __shfl_sync(kFull, a1, src);
+        const uint32_t ta2 = __shfl_sync(kFull, a2, src), ta3 = __shfl_sync(kFull, a3, src);
+        const uint32_t tb0 = __shfl_sync(kFull, b0, src), tb1 = __shfl_sync(kFull, b1, src);
+        aw[q]     = (id16 < 8) ? ta0 : ta1;
+        aw[q + 4] = (id16 < 8) ? ta2 : ta3;
+        bw[q]     = (id16 < 8) ? tb0 : 0u;
+        bw[q + 4] = (id16 < 8) ? tb1 : 0u;
+    }
+    using v8f_t = float __attribute__((ext_vector_type(8)));
+    const v8f_t z = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    v8f_t vd;
+    if constexpr (BF16) {
+        using v16s_t = short __attribute__((ext_vector_type(16)));
+        vd = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(
+            *reinterpret_cast<const v16s_t*>(aw), *reinterpret_cast<const v16s_t*>(bw), z);
+    } else {
+        using v16h_t = _Float16 __attribute__((ext_vector_type(16)));
+        vd = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(
+            *reinterpret_cast<const v16h_t*>(aw), *reinterpret_cast<const v16h_t*>(bw), z);
+    }
+    const int s0 = (2 * t) + 16 * (g & 1);
+    const int s1 = (2 * t + 1) + 16 * (g & 1);
+    float r00 = 0.f, r01 = 0.f, r10 = 0.f, r11 = 0.f;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const float v0a = __shfl_sync(kFull, vd[e],     s0);
+        const float v0b = __shfl_sync(kFull, vd[e],     s1);
+        const float v1a = __shfl_sync(kFull, vd[e + 4], s0);
+        const float v1b = __shfl_sync(kFull, vd[e + 4], s1);
+        if ((g >> 1) == e) { r00 = v0a; r01 = v0b; r10 = v1a; r11 = v1b; }
+    }
+    d0 = c0 + r00;
+    d1 = c1 + r01;
+    d2 = c2 + r10;
+    d3 = c3 + r11;
+#else
     const int l = lane_id(), g = l >> 2, t = l & 3;
     float s0 = c0, s1 = c1, s2 = c2, s3 = c3;
 #pragma unroll
@@ -267,6 +373,7 @@ __device__ __forceinline__ void mma_16816_f32_emu(float& d0, float& d1, float& d
 #undef VOLTA_HI
     }
     d0 = s0; d1 = s1; d2 = s2; d3 = s3;
+#endif
 }
 // f16 accumulators (packed pairs): computed in FP32 and rounded once, as the instruction's result is
 template <class R>

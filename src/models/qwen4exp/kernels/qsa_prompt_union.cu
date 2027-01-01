@@ -141,6 +141,9 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
 #include "qsa_prompt_union_hmma.cuh"
 #include "qsa_prompt_union_nvfp4_hmma.cuh"
 #endif   // basalt-volta
+#if defined(BASALT_GFX11) || defined(BASALT_GFX12)
+#include "qsa_prompt_union_r3.cuh"
+#endif
 
 namespace basalt::kernels {
 namespace {
@@ -307,7 +310,42 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
                            float* q_scales) {
     if (n_q <= 0) return true;
 #ifdef BASALT_GFX11
-    return false;   // the union tiles have no RDNA3 kernel: the caller takes the batch attention (f16 WMMA) instead
+    // RDNA3 has a union kernel for NVFP4, FP16 and INT8 KV with FP32 rows, gated, q unrotated; the caller runs the rest per query.
+    if constexpr (!BF) {
+        static const bool off = [] { const char* e = std::getenv("BASALT_GFX11_QSA_UNION"); return e && std::atoi(e) == 0; }();
+        if (n_q < 160) return false;   // too few tiles to fill the GPU: a block per query spreads the work better
+        const bool page_ok = s.page_size >= 4 && (s.page_size & (s.page_size - 1)) == 0;
+        const bool nv4 = pools.kv_fp4 && pools.k_q4 && pools.v_q4;
+        const bool f16 = pools.k_pool && pools.v_pool && !pools.k_q && !pools.v_q && !pools.k_q4 && !pools.v_q4 && !pools.k_q80 &&
+                         !pools.v_q51;
+        const bool i8 = pools.k_q && pools.v_q && pools.k_scale && pools.v_scale && !pools.k_pool && !pools.v_pool &&
+                        !pools.k_q4 && !pools.v_q4 && !pools.k_q80 && !pools.v_q51;
+        if (off || (!nv4 && !f16 && !i8) || !pools.page_table || !q_full || !out16 || q_codes || !page_ok ||
+            s.head_dim != 256 || s.n_head != (int64_t) UHEADS * s.n_head_kv || s.idx_block != 4 || cap <= 0 || cap > 4 * 513 ||
+            !ids || !steps || !scratch || scratch_bytes < qsa_prompt_union_scratch_bytes(n_q) ||
+            (((uintptr_t) pools.k_q4 | (uintptr_t) pools.v_q4 | (uintptr_t) pools.k_pool | (uintptr_t) pools.v_pool |
+              (uintptr_t) pools.k_q | (uintptr_t) pools.v_q) & 15) != 0 ||
+            !(f16 ? union_attn_r3_ready<UR3_FP16, false>() : i8 ? union_attn_r3_ready<UR3_INT8, false>() : union_attn_r3_ready<UR3_NVFP4, false>()))
+            return false;
+        hipStream_t st = (hipStream_t) stream;
+        UnionTile* tiles = reinterpret_cast<UnionTile*>(((uintptr_t) scratch + 255) & ~(uintptr_t) 255);
+        const int groups = (int) ((n_q + UQ - 1) / UQ);
+        union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, ULIMIT, tiles);
+        if (union_order_on()) union_order_kernel<<<groups, 256, 0, st>>>(tiles);
+        auto* const kernel = f16  ? union_attn_r3_kernel<UR3_FP16, false>
+                             : i8 ? union_attn_r3_kernel<UR3_INT8, false>
+                                  : union_attn_r3_kernel<UR3_NVFP4, false>;
+        kernel<<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, sizeof(UnionR3Smem), st>>>(
+            q, pools, tiles, (int) n_q, (int) s.n_head_kv, __builtin_ctzll((unsigned long long) s.page_size), q_full, out16,
+            RowQ{nullptr, nullptr, nullptr, nullptr});
+        const hipError_t e = hipGetLastError();
+        if (e != hipSuccess) {
+            basalt::log::error("basalt", "qsa_prompt_attn_union (rdna3): %s", hipGetErrorString(e));
+            std::exit(1);
+        }
+        return true;
+    }
+    return false;
 #endif
 #if defined(BASALT_ROCM)
     // Flash-Next: 12 query heads a KV head, as two CTAs of six (INT8 KV; the o-projection's int8 image is not written)
@@ -339,6 +377,25 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
     rq.pamax = reinterpret_cast<float*>(rq.count + n_q);
     if (q_codes) hipMemsetAsync(rq.count, 0, (size_t) n_q * sizeof(int), st);
     const bool gate = q_full != nullptr;
+#ifdef BASALT_GFX12
+    // The union walk in f16 WMMA with whole tiles, for NVFP4 KV (else a walk per query) and FP16 KV.  Off until it is measured.
+    static const bool whole = [] { const char* e = std::getenv("BASALT_GFX12_QSA_UNION"); return e && std::atoi(e) != 0; }();
+    if (whole && gate && out16 && !q8 && !heads12 && n_q >= 160 && s.page_size >= 4 && (s.page_size & (s.page_size - 1)) == 0 &&
+        (((uintptr_t) pools.k_pool | (uintptr_t) pools.v_pool) & 15) == 0 &&
+        (fp4 ? union_attn_r3_ready<UR3_NVFP4, BF>() : union_attn_r3_ready<UR3_FP16, BF>())) {
+        union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, ULIMIT, tiles);
+        if (union_order_on()) union_order_kernel<<<groups, 256, 0, st>>>(tiles);
+        auto* const kernel = fp4 ? union_attn_r3_kernel<UR3_NVFP4, BF> : union_attn_r3_kernel<UR3_FP16, BF>;
+        kernel<<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, sizeof(UnionR3Smem), st>>>(
+            q, pools, tiles, (int) n_q, (int) s.n_head_kv, __builtin_ctzll((unsigned long long) s.page_size), q_full, out16, rq);
+        const hipError_t e = hipGetLastError();
+        if (e != hipSuccess) {
+            basalt::log::error("basalt", "qsa_prompt_attn_union (f16 WMMA): %s", hipGetErrorString(e));
+            std::exit(1);
+        }
+        return true;
+    }
+#endif
     bool ok;
     if (fp4) {
         ok = gate ? launch_split_d_nvfp4<true, BF>(q, pools, ids, steps, cap, n_q, s, attn, q_full, out16, rq, st)

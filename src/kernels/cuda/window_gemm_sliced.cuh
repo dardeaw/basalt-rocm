@@ -168,7 +168,7 @@ __device__ __forceinline__ void sliced_stage(const Args& a, int tile, uint8_t* s
 }
 
 template <int KW, int KB, int NT, int ST>
-__global__ void __launch_bounds__(SlicedCfg<KW, KB, NT, ST>::kThreads) wgemm_sliced_kernel(const Args a) {
+__global__ void __launch_bounds__((SlicedCfg<KW, KB, NT, ST>::kThreads)) wgemm_sliced_kernel(const Args a) {
     extern __shared__ __align__(16) uint8_t smem[];
     sliced_stage<KW, KB, NT, ST>(a, blockIdx.x, smem);
 }

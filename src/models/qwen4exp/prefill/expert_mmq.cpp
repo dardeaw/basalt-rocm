@@ -31,8 +31,14 @@ bool Prefill::Run::Chunk::Experts::Group::prepare_products() {
             const size_t tmp_cap = m.H != nullptr ? (size_t) T * (size_t) K * (size_t) FF * sizeof(float)
                                                   : (size_t) T * (size_t) K * (size_t) N * sizeof(float);
             const bool use_tmp_h = tmp_q8 != nullptr && tmp_cap >= t_q8_bytes;
-            if (use_tmp_h) {
-                mmq::quantize(m.mixed32(T, m.cs), nullptr, tmp_q8, mmq_gt, N, N, T, m.cs);
+            const auto quantize_t = [&](void* to) {
+                if (experts.gu_f16() && !m.mixed32_ok) mmq::quantize_f16(m.mixed_h, to, mmq_gt, N, N, T, m.cs);
+                else mmq::quantize(m.mixed32(T, m.cs), nullptr, to, mmq_gt, N, N, T, m.cs);
+            };
+            if (experts.gu_f16()) {
+                quantize_t(m.Xq);   // the products read a row's token
+            } else if (use_tmp_h) {
+                quantize_t(tmp_q8);
                 mmq::gather_q8(tmp_q8, T, m.src_dev, m.Xq, T * K, N, m.cs);
             } else {
                 mmq::quantize(m.mixed32(T, m.cs), m.src_dev, m.Xq, mmq_gt, N, N, T * K, m.cs);
@@ -107,6 +113,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
         gg.n = (int) q + 1;
         if (slot >= 0) gg_slots[gg_nslots++] = slot;
         if (q + 1 < MMQ_GROUP && j + 1 < order.size()) return true;
+        if (stream_all && gg_nslots > 0) wait_event(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);
         mmq::point_group(gg, f.up_off, f.down_off, ptrs, m.cs, f.tail ? f.bytes - f.tail : 0,
                          f.tail ? grp_scales(m.grp_d) : nullptr);
         gg = mmq::GatherGroup{};
@@ -156,11 +163,16 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     gu.total_rows = T * K; gu.max_rows = maxr; gu.dst = gu_base; gu.ld_dst = 2 * FF;
     gu.slot_row0 = r0; gu.slot_rows = nr;
     if (in_place) gu.w_ptrs = ptrs;
+    // FP16 rows start where the group's FP32 rows would
+    const bool gu16 = experts.gu_f16();
+    uint16_t* const gu16_base = reinterpret_cast<uint16_t*>(gu_base + r0 * 2 * FF) - r0 * 2 * FF;
+    if (gu16) { gu.dst_f16 = true; gu.dst = reinterpret_cast<float*>(gu16_base); }
+    if (experts.gu_f16()) { gu.xq_ids = m.src_dev; gu.xq_rows = T; }
     // gate rows and up rows of two types (or, in place, not adjacent in the blob): a product each, into the two halves of GU
     if (mmq_ut != mmq_gt || (in_place && f.up_off != mmq_gb)) {
         gu.w_rows = FF;
         m.mmq_ctx->run(gu, m.cs);
-        gu.w = m.grp_gu + mmq_gb; gu.type = mmq_ut; gu.dst = gu_base + FF;
+        gu.w = m.grp_gu + mmq_gb; gu.type = mmq_ut; gu.dst = gu16 ? reinterpret_cast<float*>(gu16_base + FF) : gu_base + FF;
         if (in_place) gu.w_ptrs = ptrs + mmq::kGatherGroupMax;
     }
     m.mmq_ctx->run(gu, m.cs);
@@ -179,7 +191,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
             ct.n = ngx;
         }
         mmq::swiglu_clamped_quantize(gu_base + r0 * 2 * FF, nullptr, m.Hq, mmq_dt, nr, FF, 0.0f, m.cs,
-                                     scaled ? &ct : nullptr, /*exact_exp=*/false);
+                                     scaled ? &ct : nullptr, /*exact_exp=*/false, gu16);
     } else
 #endif
     {
@@ -193,6 +205,8 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     dn.n = ngx; dn.xq = m.Hq; dn.bounds = m.bounds_dev + n + 1 + g * (MMQ_GROUP + 1);
     dn.ids = m.ids_identity; dn.total_rows = nr; dn.max_rows = maxr; dn.dst = m.Dm + r0 * N;
     dn.ld_dst = N;
+    // BF16 rows sit at half the FP32 rows' offsets: below every later group's own rows (its GU and H scratch)
+    if (experts.dm_bf16()) { dn.dst_bf16 = true; dn.dst = reinterpret_cast<float*>(reinterpret_cast<uint16_t*>(m.Dm) + r0 * N); }
     if (in_place) dn.w_ptrs = ptrs + 2 * mmq::kGatherGroupMax;
     m.mmq_ctx->run(dn, m.cs);
     if (in_place && gg_nslots > 0) {   // the blobs are read: give the ring slots back

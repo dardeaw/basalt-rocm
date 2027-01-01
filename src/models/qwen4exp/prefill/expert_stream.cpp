@@ -127,7 +127,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
         const size_t kend = seq_start[(size_t) l + 1];
         auto release_to = [&](int32_t e_stop) {
             while (k < kend && seq[k].e < e_stop) {
-                if (gg_nslots > 0) flush();   // the open group's slots get their event first
+                if (!in_place && gg_nslots > 0) flush();   // the open group's slots get their event first
                 const int sl = (int) (k % (size_t) m.ring);
                 hipEventRecord(m.used[sl], m.cs);
                 m.used_of[sl] = sl;
@@ -141,12 +141,12 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
             if (k < kend && seq[k].e == e) {
                 const int sl = (int) (k % (size_t) m.ring);
                 wait_issued(k);
-                if (!group_gather) {
+                if (!group_gather && !in_place) {
                     wait_event(m.cs, m.copied[sl], 0);
                 }
                 if (!compute(j, m.stage_dev[sl], sl)) return false;
                 consumed = ++k;
-                if (!group_gather || gg_nslots == 0) give_back(consumed);   // its group was gathered
+                if ((!group_gather && !in_place) || gg_nslots == 0) give_back(consumed);   // its group was gathered/consumed
             } else {
                 const bool r0 = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
                 const uint8_t* bp = r0 ? m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e])
@@ -154,7 +154,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                 if (bp == nullptr) { err = "prefill: an expert is neither resident, streamed nor on the peer"; return false; }
                 ++owner.stats_.experts_resident;
                 if (!compute(j, bp, -1)) return false;
-                if (group_gather && gg_nslots == 0) give_back(consumed);
+                if ((group_gather || in_place) && gg_nslots == 0) give_back(consumed);
             }
         }
         release_to(m.g->n_expert);

@@ -23,6 +23,7 @@
 #include <hip/hip_runtime.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace basalt::kernels {
 namespace {
@@ -118,6 +119,76 @@ __global__ void __launch_bounds__(SV_THREADS, 1) sv_scores_kernel(const float* _
     }
 }
 
+#ifdef BASALT_GFX11
+// The same scores on RDNA3's f16 WMMA (FP16 rows, FP32 sums): 32 queries x 64 blocks a block, all four heads staged at
+// once.  Wave w takes blocks 16 (w & 3) .. + 15 and queries 16 (w >> 2) .. + 15.  Not bitwise the FP32 scores: a near-tie
+// can select another block, as with the BF16 scorers of the other cards.  The grid runs over the queries first: the
+// tiles that read the same keys run side by side.
+constexpr int SW_BT = 64, SW_QT = 32, SW_LD = IDX_DIM + 8;
+struct ScoreR3Smem {
+    alignas(16) uint16_t k[SW_BT][SW_LD];
+    alignas(16) uint16_t q[IDX_HEADS][SW_QT][SW_LD];
+    int nbid[SW_QT];
+};
+static_assert(sizeof(ScoreR3Smem) <= 64 * 1024, "the score tile's shared memory");
+__global__ void __launch_bounds__(256, 1) scores_wmma_r3_kernel(const float* __restrict__ pooled, int64_t ps,
+                                                                const float* __restrict__ q_idx,
+                                                                const int32_t* __restrict__ steps, int64_t nq,
+                                                                int64_t max_blocks, float* __restrict__ out) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    using h16 = _Float16 __attribute__((ext_vector_type(16)));
+    using f8 = float __attribute__((ext_vector_type(8)));
+    extern __shared__ __align__(16) unsigned char sw_raw[];
+    ScoreR3Smem& s = *reinterpret_cast<ScoreR3Smem*>(sw_raw);
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5, id16 = lane & 15, hi16 = lane >> 4;
+    const int64_t q0 = (int64_t) blockIdx.x * SW_QT, b0 = (int64_t) blockIdx.y * SW_BT;
+    if (t < SW_QT) s.nbid[t] = q0 + t < nq ? steps[(q0 + t) * kStepCount + kStepNBid] : 0;
+    __syncthreads();
+    int hi = 0;
+#pragma unroll 8
+    for (int i = 0; i < SW_QT; ++i) hi = max(hi, s.nbid[i]);
+    if (b0 >= hi) return;
+    const auto put = [](uint16_t* d, const float4 v) {
+        const __half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+        *reinterpret_cast<uint2*>(d) = make_uint2(*reinterpret_cast<const unsigned*>(&a), *reinterpret_cast<const unsigned*>(&b));
+    };
+    const float4 z4 = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int i = t; i < SW_BT * (IDX_DIM / 4); i += 256) {
+        const int r = i >> 5, c = (i & 31) * 4;
+        put(s.k[r] + c, b0 + r < hi ? *reinterpret_cast<const float4*>(pooled + (b0 + r) * ps + c) : z4);
+    }
+#pragma unroll
+    for (int i = t; i < SW_QT * IDX_HEADS * (IDX_DIM / 4); i += 256) {
+        const int r = i >> 7, h = (i >> 5) & 3, c = (i & 31) * 4;
+        put(s.q[h][r] + c, q0 + r < nq ? *reinterpret_cast<const float4*>(q_idx + ((q0 + r) * IDX_HEADS + h) * IDX_DIM + c) : z4);
+    }
+    __syncthreads();
+    f8 score = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const h16* const kr = reinterpret_cast<const h16*>(s.k[(w & 3) * 16 + id16]);
+    const int qr = (w >> 2) * 16;
+#pragma unroll
+    for (int h = 0; h < IDX_HEADS; ++h) {
+        const h16* const qa = reinterpret_cast<const h16*>(s.q[h][qr + id16]);
+        f8 d = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int g = 0; g < IDX_DIM / 16; ++g) d = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(qa[g], kr[g], d);
+#pragma unroll
+        for (int e = 0; e < 8; ++e) score[e] += d[e] > 0.0f ? d[e] : 0.0f;
+    }
+    const int64_t b = b0 + (w & 3) * 16 + id16;
+    if (b >= max_blocks) return;
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const int r = qr + 2 * e + hi16;
+        if (b < s.nbid[r]) out[(q0 + r) * max_blocks + b] = score[e];   // a query past nq has no blocks
+    }
+#else
+    (void) pooled; (void) ps; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) out;
+#endif
+}
+#endif
+
 // block_scores_kernel's code for block n_bid only (the `dead` key, the partial block's bonus): one warp a query
 __global__ void __launch_bounds__(32) sv_tail_kernel(const float* __restrict__ dead, const float* __restrict__ q_idx,
                                                      const int32_t* __restrict__ steps, int64_t max_blocks,
@@ -163,6 +234,19 @@ inline bool sv_scores_launch(const float* pooled, int64_t pooled_stride, const f
         }
         opted[dev] = 1;
     }
+#ifdef BASALT_GFX11
+    static const bool wmma = [] { const char* e = std::getenv("BASALT_GFX11_QSA_SCORES"); return !e || std::atoi(e) != 0; }();
+    static int wmma_opted[64];
+    if (wmma && !wmma_opted[dev])
+        wmma_opted[dev] = hipFuncSetAttribute(reinterpret_cast<const void*>(scores_wmma_r3_kernel), hipFuncAttributeMaxDynamicSharedMemorySize,
+                                              (int) sizeof(ScoreR3Smem)) == hipSuccess ? 1 : -1;
+    if (wmma && wmma_opted[dev] == 1) {
+        scores_wmma_r3_kernel<<<dim3((unsigned) ((nq + SW_QT - 1) / SW_QT), (unsigned) ((reach + SW_BT - 1) / SW_BT)), 256,
+                                sizeof(ScoreR3Smem), stream>>>(pooled, pooled_stride, q_idx, steps, nq, max_blocks, scores);
+        sv_tail_kernel<<<(unsigned) nq, 32, 0, stream>>>(dead, q_idx, steps, max_blocks, scores);
+        return true;
+    }
+#endif
     const dim3 grid((unsigned) ((reach + SV_BT - 1) / SV_BT), (unsigned) ((nq + SV_QT - 1) / SV_QT));
     sv_scores_kernel<<<grid, SV_THREADS, SV_SMEM, stream>>>(pooled, pooled_stride, q_idx, steps, nq, max_blocks, scores);
     sv_tail_kernel<<<(unsigned) nq, 32, 0, stream>>>(dead, q_idx, steps, max_blocks, scores);

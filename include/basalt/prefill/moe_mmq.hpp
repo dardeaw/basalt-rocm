@@ -41,6 +41,9 @@ int64_t q8_blocks(int64_t cols);
 void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld, int64_t rows,
               void* stream);
 
+/// `quantize` of FP16 rows (ids null): the bytes it writes for the same rows widened to FP32.
+void quantize_f16(const uint16_t* x, void* xq, int ggml_type, int64_t cols, int64_t ld, int64_t rows, void* stream);
+
 /// Rows ids[0..rows) of `xq` (`src_rows` rows quantized for MMQ, `cols` values each) into `dst` as `rows` rows: the same
 /// bytes `quantize` writes when given those ids.
 void gather_q8(const void* xq, int64_t src_rows, const int32_t* ids, void* dst, int64_t rows, int64_t cols, void* stream);
@@ -67,7 +70,20 @@ struct Product {
     const void* const* w_ptrs = nullptr;
     /// Optional row range [slot_row0, slot_row0 + slot_rows) spanned by `bounds` so slot-grid kernels skip empty CTAs.
     int64_t slot_row0 = 0, slot_rows = 0;
+    /// Write the rows as BF16: `dst` then holds uint16_t rows of the same stride.  Only where bf16_out() says so.
+    bool dst_bf16 = false;
+    /// Write the rows as FP16 times kGuScale, as `swiglu_clamped_quantize` reads them with `f16`; where bf16_out() says so.
+    bool dst_f16 = false;
+    /// Row i of the product reads row xq_ids[i] of the `xq_rows` rows in `xq` (no gather_q8); where bf16_out() says so.
+    const int32_t* xq_ids = nullptr;
+    int64_t xq_rows = 0;
 };
+
+/// The gate/up rows before their experts' scales reach 1e5 and more: this brings them into FP16's range.
+constexpr float kGuScale = 1.0f / 64.0f;
+
+/// Whether Context::run can write this product's rows as BF16 (every row count: such a product never takes MMQ).
+bool bf16_out(int type, int64_t w_rows, int64_t w_cols, int n);
 
 /// Optional per-expert NVFP4 FP32 scale tails {s_gate, s_up, s_down, 0} for `swiglu_clamped_quantize`.
 struct ClampedTails {
@@ -82,12 +98,15 @@ struct ClampedTails {
 /// [rows][2 * n_ff] (gate then up); otherwise `gate` and `up` are separate [rows][n_ff] matrices. Output `xq` is
 /// quantized for weights of `d_type`. Set `exact_exp = true` for IEEE `expf` (and unclamped when `limit <= 0`).
 void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff,
-                             float limit, void* stream, const ClampedTails* tails = nullptr, bool exact_exp = false);
+                             float limit, void* stream, const ClampedTails* tails = nullptr, bool exact_exp = false,
+                             bool f16 = false);
 
 /// Readies on the current device every tile `Context::run` may launch for weights of `ggml_type` with `w_rows` rows (its
 /// kernels loaded, their shared memory limit raised): done at a tile's first launch, that waits for the copies queued on
 /// the card. Set `pointer_weights` when the prompt path can launch products using per-expert pointers as well.
 void load(int ggml_type, int64_t w_rows, bool pointer_weights = false);
+/// Loads the kernels the products share (the row tables, the quantizers) now, not inside the first prompt.
+void warm();
 
 /// The most matrices one MXFP8 product takes.
 constexpr int kMxfp8Experts = 1024;

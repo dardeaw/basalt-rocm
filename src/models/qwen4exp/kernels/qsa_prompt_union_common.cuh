@@ -22,9 +22,9 @@ constexpr int UHEADS = 8;             // query heads per KV head (the MMA's N)
 constexpr int UWIN = 32768;           // blocks per bitmap window
 constexpr int UWORDS = UWIN / 32;
 #if defined(BASALT_ROCM)
-// gfx12: the union kernel runs on INT8 WMMA while split-D is the emulated FP16 one, so a wide union still costs less than
-// eight separate walks; the tiles take twice the scratch
-constexpr int ULIMIT = 4096;
+// eight whole selections (a cap of 4 * 513 cells): no tile falls back.  gfx12's split-D is the emulated FP16 one, so a wide
+// union still costs less there than eight separate walks; the tiles take twice the scratch
+constexpr int ULIMIT = UQ * 513;
 #else
 constexpr int ULIMIT = 2048;          // the default cap: a wider union walks mostly masked keys (split-D instead)
 #endif

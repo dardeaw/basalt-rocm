@@ -106,7 +106,7 @@ __device__ __forceinline__ uint4 ld_nc16(const void* p) {
 // CS: warps a row tile's columns are split over (each warp NT tiles of the call's CS NT): more warps an item for wide
 // windows, every column's sums still made by one warp in the same order
 template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1>
-__global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1) wgemm_kernel(const Args a) {
+__global__ void __launch_bounds__((Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW), 1) wgemm_kernel(const Args a) {
     using C = Cfg<F, RS, NM, CH, ST>;
     constexpr bool kBf16 = F == (int) Format::Bf16, kQ8 = F == (int) Format::Q8;
     constexpr int KB = CH / 64;                       // 64-value blocks per chunk

@@ -197,6 +197,7 @@ struct Prefill::Run::Chunk {
     const int ahead_n = !stream_all && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
                                 m.guess_cap >= T * K
                             ? (m.ring - STAGE) / 2 : 0;
+    bool ids_sent = false;    // this layer's expert IDs went to the host ahead of its shared expert (Impl::ids_ev)
     int64_t guess_for = -1;   // the layer whose routing this layer's half guessed
     bool normed = false;   // the previous half's write already normed R for this half (grs, xn16)
 };

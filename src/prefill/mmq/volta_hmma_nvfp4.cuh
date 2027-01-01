@@ -32,7 +32,11 @@
 namespace volta_hmma_nvfp4 {
 
 #ifndef VHN_WARPS_M
+#ifdef BASALT_GFX11
+#define VHN_WARPS_M 4   // 128 weight rows by 64 activation rows: most experts of a prompt chunk get fewer than 64 tokens
+#else
 #define VHN_WARPS_M 2
+#endif
 #endif
 #ifndef VHN_WARPS
 #define VHN_WARPS 8
@@ -231,6 +235,17 @@ constexpr int kSBWords11 = 2 * kBN / 4;
 constexpr int kStageWords11 = kAWords11 + kBWords11 + kSBWords11;
 constexpr int kSmemBytes11 = 16 * (2 * kStageWords11 + 2 * kRawBufWords + kIdsWords);
 static_assert(kSmemBytes11 <= 65536, "gfx1100 f16 staging LDS must fit 64 KiB");
+// Native RDNA3/3.5 (gfx1100-gfx1151) INT8 WMMA staging (v_wmma_i32_16x16x16_iu8_w32):
+// Exact doubled E2M1 -> int8 weights + unmodified q8_1_mmq int8 activations, 32 KiB LDS -> 2 blocks/WGP!
+constexpr int kChunks11_i8 = kBK / 16;              // 4 sub-blocks of 16 int8 bytes
+constexpr int kAWords11_i8 = kChunks11_i8 * kBM;    // 256 uint4 = 4,096 B
+constexpr int kBWords11_i8 = kChunks11_i8 * kBN;    // 512 uint4 = 8,192 B
+constexpr int kSAWords11_i8 = kChunks11_i8 * kBM / 8;  // half scales: 512 B = 32 uint4
+constexpr int kSBWords11_i8 = 2 * kBN / 4;          // float dB: 1,024 B = 64 uint4
+constexpr int kStageWords11_i8 = kAWords11_i8 + kBWords11_i8 + kSAWords11_i8 + kSBWords11_i8;
+constexpr int kSmemBytes11_i8 = 16 * (2 * kStageWords11_i8 + kIdsWords);
+static_assert(kSmemBytes11_i8 <= 32768, "gfx11 INT8 staging LDS must fit 32 KiB for 2 blocks/WGP");
+
 #endif
 
 // a tile row's place in its chunk: bits 2 and 3 swapped, so neither the 16-byte stores nor a quarter-warp's fragment
@@ -1135,6 +1150,257 @@ static __global__ void kernel_gfx11(const char * __restrict__ x, const int * __r
     (void) n_experts; (void) bpr; (void) ncols_y; (void) stride_col_dst; (void) stride_channel_x; (void) slot_base;
 #endif
 }
+
+// 4 E2M1 nibbles (in bits 0..3, 8..11, 16..19, 24..27 of nq) -> 4 exact doubled signed int8 values.
+// Verified 0/16 errors on gfx1151.
+static __device__ __forceinline__ uint32_t e2m1x4_i8x4_gfx11(const uint32_t nq) {
+    const uint32_t sel = nq & 0x07070707u;
+    const uint32_t pos = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, sel);
+    const uint32_t neg = __builtin_amdgcn_perm(0xF4F8FAFCu, 0xFDFEFF00u, sel);
+    const uint32_t sg = (nq & 0x08080808u) >> 1;
+    return __builtin_amdgcn_perm(neg, pos, 0x03020100u | sg);
+}
+
+// Native RDNA3/3.5 (gfx1100-gfx1151) INT8 WMMA NVFP4 MoE kernel:
+// 2x higher occupancy (32 KiB LDS -> 2 blocks/WGP), zero i8_to_f16 / scale_f16 conversion, 54.5 TOPS iu8 WMMA.
+// Each step stages the next one first and multiplies after it: staging is a few short instructions, and interleaved
+// with other waves' WMMAs it would hold the whole block at the barrier.
+// The WMMAs accumulate onto the bits of 1.5 * 2^23, so an int32 sum n is read back as the float 12582912 + n (exact for
+// |n| < 2^22; here |n| <= 16 * 12 * 128) and needs no int -> float conversion.
+// OUT: the rows are written as FP32, BF16, or FP16 times kGuScale (dst is then uint16_t rows of the same stride).
+// src: the activation row of each product row (null: y holds the rows in product order).
+template <bool has_x_ptrs, int OUT>
+__launch_bounds__(kThreads, 2)
+static __global__ void kernel_gfx11_iu8(const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
+                                        const int32_t * __restrict__ expert_bounds, float * __restrict__ dst, const int n_experts,
+                                        const int bpr, const int ncols_y, const int stride_col_dst, const int64_t stride_channel_x,
+                                        const int slot_base, const int32_t * __restrict__ src) {
+    extern __shared__ uint4 smem[];
+#ifdef __HIP_DEVICE_COMPILE__
+#define I8_AS(st)  (smem + (st) * kStageWords11_i8)
+#define I8_BS(st)  (smem + (st) * kStageWords11_i8 + kAWords11_i8)
+#define I8_SA(st)  ((half *)  (smem + (st) * kStageWords11_i8 + kAWords11_i8 + kBWords11_i8))
+#define I8_SB(st)  ((float *) (smem + (st) * kStageWords11_i8 + kAWords11_i8 + kBWords11_i8 + kSAWords11_i8))
+    int * ids = (int *) (smem + 2 * kStageWords11_i8);
+
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int slot = blockIdx.y + slot_base;
+    const int endb = lane < n_experts ? expert_bounds[lane + 1] : 0;
+    const int expert = __popc(__ballot_sync(0xffffffff, lane < n_experts && slot > lane + endb / kBN));
+    if (expert >= n_experts) return;
+    const int first = expert_bounds[expert];
+    const int jt = slot - expert - first / kBN;
+    const int count = expert_bounds[expert + 1] - first - jt * kBN;
+    if (jt < 0 || count <= 0) return;
+    const int row0 = first + jt * kBN;
+    const int it = blockIdx.x;
+
+    for (int j = tid; j < kBN && j < count; j += kThreads) ids[j] = ids_dst[row0 + j];
+
+    const char * xe;
+    if constexpr (has_x_ptrs) {
+        xe = reinterpret_cast<const char * const *>(x)[expert];
+    } else {
+        xe = x + (size_t) expert * stride_channel_x * sizeof(block_nvfp4);
+    }
+    const int nk = bpr;
+
+    const uint32_t * xw = (const uint32_t *) xe + (size_t) it * kBM * bpr * 9;
+    // a thread converts what it loads: its row's scales and the codes of its kSPT sub-blocks
+    const int wr = tid / kTPR, wh = tid % kTPR;
+    using v4r_t = uint32_t __attribute__((ext_vector_type(2 * kSPT), aligned(4)));
+    const uint32_t * const wrow = xw + (size_t) wr * bpr * 9;
+    uint32_t rd;
+    v4r_t rw;
+    auto load_raw = [&](const int s) {
+        rd = __ldg(wrow + s * 9);
+        rw = *reinterpret_cast<const v4r_t *>(wrow + s * 9 + 1 + 2 * kSPT * wh);
+    };
+    const uint8_t * ab = (const uint8_t *) y + (src ? 0 : (size_t) row0 * sizeof(block_q8_1_mmq));
+    int aoff[kAPT];
+#pragma unroll
+    for (int v = 0; v < kAPT; ++v) {
+        const int r = min((tid + v * kThreads) >> 2, count - 1);
+        aoff[v] = (src ? src[row0 + r] : r) * (int) sizeof(block_q8_1_mmq);
+    }
+    const int aq = tid & 3;
+    const size_t a_kb_stride = (size_t) ncols_y * sizeof(block_q8_1_mmq);
+    uint4 ra[kAPT] = {};
+    float rs[kAPT] = {};
+
+    auto conv_w = [&](const int st, const int u) {
+        const int g = kSPT * wh + u;
+        const uint32_t w0 = rw[2 * u], w1 = rw[2 * u + 1];
+        const uint32_t v0 = e2m1x4_i8x4_gfx11(w0 & 0x0F0F0F0Fu);
+        const uint32_t v1 = e2m1x4_i8x4_gfx11(w1 & 0x0F0F0F0Fu);
+        const uint32_t v2 = e2m1x4_i8x4_gfx11((w0 >> 4) & 0x0F0F0F0Fu);
+        const uint32_t v3 = e2m1x4_i8x4_gfx11((w1 >> 4) & 0x0F0F0F0Fu);
+        I8_AS(st)[g * kBM + wr] = make_uint4(v0, v1, v2, v3);
+        I8_SA(st)[g * kBM + (wr & 1) * (kBM / 2) + (wr >> 1)] = scale_f16((rd >> (8 * g)) & 0xFFu);
+    };
+    auto store_a = [&](const int st, const int v) {
+        if (kBN * 4 % kThreads != 0 && tid + v * kThreads >= kBN * 4) return;
+        const int ar = (tid + v * kThreads) >> 2;
+        I8_BS(st)[aq * kBN + ar] = ra[v];
+        if (aq < 2) I8_SB(st)[aq * kBN + ar] = rs[v];
+    };
+    auto load_a = [&](const int s, const int v) {
+        if (kBN * 4 % kThreads != 0 && tid + v * kThreads >= kBN * 4) return;
+        const uint8_t * a = ab + aoff[v] + (size_t) (s >> 1) * a_kb_stride;
+        ra[v] = __ldg((const uint4 *) (a + 16 + 64 * (s & 1) + 16 * aq));
+        if (aq < 2) rs[v] = __ldg((const float *) a + 2 * (s & 1) + aq);
+    };
+    auto stage_half = [&](const int s, const int h) {
+        const int st1 = (s + 1) & 1;
+#pragma unroll
+        for (int u = 0; u < kSPT; ++u)
+            if ((kSPT == 1 ? 0 : u * 2 / kSPT) == h && s + 1 < nk) conv_w(st1, u);
+#pragma unroll
+        for (int v = 0; v < kAPT; ++v)
+            if ((kAPT == 1 ? 0 : v * 2 / kAPT) == h) {
+                if (s + 1 < nk) store_a(st1, v);
+                if (s + 2 < nk) load_a(s + 2, v);
+            }
+        if (h == 1 && s + 2 < nk) load_raw(s + 2);
+    };
+
+    using v4i_t = int __attribute__((ext_vector_type(4)));
+    using v8i_t = int __attribute__((ext_vector_type(8)));
+    using v8f_t = float __attribute__((ext_vector_type(8)));
+    const int wm = warp % kWarpsM, wn = warp / kWarpsM;
+    const int r16 = lane & 15, hi = lane >> 4;
+    const int a_row = wm * 16 * kMI + r16;
+    const int b_row = wn * 16 * kNI + r16;
+    const int c_col = wn * 16 * kNI + r16;
+    const bool active = !VHN_SKIP || wn * 16 * kNI < count;
+
+    const v8f_t zero8f = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    constexpr int kBias = 0x4B400000;
+    v8i_t bias8 = {kBias, kBias, kBias, kBias, kBias, kBias, kBias, kBias};
+    __asm__("" : "+v"(bias8));   // one register copy, not a literal a WMMA
+    v8f_t sum[kMI][kNI];
+#pragma unroll
+    for (int mi = 0; mi < kMI; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < kNI; ++ni) sum[mi][ni] = zero8f;
+
+    auto mma_half = [&](const uint4 * As, const uint4 * Bs, const half * sA, const float * sB, const int b) {
+        // Factor dB[ni] outside kh=0..1 and overlap g0/g1 LDS loads (saves 64 v_mul_f32/s, reduces s_waitcnt stalls).
+        float dB[kNI];
+#pragma unroll
+        for (int ni = 0; ni < kNI; ++ni) dB[ni] = sB[b * kBN + c_col + 16 * ni];
+        const int g0 = 2 * b, g1 = 2 * b + 1;
+        v4i_t fa0[kMI], fa1[kMI], fb0[kNI], fb1[kNI];
+        uint4 sA0[kMI], sA1[kMI];
+#pragma unroll
+        for (int mi = 0; mi < kMI; ++mi) {
+            fa0[mi] = __builtin_bit_cast(v4i_t, As[g0 * kBM + a_row + 16 * mi]);
+            fa1[mi] = __builtin_bit_cast(v4i_t, As[g1 * kBM + a_row + 16 * mi]);
+            sA0[mi] = *reinterpret_cast<const uint4 *>(sA + g0 * kBM + hi * (kBM / 2) + wm * 8 * kMI + mi * 8);
+            sA1[mi] = *reinterpret_cast<const uint4 *>(sA + g1 * kBM + hi * (kBM / 2) + wm * 8 * kMI + mi * 8);
+        }
+#pragma unroll
+        for (int ni = 0; ni < kNI; ++ni) {
+            fb0[ni] = __builtin_bit_cast(v4i_t, Bs[g0 * kBN + b_row + 16 * ni]);
+            fb1[ni] = __builtin_bit_cast(v4i_t, Bs[g1 * kBN + b_row + 16 * ni]);
+        }
+#pragma unroll
+        for (int mi = 0; mi < kMI; ++mi) {
+            const __half2 * h0 = reinterpret_cast<const __half2 *>(&sA0[mi]);
+            const __half2 * h1 = reinterpret_cast<const __half2 *>(&sA1[mi]);
+            v8f_t dA0, dA1;
+#pragma unroll
+            for (int h2 = 0; h2 < 4; ++h2) {
+                const float2 f0 = __half22float2(h0[h2]), f1 = __half22float2(h1[h2]);
+                dA0[2 * h2 + 0] = f0.x; dA0[2 * h2 + 1] = f0.y;
+                dA1[2 * h2 + 0] = f1.x; dA1[2 * h2 + 1] = f1.y;
+            }
+#pragma unroll
+            for (int ni = 0; ni < kNI; ++ni) {
+                const v8i_t blk0 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, fa0[mi], true, fb0[ni], bias8, false);
+                const v8i_t blk1 = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(true, fa1[mi], true, fb1[ni], bias8, false);
+                const float db = dB[ni];
+                const v8f_t f0 = __builtin_bit_cast(v8f_t, blk0) - 12582912.f, f1 = __builtin_bit_cast(v8f_t, blk1) - 12582912.f;
+                const v8f_t db8 = {db, db, db, db, db, db, db, db};
+                sum[mi][ni] = __builtin_elementwise_fma(db8, __builtin_elementwise_fma(dA1, f1, dA0 * f0), sum[mi][ni]);
+            }
+        }
+    };
+
+    load_raw(0);
+#pragma unroll
+    for (int v = 0; v < kAPT; ++v) load_a(0, v);
+#pragma unroll
+    for (int u = 0; u < kSPT; ++u) conv_w(0, u);
+#pragma unroll
+    for (int v = 0; v < kAPT; ++v) {
+        store_a(0, v);
+        if (nk > 1) load_a(1, v);
+    }
+    if (nk > 1) load_raw(1);
+    __syncthreads();
+
+    for (int s = 0; s < nk; ++s) {
+        const int st = s & 1;
+        const uint4 * As = I8_AS(st); const uint4 * Bs = I8_BS(st);
+        const half * sA = I8_SA(st); const float * sB = I8_SB(st);
+#pragma unroll
+        for (int b = 0; b < 2; ++b) stage_half(s, b);
+#pragma unroll
+        for (int b = 0; b < 2; ++b)
+            if (active) mma_half(As, Bs, sA, sB, b);
+        __syncthreads();
+    }
+#undef I8_AS
+#undef I8_BS
+#undef I8_SA
+#undef I8_SB
+
+    const int ncnt = min(count, kBN);
+    using v4u_t = uint32_t __attribute__((ext_vector_type(4)));
+    // a lane holds every other row of its column; swapping four values with the lane of the other half gives each eight
+    // rows in a run: 16-byte stores
+    auto swap16 = [](const float v) {
+        const uint32_t u = __builtin_bit_cast(uint32_t, v);
+        return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(u, u, 0x76543210u, 0xfedcba98u, false, false));
+    };
+    auto f16_pair = [](const float a, const float b) { const __half2 h = __floats2half2_rn(a, b); return *reinterpret_cast<const uint32_t *>(&h); };
+    auto bf_up = [](const float v) { const uint32_t u = __builtin_bit_cast(uint32_t, v); return u + 0x7fffu + ((u >> 16) & 1u); };
+#pragma unroll
+    for (int ni = 0; ni < kNI; ++ni) {
+        const int c = c_col + 16 * ni;
+        if (c < ncnt) {
+            const int64_t o = (int64_t) ids_dst[row0 + c] * stride_col_dst;
+#pragma unroll
+            for (int mi = 0; mi < kMI; ++mi) {
+                float even[4], odd[4];   // rows 2e and 2e + 1 of the lane's run
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float lo = sum[mi][ni][e], up = sum[mi][ni][e + 4], got = swap16(hi ? lo : up), own = hi ? up : lo;
+                    even[e] = hi ? got : own;
+                    odd[e] = hi ? own : got;
+                }
+                const int64_t at = o + it * kBM + wm * 16 * kMI + 16 * mi + 8 * hi;
+                if constexpr (OUT != 0) {
+                    v4u_t w;
+#pragma unroll
+                    for (int e = 0; e < 4; ++e)
+                        w[e] = OUT == 1 ? (bf_up(even[e]) >> 16) | (bf_up(odd[e]) & 0xffff0000u)
+                                        : f16_pair(even[e] * basalt::prefill::mmq::kGuScale, odd[e] * basalt::prefill::mmq::kGuScale);
+                    *reinterpret_cast<v4u_t *>(reinterpret_cast<uint16_t *>(dst) + at) = w;
+                } else {
+                    reinterpret_cast<float4 *>(dst + at)[0] = make_float4(even[0], odd[0], even[1], odd[1]);
+                    reinterpret_cast<float4 *>(dst + at)[1] = make_float4(even[2], odd[2], even[3], odd[3]);
+                }
+            }
+        }
+    }
+#else
+    (void) smem; (void) x; (void) y; (void) ids_dst; (void) expert_bounds; (void) dst;
+    (void) n_experts; (void) bpr; (void) ncols_y; (void) stride_col_dst; (void) stride_channel_x; (void) slot_base; (void) src;
+#endif
+}
+
 #endif
 #else
 // grid: x = kBM-row weight tile, y = slot (expert, kBN-row activation tile) as mul_mat_q's compact grid
@@ -1574,14 +1840,16 @@ static inline void launch(const char * x, const char * const * x_ptrs, const int
                           const int32_t * expert_bounds, float * dst, const int64_t nrows_x, const int64_t ncols_x,
                           const int n_experts, const int64_t ncols_y, const int64_t stride_col_dst,
                           const int64_t stride_channel_x, const bool exact, hipStream_t stream,
-                          const int64_t slot_row0 = 0, const int64_t slot_rows = 0) {
-    static bool raised[64][4] = {};   // per-device: a second GPU needs its own smem opt-in (bf16s_volta pattern)
+                          const int64_t slot_row0 = 0, const int64_t slot_rows = 0, const int out = 0, const int32_t * src = nullptr,
+                          const int64_t src_rows = 0) {
+    (void) out; (void) src; (void) src_rows;   // GFX11 only (bf16_out)
+    static bool raised[64][8] = {};   // per-device: a second GPU needs its own smem opt-in (bf16s_volta pattern)
     const int bpr = (int) (ncols_x / QK_NVFP4);
     const int64_t slot_base = slot_rows > 0 ? slot_row0 / kBN : 0;
     const int64_t slot_end = slot_rows > 0 ? (slot_row0 + slot_rows - 1) / kBN : ncols_y / kBN;
     const int64_t slots = (slot_end - slot_base) + n_experts + 1;
     const dim3 grid((unsigned) (nrows_x / kBM), (unsigned) slots, 1);
-    auto go = [&](auto k, const int i, const char * xa, const int smem) {
+    auto go = [&](auto k, const int i, const char * xa, const int smem, auto... more) {
         int devNow = 0;
         hipGetDevice(&devNow);
         if (devNow < 0 || devNow >= 64 || !raised[devNow][i]) {
@@ -1592,8 +1860,8 @@ static inline void launch(const char * x, const char * const * x_ptrs, const int
                 raised[devNow][i] = true;
             }
         }
-        k<<<grid, kThreads, smem, stream>>>(xa, y, ids_dst, expert_bounds, dst, n_experts, bpr, (int) ncols_y,
-                                            (int) stride_col_dst, stride_channel_x, (int) slot_base);
+        k<<<grid, kThreads, smem, stream>>>(xa, y, ids_dst, expert_bounds, dst, n_experts, bpr, (int) (src ? src_rows : ncols_y),
+                                            (int) stride_col_dst, stride_channel_x, (int) slot_base, more...);
     };
 #if defined(BASALT_ROCM) && !defined(BASALT_GFX11)
     if (nrows_x % kBM3 == 0) {
@@ -1637,8 +1905,22 @@ static inline void launch(const char * x, const char * const * x_ptrs, const int
     }
 #endif
 #if defined(BASALT_ROCM) && defined(BASALT_GFX11)
-    // RDNA3: the f16 WMMA kernel, scaled mode (the exact-mode split path stays with the MMQ)
+    // RDNA3/3.5: native INT8 WMMA kernel (32 KiB LDS, 2 blocks/WGP); set BASALT_GFX11_NVFP4_F16=1 for f16 fallback.
     (void) exact;
+    static const bool use_f16 = [] { const char* e = std::getenv("BASALT_GFX11_NVFP4_F16"); return e && e[0] == '1'; }();
+    if (!use_f16) {
+        const char * xa = x_ptrs != nullptr ? (const char *) x_ptrs : x;
+        if (x_ptrs != nullptr) {
+            if (out == 2) go(kernel_gfx11_iu8<true, 2>, 6, xa, kSmemBytes11_i8, src);
+            else if (out == 1) go(kernel_gfx11_iu8<true, 1>, 4, xa, kSmemBytes11_i8, src);
+            else go(kernel_gfx11_iu8<true, 0>, 0, xa, kSmemBytes11_i8, src);
+        } else {
+            if (out == 2) go(kernel_gfx11_iu8<false, 2>, 7, xa, kSmemBytes11_i8, src);
+            else if (out == 1) go(kernel_gfx11_iu8<false, 1>, 5, xa, kSmemBytes11_i8, src);
+            else go(kernel_gfx11_iu8<false, 0>, 2, xa, kSmemBytes11_i8, src);
+        }
+        return;
+    }
     if (x_ptrs != nullptr) go(kernel_gfx11<true, false>, 1, (const char *) x_ptrs, kSmemBytes11);
     else go(kernel_gfx11<false, false>, 3, x, kSmemBytes11);
     return;

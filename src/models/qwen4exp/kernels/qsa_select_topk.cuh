@@ -29,7 +29,7 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
     if (lane == 31) s_warp[warp] = x;
     __syncthreads();
     if (warp == 0) {
-        int w = s_warp[lane];
+        int w = lane < (int) (blockDim.x >> 5) ? s_warp[lane] : 0;
         int z = w;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
@@ -80,11 +80,11 @@ __device__ __forceinline__ void choose_topk_digit(const int* bins, int64_t width
     if (lane == 0) { digit = d; above_digit = ca; }
 }
 
-template <int PER>
-__global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __restrict__ scores,
+template <int PER, int TN = TK_T>   // TN: threads, 256 at least (the histogram's fold)
+__global__ void __launch_bounds__(TN) block_topk_reg_kernel(const float* __restrict__ scores,
                                                               const int32_t* __restrict__ steps, int64_t max_blocks,
                                                               int64_t cap, int32_t* __restrict__ ids) {
-    __shared__ int hist[TK_T / 32][256];
+    __shared__ int hist[TN / 32][256];
     __shared__ int s_warp[33];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
@@ -93,12 +93,12 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
     int32_t* out = ids + qi * cap;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     if (n_kv <= width) {
-        for (int64_t j = t; j < n_kv; j += TK_T) out[j] = (int32_t) j;
+        for (int64_t j = t; j < n_kv; j += TN) out[j] = (int32_t) j;
         return;
     }
     const float* sc = scores + qi * max_blocks;
     const int64_t nb = n_bid + 1;
-    const int64_t per = (nb + TK_T - 1) / TK_T;       // <= PER (the caller checks)
+    const int64_t per = (nb + TN - 1) / TN;       // <= PER (the caller checks)
     const int64_t b0 = (int64_t) t * per, b1 = (b0 + per < nb) ? b0 + per : nb;
     uint32_t key[PER];
 #pragma unroll
@@ -122,7 +122,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
         if (t < 256) {                                // fold the warps' histograms into warp 0's
             int s = 0;
 #pragma unroll
-            for (int w2 = 0; w2 < TK_T / 32; ++w2) s += hist[w2][t];
+            for (int w2 = 0; w2 < TN / 32; ++w2) s += hist[w2][t];
             hist[0][t] = s;
         }
         __syncthreads();

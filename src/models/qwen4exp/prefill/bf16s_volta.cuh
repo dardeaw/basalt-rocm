@@ -498,7 +498,12 @@ struct Guard {
 #if defined(BASALT_ROCM)
 // Native gfx1201 (RDNA4) BF16xBF16->F32 WMMA GEMM: Y[T, Nv] = X[T, K] * W[Nv, K]^T (beta 0 or 1).
 // Eliminates Volta shift_kernel, FP16 recoding, fallback_kernel, and counts memset.
-constexpr int G12_BT = 64, G12_BR = 64, G12_BK = 32, G12_LD = 36, G12_NT = 256;
+#ifdef BASALT_GFX11
+constexpr int G12_LD = 40;
+#else
+constexpr int G12_LD = 36;
+#endif
+constexpr int G12_BT = 64, G12_BR = 64, G12_BK = 32, G12_NT = 256;
 __global__ void __launch_bounds__(G12_NT, 2) gemm_wmma_gfx12_kernel(const __grid_constant__ Args p) {
 #if defined(__gfx1200__) || defined(__gfx1201__)
     using v8s_t = short __attribute__((ext_vector_type(8)));
@@ -556,6 +561,173 @@ __global__ void __launch_bounds__(G12_NT, 2) gemm_wmma_gfx12_kernel(const __grid
             }
         }
     }
+#elif defined(BASALT_GFX11)
+    // Native RDNA3/3.5 (gfx1100/1101/1102/1103/1150/1151) BF16xBF16->F32 WMMA:
+    // v_wmma_f32_16x16x16_bf16_w32 takes 16 bf16 values per lane in A/B (duplicated across halves),
+    // and writes interleaved output rows (2 * e + hi, col = id16).
+    using v16s_t = short __attribute__((ext_vector_type(16)));
+    using v8f_t = float __attribute__((ext_vector_type(8)));
+    __shared__ __align__(16) uint16_t sx[2][G12_BT * G12_LD];
+    __shared__ __align__(16) uint16_t sw[2][G12_BR * G12_LD];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int id16 = lane & 15, hi = lane >> 4;
+    const int wm = warp & 1, wn = warp >> 1;
+    const int rtile = blockIdx.x, ttile = blockIdx.y;
+    const int row0 = rtile * G12_BR, tok0 = ttile * G12_BT;
+    v8f_t acc[2] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}};
+
+    const int lr = tid >> 2, lc = (tid & 3) * 8;
+    const int g_nv = row0 + lr;
+    const uint16_t* w_row = nullptr;
+    if (g_nv < p.Nv) {
+        const Seg& sg = p.seg[seg_of(p, g_nv)];
+        w_row = sg.W + (int64_t) (g_nv - sg.row0) * p.K + lc;
+    }
+    const int g_tk = tok0 + lr;
+    const uint16_t* x_row = (g_tk < p.T) ? (p.X + (int64_t) g_tk * p.K + lc) : nullptr;
+
+    const int nk = p.K / G12_BK;
+    uint4 xv = (nk > 0 && x_row) ? __ldg(reinterpret_cast<const uint4*>(x_row)) : make_uint4(0, 0, 0, 0);
+    uint4 wv = (nk > 0 && w_row) ? __ldg(reinterpret_cast<const uint4*>(w_row)) : make_uint4(0, 0, 0, 0);
+    *reinterpret_cast<uint4*>(sx[0] + lr * G12_LD + lc) = xv;
+    *reinterpret_cast<uint4*>(sw[0] + lr * G12_LD + lc) = wv;
+    __syncthreads();
+
+    for (int s = 0; s < nk; ++s) {
+        const int cur = s & 1, nxt = cur ^ 1;
+        const bool has_next = (s + 1) < nk;
+        uint4 x_nxt = make_uint4(0, 0, 0, 0), w_nxt = make_uint4(0, 0, 0, 0);
+        if (has_next) {
+            const int k_nxt = (s + 1) * G12_BK;
+            if (x_row) x_nxt = __ldg(reinterpret_cast<const uint4*>(x_row + k_nxt));
+            if (w_row) w_nxt = __ldg(reinterpret_cast<const uint4*>(w_row + k_nxt));
+        }
+#pragma unroll
+        for (int kh = 0; kh < 2; ++kh) {
+            const int koff = kh * 16;
+            const v16s_t a0 = *reinterpret_cast<const v16s_t*>(sx[cur] + (wm * 32 + id16) * G12_LD + koff);
+            const v16s_t a1 = *reinterpret_cast<const v16s_t*>(sx[cur] + (wm * 32 + 16 + id16) * G12_LD + koff);
+            const v16s_t b0 = *reinterpret_cast<const v16s_t*>(sw[cur] + (wn * 16 + id16) * G12_LD + koff);
+            acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, acc[0]);
+            acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b0, acc[1]);
+        }
+        if (has_next) {
+            *reinterpret_cast<uint4*>(sx[nxt] + lr * G12_LD + lc) = x_nxt;
+            *reinterpret_cast<uint4*>(sw[nxt] + lr * G12_LD + lc) = w_nxt;
+            __syncthreads();
+        }
+    }
+    const int nv = row0 + wn * 16 + id16;
+    if (nv < p.Nv) {
+        const Seg& sg = p.seg[seg_of(p, nv)];
+        const int col = nv - sg.row0;
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int tk = tok0 + wm * 32 + m * 16 + 2 * e + hi;
+                if (tk < p.T) {
+                    float* y = sg.Y + (int64_t) tk * sg.ldy + col;
+                    *y = p.beta ? __fadd_rn(*y, acc[m][e]) : acc[m][e];
+                }
+            }
+        }
+    }
+#else
+    (void) p;
+#endif
+}
+
+// RDNA3/3.5 (gfx1100-gfx1151) BK=64 BF16 WMMA GEMM: reads a full 128 B cache line per row
+// (2x fewer barriers and ~1.8-2.0x faster than BK=32 across thin-N and large-N shapes).
+// Double-buffered sx/sw with +16B row pad = 36 KiB LDS (fits 64 KiB LDS/WGP on all RDNA3 GPUs).
+constexpr int G11_BK64 = 64, G11_LD64 = 72;
+__global__ void __launch_bounds__(G12_NT, 1) gemm_wmma_r3_bk64_kernel(const __grid_constant__ Args p) {
+#if defined(BASALT_GFX11)
+    using v16s_t = short __attribute__((ext_vector_type(16)));
+    using v8f_t = float __attribute__((ext_vector_type(8)));
+    __shared__ __align__(16) uint16_t sx[2][G12_BT * G11_LD64];
+    __shared__ __align__(16) uint16_t sw[2][G12_BR * G11_LD64];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int id16 = lane & 15, hi = lane >> 4;
+    const int wm = warp & 1, wn = warp >> 1;
+    const int row0 = blockIdx.x * G12_BR, tok0 = blockIdx.y * G12_BT;
+    v8f_t acc[2] = {{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}};
+
+    // 256 threads load 64 rows x 8 uint4s (64 bf16 = 128 B) = 2 uint4s per thread.
+    const int r0 = tid >> 3, c0 = (tid & 7) * 8;
+    const int r1 = r0 + 32;
+    const uint16_t* x0_p = (tok0 + r0 < p.T) ? (p.X + (int64_t) (tok0 + r0) * p.K + c0) : nullptr;
+    const uint16_t* x1_p = (tok0 + r1 < p.T) ? (p.X + (int64_t) (tok0 + r1) * p.K + c0) : nullptr;
+    const uint16_t* w0_p = nullptr;
+    const uint16_t* w1_p = nullptr;
+    if (row0 + r0 < p.Nv) {
+        const Seg& sg = p.seg[seg_of(p, row0 + r0)];
+        w0_p = sg.W + (int64_t) (row0 + r0 - sg.row0) * p.K + c0;
+    }
+    if (row0 + r1 < p.Nv) {
+        const Seg& sg = p.seg[seg_of(p, row0 + r1)];
+        w1_p = sg.W + (int64_t) (row0 + r1 - sg.row0) * p.K + c0;
+    }
+
+    const int nk = p.K / G11_BK64;
+    const uint4 z4 = make_uint4(0, 0, 0, 0);
+    auto load_tile = [&](int s, uint4& lx0, uint4& lx1, uint4& lw0, uint4& lw1) {
+        const int k0 = s * G11_BK64;
+        lx0 = x0_p ? __ldg(reinterpret_cast<const uint4*>(x0_p + k0)) : z4;
+        lx1 = x1_p ? __ldg(reinterpret_cast<const uint4*>(x1_p + k0)) : z4;
+        lw0 = w0_p ? __ldg(reinterpret_cast<const uint4*>(w0_p + k0)) : z4;
+        lw1 = w1_p ? __ldg(reinterpret_cast<const uint4*>(w1_p + k0)) : z4;
+    };
+    auto store_tile = [&](int buf, const uint4& lx0, const uint4& lx1, const uint4& lw0, const uint4& lw1) {
+        *reinterpret_cast<uint4*>(sx[buf] + r0 * G11_LD64 + c0) = lx0;
+        *reinterpret_cast<uint4*>(sx[buf] + r1 * G11_LD64 + c0) = lx1;
+        *reinterpret_cast<uint4*>(sw[buf] + r0 * G11_LD64 + c0) = lw0;
+        *reinterpret_cast<uint4*>(sw[buf] + r1 * G11_LD64 + c0) = lw1;
+    };
+
+    uint4 lx0 = z4, lx1 = z4, lw0 = z4, lw1 = z4;
+    if (nk > 0) {
+        load_tile(0, lx0, lx1, lw0, lw1);
+        store_tile(0, lx0, lx1, lw0, lw1);
+    }
+    __syncthreads();
+
+    for (int s = 0; s < nk; ++s) {
+        const int cur = s & 1, nxt = cur ^ 1;
+        const bool has_next = (s + 1) < nk;
+        uint4 nx0 = z4, nx1 = z4, nw0 = z4, nw1 = z4;
+        if (has_next) load_tile(s + 1, nx0, nx1, nw0, nw1);
+#pragma unroll
+        for (int kh = 0; kh < 4; ++kh) {
+            const int koff = kh * 16;
+            const v16s_t a0 = *reinterpret_cast<const v16s_t*>(sx[cur] + (wm * 32 + id16) * G11_LD64 + koff);
+            const v16s_t a1 = *reinterpret_cast<const v16s_t*>(sx[cur] + (wm * 32 + 16 + id16) * G11_LD64 + koff);
+            const v16s_t b0 = *reinterpret_cast<const v16s_t*>(sw[cur] + (wn * 16 + id16) * G11_LD64 + koff);
+            acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, acc[0]);
+            acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b0, acc[1]);
+        }
+        if (has_next) {
+            store_tile(nxt, nx0, nx1, nw0, nw1);
+            __syncthreads();
+        }
+    }
+    const int nv = row0 + wn * 16 + id16;
+    if (nv < p.Nv) {
+        const Seg& sg = p.seg[seg_of(p, nv)];
+        const int col = nv - sg.row0;
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int tk = tok0 + wm * 32 + m * 16 + 2 * e + hi;
+                if (tk < p.T) {
+                    float* y = sg.Y + (int64_t) tk * sg.ldy + col;
+                    *y = p.beta ? __fadd_rn(*y, acc[m][e]) : acc[m][e];
+                }
+            }
+        }
+    }
 #else
     (void) p;
 #endif
@@ -590,9 +762,13 @@ inline void run(const uint16_t* X, Seg* segs, int n, int64_t T, int64_t K, float
     const bool g = guard != nullptr && guard->k > 0 && segs[0].N <= kRelogitMaxN && K % 64 == 0 && guard->k < segs[0].N;
     uint16_t* codes = coded(Nv) ? reinterpret_cast<uint16_t*>(static_cast<unsigned char*>(ws) + meta_bytes(T, Nv)) : nullptr;
 #if defined(BASALT_ROCM)
-    if (::volta::is_gfx12()) {   // the native WMMA kernel is a stub on gfx11: keep the portable path there
+    if (::volta::is_gfx12() || ::volta::is_gfx11()) {
+        (void) counts; (void) xs; (void) wsh; (void) lx; (void) lw; (void) xn; (void) wn; (void) tl; (void) g; (void) codes;
         const dim3 grid((unsigned) ((Nv + G12_BR - 1) / G12_BR), (unsigned) ((T + G12_BT - 1) / G12_BT));
-        gemm_wmma_gfx12_kernel<<<grid, G12_NT, 0, st>>>(p);
+        if (::volta::is_gfx11() && (K & 63) == 0)
+            gemm_wmma_r3_bk64_kernel<<<grid, G12_NT, 0, st>>>(p);
+        else
+            gemm_wmma_gfx12_kernel<<<grid, G12_NT, 0, st>>>(p);
         if (guard != nullptr) { guard->list = nullptr; guard->count = nullptr; }
         return;
     }

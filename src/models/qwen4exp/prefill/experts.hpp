@@ -120,6 +120,25 @@ struct Prefill::Run::Chunk::Experts {
     const bool mx8_l = mmq_plan().mx8_any && mmq_plan().mx8[(size_t) l];
     const bool mx8_flat_l = mx8_l && stream_all && !ppc && fused::built();
     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
+    // The down products' rows as BF16, summed by the layer's hc write (HcCombine) as on the flat FP4 path: only where
+    // every row of the layer comes from this GPU's MMQ groups (no CPU share, no peer).
+    bool dm_bf16() const {
+        return use_mmq && !fp4_l && !mx8_l && !fused_l && lay.native && (K == 8 || K == 10) && !ppc &&
+               (stream_all || owner.cpu_pool_ == nullptr) && mmq::bf16_out(mmq_dt, N, FF, MMQ_GROUP);
+    }
+    // The gate/up products as FP16 rows of the layer's quantized activations read by token, no copy in expert order: where
+    // the down products write BF16, every gate/up product takes the same kernel and the fused SwiGLU reads its rows.
+    bool gu_f16() const {
+#ifdef BASALT_GFX11
+        const auto sf = scale_form();
+        return dm_bf16() && sf.gate_softcap <= 0.0f && sf.up_softcap <= 0.0f && sf.row_expert == nullptr &&
+               (lay.fmt[(size_t) l].tail == 0 || (sf.scale_gu && sf.scale_down)) &&
+               mmq::bf16_out(mmq_gt, 2 * FF, N, MMQ_GROUP) && mmq::bf16_out(mmq_gt, FF, N, MMQ_GROUP) &&
+               mmq::bf16_out(mmq_ut, FF, N, MMQ_GROUP);
+#else
+        return false;
+#endif
+    }
     // CPU results form the last rows_cpu rows of Dm.
     std::vector<char> on_cpu;
     std::future<bool> cpu_fut;
@@ -242,14 +261,19 @@ struct Prefill::Run::Chunk::Experts::Group {
     // wait and a record per expert would put a GPU bubble each on the compute stream.  The same bytes into the same group slots.  A ring
     // entry the routing skipped inside an open group first gathers what the group holds so far
     // (`flush`), so no more than a group's entries are ever held back from the issuer.
-    const bool group_gather = stream_all && use_mmq && lay.native &&
-                              MMQ_GROUP <= mmq::kGatherGroupMax;
-    // The staged and resident walk's MMQ groups read their experts in place, through a table of matrix pointers
-    // (mmq::point_group), where no product reads a byte past a matrix's last row; a slot of the staging ring is given
-    // back after the group's down product.
-    const bool in_place = use_mmq && !fp4_l && !stream_all && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax &&
+    // Read experts in place via mmq::point_group whenever no product reads past a matrix's last row
+    // (also in stream_all mode when ring >= 2*MMQ_GROUP, eliminating copy16_group_kernel VRAM-to-VRAM copies).
+#ifdef BASALT_GFX11
+    static constexpr bool kStreamInPlace = true;
+#else
+    static constexpr bool kStreamInPlace = false;
+#endif
+    const bool in_place = use_mmq && !fp4_l && (!stream_all || (kStreamInPlace && m.ring >= 2 * MMQ_GROUP)) &&
+                          lay.native && MMQ_GROUP <= mmq::kGatherGroupMax &&
                           mmq::read_past_bytes(mmq_gt, N) == 0 && mmq::read_past_bytes(mmq_ut, N) == 0 &&
                           mmq::read_past_bytes(mmq_dt, FF) == 0;
+    const bool group_gather = stream_all && use_mmq && lay.native && !in_place &&
+                              MMQ_GROUP <= mmq::kGatherGroupMax;
     mmq::GatherGroup gg;
     int gg_slots[MMQ_GROUP];
     int gg_nslots = 0;   // ring slots gathered by the next flush

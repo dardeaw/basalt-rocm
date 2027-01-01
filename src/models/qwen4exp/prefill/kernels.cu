@@ -24,6 +24,8 @@
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/prefill/moe_mmq.hpp"
 
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -206,6 +208,12 @@ void warm_prompt_kernels() {
     basalt::kernels::gdn_prompt_warm();
     basalt::kernels::native_qsa_indexer_warm();
     basalt::kernels::qsa_prompt_union_warm();
+#ifdef BASALT_ROCM   // HIP loads a file's kernels at its first launch: an empty one of each remaining prompt file
+    basalt::kernels::iq_kernels_warm();
+    basalt::prefill::mmq::warm();
+    h_to_f_kernel<<<1, 256, 0, 0>>>(nullptr, nullptr, 0);
+    (void) hipDeviceSynchronize();
+#endif
     fp4::warm();
 }
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {

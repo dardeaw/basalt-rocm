@@ -332,6 +332,13 @@ void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols,
     ck(hipGetLastError(), "quantize");
 }
 
+void quantize_f16(const uint16_t* x, void* xq, int t, int64_t cols, int64_t ld, int64_t rows, void* stream) {
+    if (rows <= 0) return;
+    quantize_mmq_q8_1_cuda((const float*) x, nullptr, xq, (ggml_type) t, cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
+                           (hipStream_t) stream, true);
+    ck(hipGetLastError(), "quantize_f16");
+}
+
 Context::Context() {
     int dev = 0;
     hipGetDevice(&dev);
@@ -343,6 +350,19 @@ Context::~Context() {
     delete (ggml_backend_cuda_context*) ctx_;
 }
 
+bool bf16_out(int type, int64_t w_rows, int64_t w_cols, int n) {
+#if defined(BASALT_VOLTA) && defined(BASALT_GFX11)
+    // the switches that send the product to a kernel with FP32 rows only
+    static const bool on = [] {
+        auto is = [](const char* name, char v) { const char* e = std::getenv(name); return e != nullptr && e[0] == v; };
+        return !is("BASALT_NVFP4_R3_PR5", '1') && !is("BASALT_GFX11_NVFP4_F16", '1') && !is("BASALT_VOLTA_PF_HMMA", '0');
+    }();
+    return on && type == GGML_TYPE_NVFP4 && volta_hmma_nvfp4::covers(w_rows, w_cols, n, true);
+#else
+    (void) type; (void) w_rows; (void) w_cols; (void) n;
+    return false;
+#endif
+}
 void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;
     if (p.type == kMxfp8) {
@@ -383,7 +403,10 @@ void Context::run(const Product& p, void* stream) {
 #ifdef BASALT_ROCM
     // RDNA3 (gfx11): the NVFP4 expert products on the native int8 WMMA, bit for bit the dp4a MMQ's math, for both
     // gathered weight buffers and per-expert pointers (in-place).  BASALT_NVFP4_GENERIC=1 keeps MMQ.
-    if (t == GGML_TYPE_NVFP4 && ::nvfp4_wmma_r3::can_run(p)) {
+    // Default to volta_hmma_nvfp4::kernel_gfx11_iu8 (measured -192 ms faster than nvfp4_wmma_r3 on gfx1151!).
+    // Set BASALT_NVFP4_R3_PR5=1 to opt into nvfp4_wmma_r3.
+    static const bool use_pr5_r3 = [] { const char* e = std::getenv("BASALT_NVFP4_R3_PR5"); return e && e[0] == '1'; }();
+    if (use_pr5_r3 && !p.dst_bf16 && !p.dst_f16 && p.xq_ids == nullptr && t == GGML_TYPE_NVFP4 && ::nvfp4_wmma_r3::can_run(p)) {
         ::nvfp4_wmma_r3::launch(p, s);
         ck(hipGetLastError(), "nvfp4_wmma_rdna3");
         return;
@@ -400,12 +423,12 @@ void Context::run(const Product& p, void* stream) {
         return e ? e[0] == '1' : volta_hmma_nvfp4::kScaledDefault;
     }();
     if (pf_hmma && t == GGML_TYPE_NVFP4 && volta_hmma_nvfp4::covers(p.w_rows, p.w_cols, p.n, p.ids != nullptr) &&
-        volta_hmma_nvfp4::worthwhile(p.w_rows, p.total_rows, p.n) &&
-        (pf_scaled || !volta_hmma_nvfp4::mmq_splits(p.w_rows, p.max_rows, opt, p.n))) {
+        (p.dst_bf16 || p.dst_f16 || p.xq_ids != nullptr || (volta_hmma_nvfp4::worthwhile(p.w_rows, p.total_rows, p.n) &&
+        (pf_scaled || !volta_hmma_nvfp4::mmq_splits(p.w_rows, p.max_rows, opt, p.n))))) {
         volta_hmma_nvfp4::launch((const char*) p.w, (const char* const*) p.w_ptrs, (const int*) p.xq, p.ids, p.bounds,
                                  p.dst, p.w_rows, p.w_cols, p.n, p.total_rows, p.ld_dst,
                                  (int64_t) (p.expert_bytes / ggml_type_size(t)), !pf_scaled, s,
-                                 p.slot_row0, p.slot_rows);
+                                 p.slot_row0, p.slot_rows, p.dst_bf16 ? 1 : p.dst_f16 ? 2 : 0, p.xq_ids, p.xq_rows);
         ck(hipGetLastError(), "volta_hmma_nvfp4");
         return;
     }
@@ -436,7 +459,7 @@ void Context::run(const Product& p, void* stream) {
 }
 
 void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff,
-                             float limit, void* stream, const ClampedTails* tails, bool exact_exp) {
+                             float limit, void* stream, const ClampedTails* tails, bool exact_exp, bool f16) {
     if (rows <= 0) return;
     if (d_type == kMxfp8) {
         if (tails || exact_exp || !(limit > 0.0f)) {
@@ -451,9 +474,15 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
                                                     t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (hipStream_t) stream);
     } else {
         swiglu_clamped_quantize_mmq_q8_1_cuda(gate, up, xq, (ggml_type) d_type, n_ff, pad512(n_ff), rows, limit,
-                                              t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (hipStream_t) stream);
+                                              t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (hipStream_t) stream, f16);
     }
     ck(hipGetLastError(), "swiglu_clamped_quantize");
+}
+
+void warm() {
+    iota_kernel<<<1, 256, 0, 0>>>((int32_t*) nullptr, 0);   // no elements: only the load
+    quantize_mmq_q8_1_warm();
+    ck(hipGetLastError(), "warm");
 }
 
 void load(int t, int64_t w_rows, bool pointer_weights) {

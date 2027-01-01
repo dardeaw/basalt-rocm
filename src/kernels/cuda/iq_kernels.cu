@@ -241,6 +241,16 @@ __global__ void __launch_bounds__(128) embed_rows_kernel(int ty, const uint8_t* 
 }
 }  // namespace
 
+void iq_kernels_warm() {
+    int32_t* tok = nullptr;   // a row of no values: HIP loads a file at a launch, not at a query
+    if (hipMalloc(&tok, 256) != hipSuccess) return;
+    hipMemset(tok, 0, 256);
+    embed_rows_kernel<<<1, 128, 0, 0>>>(30, nullptr, nullptr, 0, 0, tok, 0, nullptr);
+    hipDeviceSynchronize();
+    hipFree(tok);
+    check("iq_kernels_warm");
+}
+
 void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,
                    float* out, void* stream, const void* hot, int64_t n_hot) {
     if (n_tok <= 0) return;

@@ -78,6 +78,39 @@ __global__ void norm_rope_kernel(const ST* __restrict__ src, int64_t s_ld, int64
         st_el(o + c, y);
     }
 }
+#ifdef BASALT_GFX11
+// norm_rope_kernel with one wave a row: lane l holds the values l + 32 k, so a rotated pair sits in one lane and the row
+// needs no shared memory.  The sum adds in the same order: the same bits.
+template <bool TAB, class ST, class DT>
+__global__ void __launch_bounds__(32) norm_rope_wave_kernel(
+    const ST* __restrict__ src, int64_t s_ld, int64_t s_hs, DT* dst, int64_t d_ld, int64_t d_hs, const float* __restrict__ w,
+    int64_t heads, int dim, float eps, int64_t pos0, float theta_scale, float freq_scale, float corr_low, float corr_high,
+    float ext_factor, float mscale, const int32_t* __restrict__ mtab, basalt::kernels::RopeTab rt) {
+    const int64_t r = blockIdx.x, t = r / heads, h = r % heads;
+    const int lane = threadIdx.x, n = dim >> 5;
+    const ST* in = src + t * s_ld + h * s_hs + lane;
+    float x[8], q[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) x[k] = k < n ? ld_el(in + 32 * k) : 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) q[k] = warp_sum(x[k] * x[k]);
+    const float ss = ((q[0] + q[4]) + (q[2] + q[6])) + ((q[1] + q[5]) + (q[3] + q[7]));
+    const float s = rsqrtf(ss / (float) dim + eps);
+#pragma unroll
+    for (int k = 0; k < 8; ++k) x[k] = k < n ? s * x[k] * w[lane + 32 * k] : 0.0f;
+    float cs, sn;
+    if (!(TAB && basalt::kernels::rope_tab_cs(rt, basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), lane), lane, cs, sn))) {
+        const float theta_extrap = (float) basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), lane) * powf(theta_scale, (float) lane);
+        basalt::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, lane, cs, sn);
+    }
+    DT* o = dst + t * d_ld + h * d_hs + lane;
+    st_el(o, x[0] * cs - x[1] * sn);
+    st_el(o + 32, x[0] * sn + x[1] * cs);
+#pragma unroll
+    for (int k = 2; k < 8; ++k)
+        if (k < n) st_el(o + 32 * k, x[k]);
+}
+#endif
 __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * NH * 256) return;
@@ -140,6 +173,61 @@ __global__ void kv_append_kernel(const KT* __restrict__ K, const KT* __restrict_
         if (threadIdx.x == 0) (is_v ? stage.v_scale : stage.k_scale)[row_id * 4 + g] = gs.sbits;
     }
 }
+#ifdef BASALT_GFX11
+// kv_append_kernel with one wave a 256-value row (x: the token, y: the KV head, z: K or V): the same bits.
+template <class KT>
+__global__ void __launch_bounds__(32) kv_append_wave_kernel(
+    const KT* __restrict__ K, const KT* __restrict__ V, int64_t pos0, const int32_t* __restrict__ table, int64_t page_size,
+    uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
+    basalt::kernels::KvHostPools host, basalt::kernels::KvHostPools stage) {
+    const int64_t t = blockIdx.x;
+    const int kvh = blockIdx.y, lane = threadIdx.x;
+    const bool is_v = blockIdx.z != 0;
+    const KT* in = (is_v ? V : K) + t * 512 + kvh * 256 + lane;
+    float x[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) x[k] = basalt::kernels::q8_1_finite(ld_el(in + 32 * k));
+    const int64_t pos = pos0 + t;
+    const int64_t page = table[pos / page_size];
+    const int64_t row = (page * 2 + kvh) * page_size + pos % page_size;
+    const int64_t row_id = ((pos / page_size) * 2 + kvh) * page_size + pos % page_size;
+    if (k_pool != nullptr) {
+        uint16_t v[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = hf(x[k]);
+        const auto put = [&](uint16_t* p, int64_t at) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) p[at * 256 + lane + 32 * k] = v[k];
+        };
+        if (page >= 0) put(is_v ? v_pool : k_pool, row);
+        if (host.k_pool != nullptr) put(is_v ? host.v_pool : host.k_pool, row_id);
+        if (stage.k_pool != nullptr) put(is_v ? stage.v_pool : stage.k_pool, row_id);
+        return;
+    }
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        float a = fmaxf(fabsf(x[2 * g]), fabsf(x[2 * g + 1]));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+        const basalt::kernels::q8_group gs = basalt::kernels::q8_group_quant(a);
+        int8_t c[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int q = 0;
+            if (gs.sf > 0.0f) { q = __float2int_rn(x[2 * g + i] / gs.sf); q = q < -gs.qcap ? -gs.qcap : (q > gs.qcap ? gs.qcap : q); }
+            c[i] = (int8_t) q;
+        }
+        const auto put = [&](int8_t* p, uint16_t* sc, int64_t at) {
+            p[at * 256 + 64 * g + lane] = c[0];
+            p[at * 256 + 64 * g + 32 + lane] = c[1];
+            if (lane == 0) sc[at * 4 + g] = gs.sbits;
+        };
+        if (page >= 0) put(is_v ? v_q : k_q, is_v ? v_scale : k_scale, row);
+        if (host.k_q != nullptr) put(is_v ? host.v_q : host.k_q, is_v ? host.v_scale : host.k_scale, row_id);
+        if (stage.k_q != nullptr) put(is_v ? stage.v_q : stage.k_q, is_v ? stage.v_scale : stage.k_scale, row_id);
+    }
+}
+#endif
 __global__ void to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         y[i] = hf(x[i]);

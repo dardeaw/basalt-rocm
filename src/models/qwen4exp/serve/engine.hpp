@@ -258,6 +258,7 @@ private:
     // cells the slots back while it runs (beside a read the elastic KV grows only out of free memory) and whatever
     // else allocates meanwhile.
     static constexpr uint64_t kOwnHeadroom = 1ull << 30;
+    static constexpr uint64_t kOwnStayFree = 16ull << 30;   // the free memory beside kept buffers (own_may_stay)
     // A read of at most this many tokens runs alone even while slots decode: they wait for it (a few seconds at
     // most) and it lends and reads as on an idle engine.  A longer read goes beside them, within the limits above,
     // and so does the rest of one that gave way to a shorter request (in its chunk).
@@ -388,6 +389,9 @@ private:
     std::vector<SlotVision> vis_slot{};
     bool embedding_read_ = false;      ///< the read in hand is a picture's rows (its picture is already in the slot's list)
     void release_kept_own();
+    /// Whether a read's own buffers may stay for the next one: an integrated GPU (allocating them again costs tens of
+    /// milliseconds a prompt there) with far more free memory than the KV can ask for.  Asked again every round.
+    bool own_may_stay() const;
     bool keep_own_ = false;            ///< another admission's read follows at once: a read keeps its own buffers for it (round_begin gives them back)
     bool read_no_split_ = false;       ///< the read in hand needs the main card alone (pictures, a slot's own table rows)
     int64_t mrope_cells() const { return o.max_context + 64; }

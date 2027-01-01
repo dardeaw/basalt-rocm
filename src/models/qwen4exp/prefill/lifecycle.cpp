@@ -56,6 +56,7 @@ void Prefill::release() {
     if (impl_->grp_host) { hipHostFree(impl_->grp_host); impl_->grp_host = impl_->grp_dev = nullptr; }
     if (impl_->cpu_rows) { hipHostFree(impl_->cpu_rows); impl_->cpu_rows = nullptr; impl_->cpu_rows_n = 0; }
     if (impl_->cpu_s) { hipStreamDestroy(impl_->cpu_s); impl_->cpu_s = nullptr; }
+    if (impl_->ids_ev) { hipEventDestroy(impl_->ids_ev); impl_->ids_ev = nullptr; }
     if (impl_->ahead_ev) { hipEventDestroy(impl_->ahead_ev); impl_->ahead_ev = nullptr; }
     if (impl_->guess_host) { hipHostFree(impl_->guess_host); impl_->guess_host = impl_->guess_host_dev = nullptr; }
     for (void* p : impl_->owned) hipFree(p);

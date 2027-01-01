@@ -453,6 +453,98 @@ __global__ void __launch_bounds__(UV::kThreads, UV_MINB)
         __syncthreads();
     }
 }
+#if defined(BASALT_ROCM)
+// RDNA3/3.5 (gfx1100-gfx1151): 64x256 tile (UV_BD=64 -> full 128 B cache-line reads of R)
+// with 3-insn e4m3x2_raw3 decode (folding *65536.0f into ls[t]).  40 KiB LDS fits all gfx11xx.
+using UV_R3 = volta_fp8_hmma::Tile<64, 256, 2, 4>;
+constexpr int UV_R3_BD = UV_R3::BN / HC, UV_R3_GS = UV_R3::BN + 4;
+constexpr int UV_R3_SMEM = UV_R3::kSmem > UV_R3::WTM * UV_R3_GS * 4 ? UV_R3::kSmem : UV_R3::WTM * UV_R3_GS * 4;
+static_assert(HC == 4 && UV_R3::WTN == HC * 16 && UV_R3::WN * 16 == UV_R3_BD && UV_R3::WTM % 16 == 0 &&
+                  N % UV_R3_BD == 0 && LR % UV_R3::BK == 0 && UV_R3::kThreads == 256 && UV_R3_SMEM <= 65536,
+              "gr_up_mix_f8_r3 tiles");
+__global__ void __launch_bounds__(UV_R3::kThreads, 1)
+    gr_up_mix_f8_r3_kernel(const uint8_t* __restrict__ lq, const float* __restrict__ ls, const uint8_t* __restrict__ wq,
+                           const uint16_t* __restrict__ ws, const uint16_t* __restrict__ R, const float* __restrict__ rs,
+                           const float* __restrict__ w, float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
+                           uint16_t* __restrict__ mixed_h, int64_t T) {
+#if defined(VOLTA_FP8_R3)
+    extern __shared__ __align__(16) uint8_t uv_smem[];
+    const int64_t t0 = (int64_t) blockIdx.y * UV_R3::BM;
+    const int d0 = (int) blockIdx.x * UV_R3_BD;
+    const int tid = threadIdx.x, wm = (tid >> 5) % UV_R3::WM;
+    float acc[UV_R3::MT][UV_R3::NT][8];
+    // B row r (output column n = r): stream c = (r & 63) >> 4, d = d0 + 16 * (r >> 6) + (r & 15)
+    volta_fp8_hmma::mainloop_raw3<UV_R3>(
+        acc, [&](int r) { return t0 + r < T ? lq + (t0 + r) * LR : (const uint8_t*) nullptr; },
+        [&](int r) { return wq + ((int64_t) ((r & 63) >> 4) * N + d0 + 16 * (r >> 6) + (r & 15)) * LR; }, LR, uv_smem);
+    const volta_fp8_hmma::Frag<UV_R3> f;
+    float* gs = reinterpret_cast<float*>(uv_smem);
+    const int dq = 4 * (tid & 15), tq = tid >> 4;   // 16 threads x 4 cols = 64 cols (128 B full cache line!)
+    const int d = d0 + dq;
+#pragma unroll 1
+    for (int half = 0; half < UV_R3::WM; ++half) {
+        if (wm == half) {
+#pragma unroll
+            for (int mt = 0; mt < UV_R3::MT; ++mt)
+#pragma unroll
+                for (int c = 0; c < HC; ++c)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int n = f.n(c, i);
+                        gs[(f.m(mt, i) - half * UV_R3::WTM) * UV_R3_GS + c * UV_R3_BD + 16 * (n >> 6) + (n & 15)] = acc[mt][c][i];
+                    }
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int j = 0; j < UV_R3::WTM / 16; ++j) {
+            const int tl = tq + 16 * j;
+            const int64_t t = t0 + half * UV_R3::WTM + tl;
+            if (t >= T) break;
+            const float sa = ls[t] * 65536.0f;
+            const float4 r4 = *reinterpret_cast<const float4*>(rs + t * HC);
+            const float rsc[HC] = {r4.x, r4.y, r4.z, r4.w};
+            float s4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                const uint2 ru = *reinterpret_cast<const uint2*>(R + t * D + c * N + d);
+                const float4 wv = *reinterpret_cast<const float4*>(w + c * N + d);
+                const uint2 b4 = *reinterpret_cast<const uint2*>(ws + c * N + d);
+                const float4 g4 = *reinterpret_cast<const float4*>(gs + tl * UV_R3_GS + c * UV_R3_BD + dq);
+                const float sw[4] = {__uint_as_float(b4.x << 16), __uint_as_float(b4.x & 0xffff0000u),
+                                     __uint_as_float(b4.y << 16), __uint_as_float(b4.y & 0xffff0000u)};
+                const float rv4[4] = {__uint_as_float(ru.x << 16), __uint_as_float(ru.x & 0xffff0000u),
+                                      __uint_as_float(ru.y << 16), __uint_as_float(ru.y & 0xffff0000u)};
+                const float wv4[4] = {wv.x, wv.y, wv.z, wv.w};
+                const float gv4[4] = {g4.x, g4.y, g4.z, g4.w};
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float gk = gv4[k] * sa * sw[k];
+                    const float xk = rv4[k] * rsc[c] * wv4[k];
+                    s4[k] = fmaf(xk, sigm(gk), s4[k]);
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < 4; ++k) s4[k] /= (float) HC;
+            const int64_t o = t * N + d;
+            if (mixed) {
+                *reinterpret_cast<float2*>(mixed + o) = make_float2(s4[0], s4[1]);
+                *reinterpret_cast<float2*>(mixed + o + 2) = make_float2(s4[2], s4[3]);
+            }
+            if (mixed16)
+                *reinterpret_cast<uint2*>(mixed16 + o) = make_uint2((uint32_t) bf(s4[0]) | ((uint32_t) bf(s4[1]) << 16),
+                                                                    (uint32_t) bf(s4[2]) | ((uint32_t) bf(s4[3]) << 16));
+            if (mixed_h)
+                *reinterpret_cast<uint2*>(mixed_h + o) = make_uint2((uint32_t) hf(s4[0]) | ((uint32_t) hf(s4[1]) << 16),
+                                                                    (uint32_t) hf(s4[2]) | ((uint32_t) hf(s4[3]) << 16));
+        }
+        __syncthreads();
+    }
+#else
+    (void) lq; (void) ls; (void) wq; (void) ws; (void) R; (void) rs; (void) w;
+    (void) mixed; (void) mixed16; (void) mixed_h; (void) T;
+#endif
+}
+#endif
 // basalt-volta: gr_up_mix (BF16 x BF16, the Q6/BF16 packs' hc up rows) on the native Volta tensor cores.  sm_70 has no
 // BF16 MMA (gr_up_mix_kernel's m16n8k16 bf16 runs emulated), but a BF16 value is an FP16 value after a power of two when
 // its row's spread fits FP16's range: every token row of lo16 and every row of w_up takes the 2^s that puts its largest

@@ -317,6 +317,16 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         block_topk_wide_kernel<<<(unsigned) nq, TK_T, 0, (hipStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
 #endif   // basalt-volta
     else
+#ifdef BASALT_GFX11
+    // a short context's keys fit a quarter of the threads, which wait for each other less; the same ids
+    if (static const bool few = [] { const char* e = std::getenv("BASALT_GFX11_TOPK_FEW"); return !e || std::atoi(e) != 0; }();
+        few && active_blocks > 0 && active_blocks <= 256 * TK_PER) {
+        if (active_blocks <= 256 * 9)
+            block_topk_reg_kernel<9, 256><<<(unsigned) nq, 256, 0, (hipStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        else
+            block_topk_reg_kernel<TK_PER, 256><<<(unsigned) nq, 256, 0, (hipStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    } else
+#endif
     if (reach <= (int64_t) TK_T * TK_PER)
         block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (hipStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     else

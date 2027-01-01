@@ -23,6 +23,7 @@
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
 #include <cstdint>
+#include <cstdlib>
 
 // RDNA3 (gfx11): native f16 WMMA (v_wmma_f32_16x16x16_f16) replaces the emulated HMMA.884 main loop.
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
@@ -31,6 +32,16 @@
 #endif
 
 namespace volta_fp8_hmma {
+
+// Fast 3-insn finite E4M3FN bytes 2J, 2J+1 -> f16x2 * 2^-8 (exact for all 254 finite codes incl. subnormals).
+// Verified 0 mismatches on gfx1151 v_wmma_f32_16x16x16_f16_w32; caller folds *65536.0f into its FP32 row scale.
+#if defined(VOLTA_FP8_R3)
+template <int J>
+__device__ __forceinline__ uint32_t e4m3x2_raw3(uint32_t v) {
+    const uint32_t u = __builtin_amdgcn_perm(0u, v, J == 0 ? 0x01040004u : 0x03040204u);
+    return (u & 0x80008000u) | ((u >> 1) & 0x3f803f80u);
+}
+#endif
 
 // E4M3 bytes 2J, 2J+1 of v -> f16x2 (exact; see volta_hmma.cuh e4m3x2_to_f16x2, the same code)
 template <int J>
@@ -75,7 +86,8 @@ struct Tile {
     static constexpr int kSmem = 2 * kStageBytes;
     static constexpr int kBKFp8 = (BN >= 256) ? 64 : 32;
     static constexpr int kSmemFp8 = 2 * (BM + BN) * (kBKFp8 == 64 ? 64 : 48);
-    static constexpr int kPer = (BM + BN) * 2 / kThreads;   // 16-byte code chunks a thread stages
+    static constexpr int kChunks = (BM + BN) * 2;
+    static constexpr int kPer = (kChunks + kThreads - 1) / kThreads;   // 16-byte code chunks a thread stages
     static_assert(BM % (WM * 16) == 0 && BN % (WN * 16) == 0 && ((BM + BN) * 2 % kThreads == 0 || (BM + BN) * 4 % kThreads == 0), "fp8 hmma tile");
 };
 
@@ -380,26 +392,34 @@ __device__ __forceinline__ void mainloop(float (&acc)[T::MT][T::NT][8], ARow a_r
     const uint32_t sbase = (uint32_t) __cvta_generic_to_shared(smem);
     const uint8_t* src[T::kPer];
     uint32_t dst[T::kPer][2];
+    bool valid_s[T::kPer];
 #pragma unroll
     for (int i = 0; i < T::kPer; ++i) {
         const int id = tid + i * T::kThreads;
-        const bool isa = id < 2 * T::BM;
-        const int r = isa ? id >> 1 : (id - 2 * T::BM) >> 1, j = id & 1;
-        const uint8_t* row = isa ? a_row(r) : b_row(r);
-        src[i] = row ? row + 16 * j : nullptr;
-        const int srow = isa ? r : T::BM + r;
-        dst[i][0] = sbase + swz(srow, 2 * j);
-        dst[i][1] = sbase + swz(srow, 2 * j + 1);
+        valid_s[i] = (T::kChunks % T::kThreads == 0) || (id < T::kChunks);
+        if (valid_s[i]) {
+            const bool isa = id < 2 * T::BM;
+            const int r = isa ? id >> 1 : (id - 2 * T::BM) >> 1, j = id & 1;
+            const uint8_t* row = isa ? a_row(r) : b_row(r);
+            src[i] = row ? row + 16 * j : nullptr;
+            const int srow = isa ? r : T::BM + r;
+            dst[i][0] = sbase + swz(srow, 2 * j);
+            dst[i][1] = sbase + swz(srow, 2 * j + 1);
+        } else {
+            src[i] = nullptr;
+            dst[i][0] = dst[i][1] = 0;
+        }
     }
     uint4 stg[T::kPer];
     auto load = [&](int kt) {
 #pragma unroll
-        for (int i = 0; i < T::kPer; ++i) stg[i] = src[i] ? ldg128(src[i] + kt * T::BK) : make_uint4(0, 0, 0, 0);
+        for (int i = 0; i < T::kPer; ++i) stg[i] = (valid_s[i] && src[i]) ? ldg128(src[i] + kt * T::BK) : make_uint4(0, 0, 0, 0);
     };
     auto store = [&](int buf) {
         const uint32_t off = buf * T::kStageBytes;
 #pragma unroll
         for (int i = 0; i < T::kPer; ++i) {
+            if (!valid_s[i]) continue;
             const uint4 v = stg[i];
             sts128(dst[i][0] + off, e4m3x2_f16x2<0>(v.x), e4m3x2_f16x2<1>(v.x), e4m3x2_f16x2<0>(v.y), e4m3x2_f16x2<1>(v.y));
             sts128(dst[i][1] + off, e4m3x2_f16x2<0>(v.z), e4m3x2_f16x2<1>(v.z), e4m3x2_f16x2<0>(v.w), e4m3x2_f16x2<1>(v.w));
@@ -421,6 +441,75 @@ __device__ __forceinline__ void mainloop(float (&acc)[T::MT][T::NT][8], ARow a_r
         if (kt + 1 < KT) load(kt + 1);
         r3_stage<T>(vac, sbase + buf * T::kStageBytes, lane, wm, wn);
         if (kt + 1 < KT) store(buf ^ 1);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int mt = 0; mt < T::MT; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < T::NT; ++nt)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) acc[mt][nt][e] = vac[mt][nt][e];
+}
+
+// Same as mainloop<T>, using 3-insn e4m3x2_raw3 (outputs are scaled by 2^-16; caller folds *65536.0f into row scale).
+template <class T, class ARow, class BRow>
+__device__ __forceinline__ void mainloop_raw3(float (&acc)[T::MT][T::NT][8], ARow a_row, BRow b_row, int K, uint8_t* smem) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp % T::WM, wn = warp / T::WM;
+    const uint32_t sbase = (uint32_t) __cvta_generic_to_shared(smem);
+    const uint8_t* src[T::kPer];
+    uint32_t dst[T::kPer][2];
+    bool valid_s[T::kPer];
+#pragma unroll
+    for (int i = 0; i < T::kPer; ++i) {
+        const int id = tid + i * T::kThreads;
+        valid_s[i] = (T::kChunks % T::kThreads == 0) || (id < T::kChunks);
+        if (valid_s[i]) {
+            const bool isa = id < 2 * T::BM;
+            const int r = isa ? id >> 1 : (id - 2 * T::BM) >> 1, j = id & 1;
+            const uint8_t* row = isa ? a_row(r) : b_row(r);
+            src[i] = row ? row + 16 * j : nullptr;
+            const int srow = isa ? r : T::BM + r;
+            dst[i][0] = sbase + swz(srow, 2 * j);
+            dst[i][1] = sbase + swz(srow, 2 * j + 1);
+        } else {
+            src[i] = nullptr;
+            dst[i][0] = dst[i][1] = 0;
+        }
+    }
+    uint4 stg[T::kPer];
+    auto load = [&](int kt) {
+#pragma unroll
+        for (int i = 0; i < T::kPer; ++i) stg[i] = (valid_s[i] && src[i]) ? ldg128(src[i] + kt * T::BK) : make_uint4(0, 0, 0, 0);
+    };
+    auto store = [&](int buf) {
+        const uint32_t off = buf * T::kStageBytes;
+#pragma unroll
+        for (int i = 0; i < T::kPer; ++i) {
+            if (!valid_s[i]) continue;
+            const uint4 v = stg[i];
+            sts128(dst[i][0] + off, e4m3x2_raw3<0>(v.x), e4m3x2_raw3<1>(v.x), e4m3x2_raw3<0>(v.y), e4m3x2_raw3<1>(v.y));
+            sts128(dst[i][1] + off, e4m3x2_raw3<0>(v.z), e4m3x2_raw3<1>(v.z), e4m3x2_raw3<0>(v.w), e4m3x2_raw3<1>(v.w));
+        }
+    };
+    v8f_t vac[T::MT][T::NT];
+    const v8f_t zero8 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int mt = 0; mt < T::MT; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < T::NT; ++nt) vac[mt][nt] = zero8;
+    const int KT = K / T::BK;
+    load(0);
+    store(0);
+    __syncthreads();
+    if (1 < KT) load(1);
+#pragma unroll 1
+    for (int kt = 0; kt < KT; ++kt) {
+        const int buf = kt & 1;
+        // the next step is staged before this one's products, which then cover the loads of the one after it
+        if (kt + 1 < KT) store(buf ^ 1);
+        if (kt + 2 < KT) load(kt + 2);
+        r3_stage<T>(vac, sbase + buf * T::kStageBytes, lane, wm, wn);
         __syncthreads();
     }
 #pragma unroll
@@ -730,6 +819,187 @@ __global__ void __launch_bounds__(T::kThreads, MinBlocks)
 #endif
 
 #if defined(BASALT_ROCM)
+// Coalesced 128B/row outer-K loop (RDNA3/3.5, gfx11xx): reads x ONCE across all 256 rows
+// in 128-byte contiguous bursts (matching 128B MALL/cache lines) and feeds the existing
+// BK=32 f16 WMMA swizzled LDS layout in 4 sub-steps.
+// LDS: 2 * (BM + BN) * 64 = 40 KiB for BM=64, BN=256 (fits all gfx11xx 64 KiB LDS/WGP).
+template <int BM, int BN, int WM, int WN, bool NT_X>
+__global__ void __launch_bounds__(WM * WN * 32, 1)
+    linear_f32_r3_bkg128_kernel(const uint8_t* __restrict__ x, const float* __restrict__ xs,
+                                const uint8_t* __restrict__ w, const uint16_t* __restrict__ ws,
+                                float* __restrict__ y, int rows, int K, int tokens) {
+#if defined(VOLTA_FP8_R3)
+    using v4u_t = uint32_t __attribute__((ext_vector_type(4)));
+    using bkg_v16h_t = _Float16 __attribute__((ext_vector_type(16)));
+    using bkg_v8f_t = float __attribute__((ext_vector_type(8)));
+    auto bkg_ld16 = [](uint32_t a_lo, uint32_t a_hi) -> bkg_v16h_t {
+        const uint4 lo = lds128(a_lo), hi = lds128(a_hi);
+        union { uint4 u[2]; bkg_v16h_t v; } c;
+        c.u[0] = lo; c.u[1] = hi; return c.v;
+    };
+    constexpr int BKG = 128;
+    constexpr int NSUB = BKG / 32;  // 4
+    constexpr int U4G = BKG / 16;   // 8
+    constexpr int NT = WM * WN * 32;
+    constexpr int WTM = BM / WM, WTN = BN / WN, MT = WTM / 16, NTN = WTN / 16;
+    constexpr int STAGE = (BM + BN) * 64;
+    constexpr int PA = (BM * U4G) / NT;
+    constexpr int PW = (BN * 2) / NT;
+    static_assert((BM * U4G) % NT == 0 && (BN * 2) % NT == 0, "bkg128 staging");
+
+    __shared__ __align__(16) uint8_t sm[2 * STAGE];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = warp % WM, wn = warp / WM;
+    const int r0 = blockIdx.x * BN;
+    const int64_t t0 = (int64_t) blockIdx.y * BM;
+    const uint32_t sbase = (uint32_t) __cvta_generic_to_shared(sm);
+
+    uint4 xreg[PA], wreg[PW];
+    auto load_x = [&](int kt) {
+#pragma unroll
+        for (int i = 0; i < PA; ++i) {
+            const int id = tid + i * NT;
+            const int r = id / U4G, c = id % U4G;
+            if (t0 + r < tokens) {
+                const uint8_t* ptr = x + (size_t) (t0 + r) * K + kt + c * 16;
+                if constexpr (NT_X) {
+                    const v4u_t v = __builtin_nontemporal_load(reinterpret_cast<const v4u_t*>(ptr));
+                    xreg[i] = make_uint4(v[0], v[1], v[2], v[3]);
+                } else {
+                    xreg[i] = ldg128(ptr);
+                }
+            } else {
+                xreg[i] = make_uint4(0, 0, 0, 0);
+            }
+        }
+    };
+    auto load_w = [&](int kw) {
+#pragma unroll
+        for (int i = 0; i < PW; ++i) {
+            const int id = tid + i * NT;
+            const int r = id >> 1, j = id & 1;
+            wreg[i] = ldg128(w + (size_t) (r0 + r) * K + kw + j * 16);
+        }
+    };
+    auto store_x_sub = [&](int buf, int sub) {
+        const uint32_t off = sbase + buf * STAGE;
+#pragma unroll
+        for (int i = 0; i < PA; ++i) {
+            const int id = tid + i * NT;
+            const int r = id / U4G, c = id % U4G;
+            if ((c >> 1) == sub) {
+                const int j = c & 1;
+                const uint4 v = xreg[i];
+                sts128(off + swz(r, 2 * j), e4m3x2_raw3<0>(v.x), e4m3x2_raw3<1>(v.x),
+                       e4m3x2_raw3<0>(v.y), e4m3x2_raw3<1>(v.y));
+                sts128(off + swz(r, 2 * j + 1), e4m3x2_raw3<0>(v.z), e4m3x2_raw3<1>(v.z),
+                       e4m3x2_raw3<0>(v.w), e4m3x2_raw3<1>(v.w));
+            }
+        }
+    };
+    auto store_w = [&](int buf) {
+        const uint32_t off = sbase + buf * STAGE;
+#pragma unroll
+        for (int i = 0; i < PW; ++i) {
+            const int id = tid + i * NT;
+            const int r = id >> 1, j = id & 1;
+            const uint4 v = wreg[i];
+            sts128(off + swz(BM + r, 2 * j), e4m3x2_raw3<0>(v.x), e4m3x2_raw3<1>(v.x),
+                   e4m3x2_raw3<0>(v.y), e4m3x2_raw3<1>(v.y));
+            sts128(off + swz(BM + r, 2 * j + 1), e4m3x2_raw3<0>(v.z), e4m3x2_raw3<1>(v.z),
+                   e4m3x2_raw3<0>(v.w), e4m3x2_raw3<1>(v.w));
+        }
+    };
+
+    bkg_v8f_t vac[MT][NTN];
+    const bkg_v8f_t zero8 = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int nt = 0; nt < NTN; ++nt) vac[mt][nt] = zero8;
+
+    const bool apart = (((lane ^ (lane >> 4)) & 1) == 0);
+    const int arow = wm * WTM + (lane >> 1);
+    const int brow = BM + wn * WTN + (lane & 15);
+    const bkg_v16h_t z16 = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+
+    load_x(0);
+    load_w(0);
+    store_x_sub(0, 0);
+    store_w(0);
+    __syncthreads();
+
+    // every step stages the next one from registers and starts the loads of the one after it: its products cover them
+    load_w(32);
+    int gsub = 0;
+#pragma unroll 1
+    for (int kt = 0; kt < K; kt += BKG) {
+#pragma unroll 1
+        for (int sub = 0; sub < NSUB; ++sub) {
+            const int buf = (gsub + sub) & 1;
+            const int kw = kt + sub * 32;
+            if (kw + 32 < K) {
+                store_x_sub(buf ^ 1, (sub + 1) % NSUB);
+                store_w(buf ^ 1);
+                if (sub == NSUB - 2 && kt + BKG < K) load_x(kt + BKG);
+                if (kw + 64 < K) load_w(kw + 64);
+            }
+            const uint32_t off = sbase + buf * STAGE;
+#pragma unroll
+            for (int kh = 0; kh < 2; ++kh) {
+                bkg_v16h_t af[MT], bf[NTN];
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const int r = arow + mt * 16;
+                    af[mt] = apart ? bkg_ld16(off + swz(r, 2 * kh), off + swz(r, 2 * kh + 1)) : z16;
+                }
+#pragma unroll
+                for (int nt = 0; nt < NTN; ++nt) {
+                    const int r = brow + nt * 16;
+                    bf[nt] = bkg_ld16(off + swz(r, 2 * kh), off + swz(r, 2 * kh + 1));
+                }
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+                    for (int nt = 0; nt < NTN; ++nt) vac[mt][nt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af[mt], bf[nt], vac[mt][nt]);
+            }
+            __syncthreads();
+        }
+        gsub += NSUB;
+    }
+
+    const int m0 = wm * WTM + 8 * (lane >> 4);
+    const int n0 = wn * WTN + (lane & 15);
+    float xsv[MT][8];
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int64_t t = t0 + m0 + mt * 16 + i;
+            xsv[mt][i] = t < tokens ? (xs[t] * 65536.0f) : 0.0f;
+        }
+#pragma unroll
+    for (int nt = 0; nt < NTN; ++nt) {
+        const int r = r0 + n0 + nt * 16;
+        const float sw = __uint_as_float((uint32_t) ws[r] << 16);
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int64_t t = t0 + m0 + mt * 16 + i;
+                if (t < tokens) {
+                    const float v0 = vac[mt][nt][i] * xsv[mt][i] * sw;
+                    y[t * rows + r] = __bfloat162float(__float2bfloat16_rn(v0));
+                }
+            }
+    }
+#else
+    (void) x; (void) xs; (void) w; (void) ws; (void) y; (void) rows; (void) K; (void) tokens;
+#endif
+}
+#endif
+
+#if defined(BASALT_ROCM)
 using LinearBig = Tile<64, 128, 2, 2>;    // 128 threads, MT=2 NT=4 -> ~105 VGPRs, 0 spill, 3 blocks/CU, 18KB LDS
 #else
 using LinearBig = Tile<128, 128, 2, 2>;
@@ -747,6 +1017,10 @@ inline void linear_f32(const uint8_t* x, const float* xs, const uint8_t* w, cons
         using T = Tile<64, 256, 2, 4>;  // 256 threads, reads x ONCE for rows=256, 40 KiB double-buffered BK=64
         const dim3 grid(rows / T::BN, (tokens + T::BM - 1) / T::BM);
         linear_f32_kernel<T, 1><<<grid, T::kThreads, gfx12 ? T::kSmemFp8 : T::kSmem, s>>>(x, xs, w, ws, y, rows, K, tokens);
+    } else if (!gfx12 && ::volta::is_gfx11() && tokens >= 1024 && rows % 256 == 0 && (K & 127) == 0 &&
+               (int64_t)(rows / 256) * ((tokens + 31) / 32) >= 64) {
+        const dim3 grid(rows / 256, (tokens + 63) / 64);
+        linear_f32_r3_bkg128_kernel<64, 256, 2, 4, true><<<grid, 256, 0, s>>>(x, xs, w, ws, y, rows, K, tokens);
     } else if (tokens >= 128 && rows % 128 == 0 && (int64_t)(rows / 128) * ((tokens + 63) / 64) >= 84) {
         using T = LinearBig;
         const dim3 grid(rows / T::BN, (tokens + T::BM - 1) / T::BM);

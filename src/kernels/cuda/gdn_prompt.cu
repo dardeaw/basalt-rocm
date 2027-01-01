@@ -75,7 +75,13 @@ __host__ __device__ constexpr int fragment_index(int row, int col) {
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ float ex2(float x) {
     float y;
+#if defined(BASALT_GFX11) && defined(__HIP_DEVICE_COMPILE__)
+    // Single-instruction hardware exp2 (matches PTX ex2.approx.ftz.f32; avoids ROCm exp2f subnormal wrapper).
+    // Verified on gfx1151: exact on 0, -0, -1, -100, -150, -inf -> 0.
+    asm("v_exp_f32_e32 %0, %1" : "=v"(y) : "v"(x));
+#else
     y = exp2f(x);
+#endif
     return y;
 }
 __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
@@ -144,10 +150,8 @@ __device__ __forceinline__ gdn_f8_t gdn_wmma_r3(gdn_h16_t a, gdn_h16_t b, gdn_f8
 }
 __device__ __forceinline__ gdn_f8_t gdn_zero8() { return gdn_f8_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}; }
 __device__ __forceinline__ gdn_h16_t gdn_h16_from(uint4 lo, uint4 hi) {
-    union { uint4 u[2]; gdn_h16_t v; } c;
-    c.u[0] = lo;
-    c.u[1] = hi;
-    return c.v;
+    struct P { uint4 a, b; } p = {lo, hi};
+    return __builtin_bit_cast(gdn_h16_t, p);
 }
 __device__ __forceinline__ uint4 gdn_shfl_xor16(uint4 v) {
     return make_uint4(__shfl_xor_sync(0xffffffffffffffffULL, v.x, 16), __shfl_xor_sync(0xffffffffffffffffULL, v.y, 16),
@@ -483,10 +487,18 @@ template <class In, int DV> struct alignas(16) Stage {
     QkTile qk;
     ControlTile control;
     In value[CK * DV];   // the stripe's conv inputs, [token][column] swizzled by value_index
+#ifdef BASALT_GFX11   // not GDN_R3: the host sizes the shared memory from this struct
+    alignas(16) __hip_bfloat16 k_t[S * CK];   // K^T[key][t] for ds_load_b128 in step2
+#endif
 };
 template <class In, int DV> struct ChunkShared {
+#ifdef BASALT_GFX11   // the barriers first: they stay under 32 KiB
+    uint64_t full[ST], empty[ST];
+    Stage<In, DV> stage[ST];
+#else
     Stage<In, DV> stage[ST];
     uint64_t full[ST], empty[ST];
+#endif
 };
 // a warp's float2 reads of 8 rows x its 8 columns spread over the banks
 template <int DV> __device__ __forceinline__ int value_index(int row, int col) {
@@ -739,6 +751,28 @@ __device__ __forceinline__ void produce_volta(ChunkShared<In, DV>& sm, const In*
                 }
             }
         }
+#if defined(GDN_R3)
+        __syncwarp();
+        {
+            const int cb = lane & 15, hi = lane >> 4;
+            const uint32_t sel = hi ? 0x07060302u : 0x05040100u;
+            uint32_t* ktd = reinterpret_cast<uint32_t*>(st.k_t);
+#pragma unroll
+            for (int p = 0; p < 8; ++p) {
+                const int row = 2 * p + hi;
+                const uint4 v = *reinterpret_cast<const uint4*>(st.qk.k + vector_index(row, cb * 8));
+                const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t o = __shfl_xor_sync(0xffffffffffffffffULL, w[j], 16);
+                    const uint32_t a = hi ? o : w[j];
+                    const uint32_t b = hi ? w[j] : o;
+                    const int key = cb * 8 + 2 * j + hi;
+                    ktd[key * (CK / 2) + p] = __builtin_amdgcn_perm(b, a, sel);
+                }
+            }
+        }
+#endif
         __threadfence_block();
         __syncwarp();
         if (lane == 0) ::volta::mbar_update(smem_addr(&sm.full[slot]), 32, 0);
@@ -912,13 +946,14 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
     const float scale = rsqrtf((float) S);
     const int col = warp * 16 + id16;
     const int v_wmma = head * S + vstart + col;
-    gdn_f8_t st[MT];
-#pragma unroll
-    for (int m = 0; m < MT; ++m) {
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-            st[m][i] = state[(size_t) (m * 16 + rbase + i) * rs + v_wmma];
-    }
+    gdn_f8_t s0, s1, s2, s3, s4, s5, s6, s7;
+#define LOAD_S(dst, m_) do { \
+    for (int i_ = 0; i_ < 8; ++i_) dst[i_] = state[(size_t) ((m_) * 16 + rbase + i_) * rs + v_wmma]; \
+} while (0)
+    static_assert(MT == 8, "GDN_R3 expects S=128 (MT=8)");
+    LOAD_S(s0, 0); LOAD_S(s1, 1); LOAD_S(s2, 2); LOAD_S(s3, 3);
+    LOAD_S(s4, 4); LOAD_S(s5, 5); LOAD_S(s6, 6); LOAD_S(s7, 7);
+#undef LOAD_S
     const int ch = 2 * HK * S + head * S + vstart + col;
     const float4 wv = *reinterpret_cast<const float4*>(conv_w + ch * 4);
     const float w[4] = {wv.x, wv.y, wv.z, wv.w};
@@ -937,21 +972,20 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
         // pred = K S, hist = Q S (f32 WMMA over the 128 keys in 16-key tiles)
         {
             unsigned mx = 0;
-#pragma unroll
-            for (int m = 0; m < MT; ++m)
-#pragma unroll
-                for (int i = 0; i < 8; ++i) mx = max(mx, abs_bits(st[m][i]));
+#define MX_S(sv) do { for (int i_ = 0; i_ < 8; ++i_) mx = max(mx, abs_bits(sv[i_])); } while (0)
+            MX_S(s0); MX_S(s1); MX_S(s2); MX_S(s3);
+            MX_S(s4); MX_S(s5); MX_S(s6); MX_S(s7);
+#undef MX_S
             mx = max(mx, (unsigned) __shfl_xor_sync(0xffffffffffffffffULL, mx, 16));
             const int ec = col_shift(mx);
             const float sc = pow2f(ec);
             gdn_f8_t pacc = gdn_zero8(), hacc = gdn_zero8();
             const _Float16* kp = reinterpret_cast<const _Float16*>(sg.qk.k);
             const _Float16* qp = reinterpret_cast<const _Float16*>(sg.qk.q);
-#pragma unroll
-            for (int m = 0; m < MT; ++m) {
+            auto step1 = [&](const gdn_f8_t& smv, int m) {
                 uint32_t wq[4];
 #pragma unroll
-                for (int i = 0; i < 4; ++i) wq[i] = gdn_pack_f16s(st[m][2 * i], st[m][2 * i + 1], sc, sc);
+                for (int i = 0; i < 4; ++i) wq[i] = gdn_pack_f16s(smv[2 * i], smv[2 * i + 1], sc, sc);
                 const uint4 own = make_uint4(wq[0], wq[1], wq[2], wq[3]);
                 const uint4 part = gdn_shfl_xor16(own);
                 const gdn_h16_t bf = gdn_h16_from(hi ? part : own, hi ? own : part);
@@ -963,7 +997,10 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
                 }
                 pacc = gdn_wmma_r3(ka, bf, pacc);
                 hacc = gdn_wmma_r3(qa, bf, hacc);
-            }
+                asm volatile("" : "+v"(pacc), "+v"(hacc) : : "memory");
+            };
+            step1(s0, 0); step1(s1, 1); step1(s2, 2); step1(s3, 3);
+            step1(s4, 4); step1(s5, 5); step1(s6, 6); step1(s7, 7);
             const float un = pow2f(-14 - ec);
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -1066,29 +1103,31 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
             const uint4 part = gdn_shfl_xor16(own);
             const gdn_h16_t db = gdn_h16_from(hi ? part : own, hi ? own : part);
             const float un = pow2f(-14 - ed);
-            const _Float16* kh = reinterpret_cast<const _Float16*>(sg.qk.k);
-#pragma unroll
-            for (int m = 0; m < MT; ++m) {
+            const _Float16* kt = reinterpret_cast<const _Float16*>(sg.k_t);
+            auto step2 = [&](gdn_f8_t& sv, int m) {
                 gdn_h16_t ka = h16_zero;
                 if (a_part) {
                     const int key = m * 16 + (lane >> 1);
-#pragma unroll
-                    for (int t = 0; t < 16; ++t) ka[t] = kh[vector_index(t, key)];
+                    const _Float16* kpt = kt + key * CK;
+                    ka = gdn_h16_from(*reinterpret_cast<const uint4*>(kpt), *reinterpret_cast<const uint4*>(kpt + 8));
                 }
                 const gdn_f8_t u = gdn_wmma_r3(ka, db, gdn_zero8());
 #pragma unroll
-                for (int e = 0; e < 8; ++e) st[m][e] = fmaf(u[e], un, st[m][e] * decay);
-            }
+                for (int e = 0; e < 8; ++e) sv[e] = fmaf(u[e], un, sv[e] * decay);
+                asm volatile("" : "+v"(sv) : : "memory");
+            };
+            step2(s0, 0); step2(s1, 1); step2(s2, 2); step2(s3, 3);
+            step2(s4, 4); step2(s5, 5); step2(s6, 6); step2(s7, 7);
         }
         __syncwarp();
         if (lane == 0) mbar_arrive(&sm.empty[slot]);
     }
-#pragma unroll
-    for (int m = 0; m < MT; ++m) {
-#pragma unroll
-        for (int i = 0; i < 8; ++i)
-            state[(size_t) (m * 16 + rbase + i) * rs + v_wmma] = st[m][i];
-    }
+#define STORE_S(sv, m_) do { \
+    for (int i_ = 0; i_ < 8; ++i_) state[(size_t) ((m_) * 16 + rbase + i_) * rs + v_wmma] = sv[i_]; \
+} while (0)
+    STORE_S(s0, 0); STORE_S(s1, 1); STORE_S(s2, 2); STORE_S(s3, 3);
+    STORE_S(s4, 4); STORE_S(s5, 5); STORE_S(s6, 6); STORE_S(s7, 7);
+#undef STORE_S
 #else
     const int g = lane / 4, t = lane & 3;
     const size_t rs = (size_t) HV * S;   // state row stride: state[key][value head][value]

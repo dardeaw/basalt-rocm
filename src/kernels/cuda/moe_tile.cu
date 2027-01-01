@@ -650,7 +650,7 @@ constexpr int kGuCh = Cfg<true, 1>::CHB, kDnCh = Cfg<false, 1>::CHB;
 // NT: the entries a pass (a tile of more takes several passes over its rows; the launcher picks NT >= the window's
 // rows). GU: gate/up -> H (f16, SwiGLU, at xh_pos); else down -> out (fp32, out[dst][n_embd]).
 template<bool GU, int NT, int W>
-__global__ void __launch_bounds__(Cfg<GU, NT, W>::THREADS, Cfg<GU, NT, W>::MINB)
+__global__ void __launch_bounds__((Cfg<GU, NT, W>::THREADS), (Cfg<GU, NT, W>::MINB))
 expert_kernel(xt::Plan P, NativeExpertLayout L, const uint16_t* __restrict__ X, uint16_t* __restrict__ H, float* __restrict__ out) {
     using C = Cfg<GU, NT, W>;
     extern __shared__ __align__(16) uint8_t smem[];

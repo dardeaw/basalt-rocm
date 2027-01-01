@@ -113,6 +113,7 @@ struct Prefill::Impl {
     int32_t* grp_host = nullptr;
     int32_t* grp_dev = nullptr;          // its device alias
     size_t grp_n = 0, grp_tk = 0;        // int32s allocated; T_max * K (the offset of slot, and of src past it)
+    hipEvent_t ids_ev = nullptr;         // a layer's expert IDs are in grp_host (Chunk::ids_sent)
     uint16_t* dq_gu[DQ] = {};
     uint16_t* dq_d[DQ] = {};
     int dq_of[DQ] = {};   // the expert each ring buffer holds, -1 when it holds none

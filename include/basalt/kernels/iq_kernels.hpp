@@ -42,6 +42,8 @@ void iq_dequant_f32(int ggml_type, const void* src, int64_t n, float* dst, void*
 /// Rows `tokens[0..n_tok)` (device ids) of a GGUF embedding table (`row_bytes` per row; the table may be mapped
 /// host memory) dequantized to fp32, `n_embd` per row (a multiple of 256).  `hot` (optional): a device copy of the
 /// table's first `n_hot` rows, read instead of the table for those ids (the same bytes).
+/// Loads this file's kernels now, not inside the first prompt.
+void iq_kernels_warm();
 void iq_embed_rows(int ggml_type, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok,
                    int64_t n_embd, float* out, void* stream, const void* hot = nullptr, int64_t n_hot = 0);
 /// One expert's gate and up matrices (n_ff rows of n_embd each) into the interleaved fp16 layout the prompt path

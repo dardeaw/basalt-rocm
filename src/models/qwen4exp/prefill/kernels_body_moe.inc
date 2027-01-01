@@ -115,6 +115,49 @@ __global__ void gather_rows16_kernel(const uint16_t* __restrict__ x, const int32
     const int64_t r = i / per, j = i % per;
     reinterpret_cast<uint4*>(dst)[r * per + j] = reinterpret_cast<const uint4*>(x)[(int64_t) src[r] * per + j];
 }
+#ifdef BASALT_GFX11
+template <int KT>
+__global__ void __launch_bounds__(256) moe_combine_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
+                                                          const float* __restrict__ w, const uint16_t* __restrict__ shared,
+                                                          const float* __restrict__ sg, uint16_t* __restrict__ bo, int64_t T) {
+    static_assert(N % 4 == 0, "moe_combine float4 alignment");
+    const int64_t t = blockIdx.x;
+    if (t >= T) return;
+    const float gsh = sigm(sg[t]);
+    const int32_t* __restrict__ sl = slot + t * KT;
+    const float* __restrict__ wt = w + t * KT;
+    int64_t base[KT];
+    float wk[KT];
+#pragma unroll
+    for (int k = 0; k < KT; ++k) {
+        base[k] = (int64_t) sl[k] * (N / 4);
+        wk[k] = wt[k];
+    }
+    const float4* __restrict__ Dm4 = reinterpret_cast<const float4*>(Dm);
+    const uint2* __restrict__ sh4 = reinterpret_cast<const uint2*>(shared + t * N);
+    uint2* __restrict__ bo4 = reinterpret_cast<uint2*>(bo + t * N);
+    for (int j = threadIdx.x; j < N / 4; j += 256) {
+        float4 dv[KT];
+#pragma unroll
+        for (int k = 0; k < KT; ++k) dv[k] = Dm4[base[k] + j];
+        const uint2 shu = sh4[j];
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll
+        for (int k = 0; k < KT; ++k) {
+            const float wv = wk[k];
+            s0 = fmaf(wv, dv[k].x, s0);
+            s1 = fmaf(wv, dv[k].y, s1);
+            s2 = fmaf(wv, dv[k].z, s2);
+            s3 = fmaf(wv, dv[k].w, s3);
+        }
+        const uint16_t b0 = bf(fmaf(__uint_as_float(shu.x << 16), gsh, s0));
+        const uint16_t b1 = bf(fmaf(__uint_as_float(shu.x & 0xffff0000u), gsh, s1));
+        const uint16_t b2 = bf(fmaf(__uint_as_float(shu.y << 16), gsh, s2));
+        const uint16_t b3 = bf(fmaf(__uint_as_float(shu.y & 0xffff0000u), gsh, s3));
+        bo4[j] = make_uint2((uint32_t) b0 | ((uint32_t) b1 << 16), (uint32_t) b2 | ((uint32_t) b3 << 16));
+    }
+}
+#else
 template <int KT>
 __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                    const float* __restrict__ w, const uint16_t* __restrict__ shared,
@@ -127,6 +170,7 @@ __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* 
     for (int k = 0; k < KT; ++k) s = fmaf(w[t * KT + k], Dm[(int64_t) slot[t * KT + k] * N + d], s);
     bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
 }
+#endif
 // moe_combine_kernel for a pick count it is not built for
 __global__ void moe_combine_dyn_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                        const float* __restrict__ w, const uint16_t* __restrict__ shared,

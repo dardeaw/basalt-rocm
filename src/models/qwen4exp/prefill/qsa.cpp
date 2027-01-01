@@ -175,6 +175,15 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             sel_stride = cols;
         }
     }
+#ifdef BASALT_GFX11
+    else if (static const bool narrow = [] { const char* e = std::getenv("BASALT_GFX11_QSA_NARROW"); return !e || std::atoi(e) != 0; }(); narrow) {
+        // the same narrow rows for RDNA3's scorer: the window of a long context's start is as wide as a short one's
+        // (a long one's rows keep the longest context's stride, and with it the select for long rows)
+        const int64_t cols = tp_nbid + 2 > 8448 ? m.max_blocks : std::min<int64_t>(m.max_blocks, (tp_nbid + 2 + 63) / 64 * 64);
+        sel_win = std::max<int64_t>(m.sel_batch, std::min<int64_t>(m.sel_batch * m.max_blocks / cols / 256 * 256, 2048));
+        sel_stride = cols;
+    }
+#endif
     for (int64_t t0 = 0; t0 < T; t0 += sel_win) {
         const int64_t nb = std::min(sel_win, T - t0);
         const int32_t* steps0 = m.steps_dev + t0 * basalt::kernels::kStepCount;
@@ -279,6 +288,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                                                 m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs,
                                                                 (int8_t*) plane, i8::plane_scales(plane, T, ZV)));
     const bool gated = m.qsa_bf16 || rows_i8 ||
+#ifdef BASALT_GFX11
+                       (fused && basalt::kernels::qsa_prompt_attn_union(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, nullptr,
+                                                                        m.Qf, m.attn_h, T, m.attn, tp_bytes, m.cs)) ||
+#endif
                        (fused && basalt::kernels::qsa_prompt_attn_gated(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                         m.Qf, m.attn_h, T, m.cs)) ||
                        (!st.kv_rot && !st.kv_hybrid &&

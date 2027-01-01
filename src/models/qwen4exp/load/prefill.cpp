@@ -1,8 +1,12 @@
 #include "hip/hip_runtime.h"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "../serve/loan_moves.hpp"
 
 namespace basalt::models::qwen4exp::generate {
+namespace {
+constexpr uint64_t kOwnHeadroom = 256ull << 20;   // left free beside the reserve for the run's other allocations
+}
 
 int prefill(Context& context) {
     auto& o = *context.o;
@@ -52,6 +56,13 @@ int prefill(Context& context) {
                 basalt::log::info("basalt generate", "prompt chunk auto: %lld tokens", (long long) o.prefill_chunk);
             } else if (chunk != o.prefill_chunk) {
                 k = 0;                                 // a fixed chunk that does not fit: its own buffers, as before
+            }
+            if (k > 0) {   // as the server's reads: a card with room for the buffers lends nothing, so no expert leaves its slot
+                const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk);
+                const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + kOwnHeadroom;
+                size_t free_b = 0, total_b = 0;
+                if (basalt::core::gpu_mem_info(&free_b, &total_b) != hipSuccess) (void) hipGetLastError();
+                else if (serve::own_buffers_fit((uint64_t) free_b, floor, need)) k = 0;
             }
             const int64_t blob = (int64_t) basalt::kernels::cpu::expert_layout().max_blob;
             if (k > 0) {   // the lent slots are refilled after the prompt

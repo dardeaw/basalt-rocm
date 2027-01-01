@@ -7,6 +7,16 @@ void kv_append_t(const KT* K, const KT* V, int64_t T, int64_t pos0, const int32_
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage) {
     if (T <= 0) return;
+#ifdef BASALT_GFX11
+    static const bool wave = [] { const char* e = std::getenv("BASALT_GFX11_KV_WAVE"); return !e || std::atoi(e) != 0; }();
+    if (wave) {
+        kv_append_wave_kernel<KT><<<dim3((unsigned) T, 2, 2), 32, 0, (hipStream_t) stream>>>(
+            K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale,
+            host ? *host : basalt::kernels::KvHostPools{}, stage ? *stage : basalt::kernels::KvHostPools{});
+        check("kv_append");
+        return;
+    }
+#endif
     kv_append_kernel<KT><<<dim3((unsigned) T, 2, 8), 64, 0, (hipStream_t) stream>>>(
         K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale,
         host ? *host : basalt::kernels::KvHostPools{}, stage ? *stage : basalt::kernels::KvHostPools{});
@@ -175,6 +185,15 @@ void gr_up_mix_q_t(const float* lo, int8_t* lq, float* ls, const int8_t* wq, con
     if constexpr (F8) {   // basalt-volta: the tensor-core form
         const dim3 g8(N / UV_BD, (unsigned) ((T + UV::BM - 1) / UV::BM));
 #if defined(BASALT_ROCM)
+        if (::volta::is_gfx11()) {
+            const dim3 gr3(N / UV_R3_BD, (unsigned) ((T + UV_R3::BM - 1) / UV_R3::BM));
+            gr_up_mix_f8_r3_kernel<<<gr3, UV_R3::kThreads, UV_R3_SMEM, (hipStream_t) stream>>>(
+                (const uint8_t*) lq, ls, (const uint8_t*) wq, (const uint16_t*) ws, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+            check("gr_up_mix_q");
+            return;
+        }
+#endif
+#if defined(BASALT_ROCM)
         const int uv_smem = ::volta::is_gfx12() ? UV_SMEM_FP8 : UV_SMEM;   // gfx12's BK=64 layout vs the portable BK=32 one
 #else
         const int uv_smem = UV_SMEM;
@@ -332,9 +351,14 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
 }
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                  int64_t T, int64_t k, void* stream) {
+#ifdef BASALT_GFX11
+    const unsigned combine_blocks = (unsigned) T;   // a block a token
+#else
+    const auto combine_blocks = blocks_for(T * N);
+#endif
     switch (k) {
-        case 10: moe_combine_kernel<10><<<blocks_for(T * N), 256, 0, (hipStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
-        case 8: moe_combine_kernel<8><<<blocks_for(T * N), 256, 0, (hipStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
+        case 10: moe_combine_kernel<10><<<combine_blocks, 256, 0, (hipStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
+        case 8: moe_combine_kernel<8><<<combine_blocks, 256, 0, (hipStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T); break;
         default: moe_combine_dyn_kernel<<<blocks_for(T * N), 256, 0, (hipStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, (int) k);
     }
     check("moe_combine");
@@ -391,6 +415,17 @@ void norm_rope_t(const ST* src, int64_t s_ld, int64_t s_hs, DT* dst, int64_t d_l
     const basalt::kernels::RopeKernelArgs k = scaling.kernel_args(64);
     const basalt::kernels::RopeTab rt = basalt::kernels::rope_table_for(scaling);
     const unsigned rows = (unsigned) (T * heads);
+#ifdef BASALT_GFX11
+    static const bool wave = [] { const char* e = std::getenv("BASALT_GFX11_ROPE_WAVE"); return !e || std::atoi(e) != 0; }();
+    if (wave) {
+        auto* const kernel = rt.cos != nullptr ? norm_rope_wave_kernel<true, ST, DT> : norm_rope_wave_kernel<false, ST, DT>;
+        kernel<<<rows, 32, 0, (hipStream_t) stream>>>(
+            src, s_ld, s_hs, dst, d_ld, d_hs, w, heads, (int) dim, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
+            k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt);
+        check("norm_rope");
+        return;
+    }
+#endif
     if (rt.cos != nullptr)
         norm_rope_kernel<true, ST, DT><<<rows, (unsigned) dim, 0, (hipStream_t) stream>>>(
             src, s_ld, s_hs, dst, d_ld, d_hs, w, heads, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,

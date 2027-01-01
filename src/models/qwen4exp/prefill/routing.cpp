@@ -71,6 +71,21 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
             guess_for = l + 1;
         }
     }
+    // the expert IDs go to the host ahead of the shared expert, which needs no routing: the host groups the rows
+    // while the GPU runs it
+    ids_sent = false;
+#if defined(BASALT_ROCM)
+    if (m.grp_host != nullptr && !ppc) {
+        if (m.ids_ev == nullptr && hipEventCreateWithFlags(&m.ids_ev, hipEventDisableTiming) != hipSuccess) {
+            (void) hipGetLastError();
+            m.ids_ev = nullptr;
+        }
+        if (m.ids_ev != nullptr) {
+            copy_i32(m.grp_dev, m.ids, T * K, m.cs);
+            ids_sent = hipEventRecord(m.ids_ev, m.cs) == hipSuccess;
+        }
+    }
+#endif
     if (!shared_expert(v, wgi, wsg, wsu, wsd, gate_with_router)) return false;
     Experts experts(*this, l);
     return experts.execute();
@@ -80,7 +95,9 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     // group the (token, k) pairs by expert on the host
     // (the sync below also orders this layer's writes of slot/src/bounds after the previous
     // layer's kernels that read them)
-    if (grp_mapped) copy_i32(m.grp_dev, m.ids, T * K, m.cs);
+    const bool sent = grp_mapped && experts.chunk.ids_sent;
+    if (sent) {}   // copied ahead of the shared expert
+    else if (grp_mapped) copy_i32(m.grp_dev, m.ids, T * K, m.cs);
     else if (hipMemcpyAsync(m.ids_host.data(), m.ids, (size_t) T * K * sizeof(int32_t), hipMemcpyDeviceToHost, m.cs) != hipSuccess) {
         err = "prefill: cannot read expert IDs";
         return false;
@@ -91,7 +108,8 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     // work), not the host: the watchdog's report says so (only its text changes)
     core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
                       l, p0);
-    if (hipStreamSynchronize(m.cs) != hipSuccess) {
+    // the CPU's share also reads the FP32 rows widened above: it waits for the whole stream
+    if ((sent && !cpu_maybe ? hipEventSynchronize(m.ids_ev) : hipStreamSynchronize(m.cs)) != hipSuccess) {
         err = "prefill: waiting for expert routing failed";
         return false;
     }
