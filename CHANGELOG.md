@@ -41,6 +41,8 @@ All notable ROCm/HIP (`gfx1200`/`gfx1201`) port milestones, performance optimiza
 - 35B prefill at 16K on the same card: 7205 to 7371 tok/s with NVFP4 KV and 7187 to 7282 with FP16 (means of two runs).
 - Tried and left out in the prompt attention: K read straight into registers, blocks of six waves, and grouping tokens by their selected keys.
 - RDNA3 prefill: prompt attention over the union of the selected blocks, the indexer's scores, the recurrence and the INT8 and BF16 products have faster kernels. RDNA4 keeps its own.
+- Mistral 5 Nano runs on RDNA3 past 2000 prompt tokens: the MXFP8 and MXFP4 experts, the recurrence, the sparse attention, the index scores and the BF16 products have their own matrix kernels there, and decode reads MXFP8 weights as FP16 pairs. The image encoder uses the same BF16 products in place of hipBLAS.
+- ROCm: the engine waits for the driver to have released VRAM back before it allocates again. An allocation made too early had the driver move part of the expert cache away while the card still used it, and every later answer was `<unk>`.
 - RDNA3 decode: the DFlash2 drafter's small products have their own kernel, about 7 to 1.8 ms a round.
 - Reading one of two elements of a register array no longer compiles to a search through the whole array on AMD. A verify window of 8 tokens takes 36.8 ms, from 45.9 with the drafter's kernel above (Radeon 8060S).
 - On ROCm, the memory of a conversation pushed out of the cache is released when no request is waiting, instead of before the next prompt (`BASALT_LATE_PARK_FREE=0` turns it off).
