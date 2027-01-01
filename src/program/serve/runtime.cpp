@@ -8,6 +8,7 @@
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/process.hpp"
 
+#include <cstdlib>
 #include <system_error>
 
 namespace basalt::program::serve {
@@ -333,6 +334,23 @@ void Runtime::shed_if_low() {
     const uint64_t after = basalt::platform::available_memory();
     basalt::log::info("basalt serve", "RAM guard: free heap returned to the OS, %lld MiB free now (%+lld MiB)",
                       (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
+}
+
+void Runtime::defer_outgoing_park(size_t need, uint64_t floor) {
+#if defined(BASALT_ROCM)
+    static const bool on = [] { const char* e = std::getenv("BASALT_LATE_PARK_FREE"); return !e || std::atoi(e) != 0; }();
+    if (!on || !conversations) return;
+    late_park_.reset();
+    if (capture_admit(need, floor)) late_park_ = conversations->take_outgoing_slot(bs.size());   // RAM for both
+#else
+    (void) need; (void) floor;
+#endif
+}
+
+void Runtime::free_late_park() {
+    if (!late_park_) return;
+    late_park_.reset();
+    basalt::platform::release_free_heap();
 }
 
 void Runtime::release_park_heap() {

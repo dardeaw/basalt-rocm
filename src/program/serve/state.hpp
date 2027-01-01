@@ -367,6 +367,11 @@ public:
     size_t park_pool_reported_segments_ = 0;
     std::optional<uint64_t> park_shed_drop_;
     bool park_prefault_idle_ = false;
+    // The conversation the last park pushed out, freed once no request waits: the driver tears down what it mapped of a
+    // large host image when the image goes, tens of milliseconds a prompt read would wait for (ROCm builds).
+    std::optional<basalt::core::SavedConversation> late_park_;
+    void defer_outgoing_park(size_t need, uint64_t floor);
+    void free_late_park();
     bool park_pool_active() const;
     bool check_park_pool_ram();
     void set_park_prefault_target(int64_t positions, bool exact, int slot = 0);

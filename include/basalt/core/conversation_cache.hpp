@@ -694,6 +694,13 @@ public:
         return true;
     }
 
+    /// The idle slots' conversation that a put_slot(..., keep) would evict by count, out of the cache: for a caller that frees
+    /// it later than the park.  None with a budget, a spill or room left.
+    std::optional<SavedConversation> take_outgoing_slot(size_t keep) {
+        if (enabled() || spill_ || keep == 0 || slot_count_ < keep) return std::nullopt;
+        return take_oldest([](const SavedConversation& c) { return c.from_slot; });
+    }
+
     /// The longest parked conversation `leaves` accepts, out of the cache (an idle slot's or a budgeted one alike);
     /// none when it accepts no entry.
     template<class Fn> std::optional<SavedConversation> take_oldest(Fn leaves) {

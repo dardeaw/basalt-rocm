@@ -166,6 +166,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     }
     size_t bytes = 0;
     if (to_ram) {
+        defer_outgoing_park(est, floor);
         basalt::core::SavedConversation image;
         std::string e;
         if (capture(image, ids, imgs, {}, cvec, e) && slot_park_fits(image.bytes(), cks, merge_solo)) {

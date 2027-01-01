@@ -360,6 +360,7 @@ bool SessionRuntime::park_untiered() {
     for (const ConvCheckpoint& c : checks) est += c.bytes();
     est += park_prefault_inflight_bytes();   // cancellation can leave a segment in flight
     const uint64_t floor = untiered_park_floor();
+    defer_outgoing_park(est, floor);
     auto& pool = conversations->segment_pool();
     constexpr size_t segment = basalt::core::ConversationBuffer::segment_bytes;
     const size_t target = std::min(full_segments, est / segment);
