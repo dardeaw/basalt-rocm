@@ -807,7 +807,9 @@ __global__ void __launch_bounds__(kGdpV) gdp_scan_lanes_kernel(const float* __re
 // their coupling makes, 16 a tile, each tile solved in FP32 and taken off the ones below; S gains D^T K in one product. S stays FP32
 // between chunks. A block a head: wave w holds row tile w & 7 of X and of S (16 k's, q's or key columns) for 32 value rows.
 constexpr int kWyRows = 32, kWyK = 3 * kWyRows, kWyThreads = 512, kWyLd = kGdpK + 8;   // kWyLd: no two rows on one LDS bank
-inline bool gdp_wy_fits(int rows, const GdpShape& s) { return s.n == 3 && kGdpK == 128 && kGdpV == 64 && rows >= kWyRows; }
+// The WY kernel's matrix step is RDNA4's WMMA (wy_mm above), and gdp_scan_lanes_kernel's fmac_share / scan are RDNA4's
+// DPP instructions: both compile to nothing here, so RDNA3 takes neither.
+inline bool gdp_wy_fits(int rows, const GdpShape& s) { return ::volta::is_gfx12() && s.n == 3 && kGdpK == 128 && kGdpV == 64 && rows >= kWyRows; }
 
 typedef _Float16 WyH8 __attribute__((ext_vector_type(8)));
 typedef float WyF8 __attribute__((ext_vector_type(8)));
@@ -1166,6 +1168,9 @@ bool bf16_gemm(const uint16_t* w, int n_out, int K, const uint16_t* x, int rows,
                void* stream) {
     if (K <= 0 || K % kGemmStage != 0) return false;
     if (rows <= 0 || n_out <= 0) return true;
+    // bf16_gemm_kernel's body sits inside __gfx1200__ / __gfx1201__: a launch on RDNA3 writes nothing and the caller,
+    // told the product is done, would read the untouched output back. Say no and let it use hipBLAS.
+    if (!::volta::is_gfx12()) return false;
     const dim3 grid((unsigned) (n_out + kGemmBlock - 1) / kGemmBlock, (unsigned) (rows + kGemmBlock - 1) / kGemmBlock);
     bf16_gemm_kernel<<<grid, 256, 0, (hipStream_t) stream>>>(w, x, n_out, K, rows, y, ld_y, accumulate);
     check("bf16_gemm");
@@ -1373,24 +1378,30 @@ void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const fl
     if (rows <= 0) return;
     const hipStream_t st = (hipStream_t) stream;
 #if defined(BASALT_ROCM)
-    if (gdp_wy_fits(rows, s)) {
-        bk::launch_pdl(gdp_scan_wy_kernel, dim3((unsigned) s.heads), dim3(kWyThreads), 0, st, conv, ab, ld_ab, state, state_out, rows,
-                       s.heads, out);
+    if (::volta::is_gfx12()) {
+        if (gdp_wy_fits(rows, s)) {
+            bk::launch_pdl(gdp_scan_wy_kernel, dim3((unsigned) s.heads), dim3(kWyThreads), 0, st, conv, ab, ld_ab, state, state_out, rows,
+                           s.heads, out);
+            check("gdp_scan_prompt");
+            return;
+        }
+        const auto go = [&](auto n) {
+            bk::launch_pdl(gdp_scan_lanes_kernel<decltype(n)::value>, dim3((unsigned) s.heads), dim3(kGdpV), 0, st, conv, ab, ld_ab, state,
+                           state_out, rows, s.heads, out);
+        };
+        switch (s.n) {
+        case 1: go(std::integral_constant<int, 1>{}); break;
+        case 2: go(std::integral_constant<int, 2>{}); break;
+        case 3: go(std::integral_constant<int, 3>{}); break;
+        case 4: go(std::integral_constant<int, 4>{}); break;
+        default: throw std::runtime_error("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
+        }
         check("gdp_scan_prompt");
         return;
     }
-    const auto go = [&](auto n) {
-        bk::launch_pdl(gdp_scan_lanes_kernel<decltype(n)::value>, dim3((unsigned) s.heads), dim3(kGdpV), 0, st, conv, ab, ld_ab, state,
-                       state_out, rows, s.heads, out);
-    };
-    switch (s.n) {
-    case 1: go(std::integral_constant<int, 1>{}); break;
-    case 2: go(std::integral_constant<int, 2>{}); break;
-    case 3: go(std::integral_constant<int, 3>{}); break;
-    case 4: go(std::integral_constant<int, 4>{}); break;
-    default: throw std::runtime_error("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
-    }
-#else
+    // RDNA3: gdp_scan_prompt_kernel, the portable one the CUDA build uses. Its shared memory is 9-23 KiB (8 stages of
+    // kGdpK * (1 + n) + kScanRec + n * kScanBlkRows floats), well inside RDNA3's 64 KiB LDS.
+#endif
     const dim3 grid((unsigned) (s.heads * (kGdpV / kScanBlkRows)));
     const auto go = [&](auto kernel, int n) {
         const size_t smem = (size_t) kScanStages * (kGdpK * (1 + n) + kScanRec + n * kScanBlkRows) * sizeof(float) + 2 * kScanStages * 8;
@@ -1403,7 +1414,6 @@ void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const fl
     case 4: go(gdp_scan_prompt_kernel<4>, 4); break;
     default: throw std::runtime_error("mistral5 gdp_scan_prompt: 1 to 4 Householder steps");
     }
-#endif
     check("gdp_scan_prompt");
 }
 

@@ -1167,7 +1167,9 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
     if (rows <= 0) return;
     if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend_rows: too many heads");
 #if defined(BASALT_ROCM)
-    if (c.fmt != KvFmt::Bf16) {
+    // attend_rows_wmma_kernel's whole body sits inside __gfx1200__ / __gfx1201__: on RDNA3 the launch succeeds and
+    // writes nothing. attend_rows_kernel takes the cache format itself, so RDNA3 keeps it for the FP8 / INT8 caches.
+    if (::volta::is_gfx12() && c.fmt != KvFmt::Bf16) {
         const hipStream_t st = (hipStream_t) stream;
         if (c.fmt == KvFmt::Fp8)
             attend_rows_wmma_kernel<KvFmt::Fp8><<<(unsigned) rows, 64, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv, kv_stride(c), out);
