@@ -140,13 +140,13 @@ bool union_order_on() {
 
 // The pools' rows: NVFP4, rotated (so q and the output rotate here); FP16, used as stored; INT8 with a scale per 64 dims
 enum UnionR3Kv { UR3_NVFP4, UR3_FP16, UR3_INT8 };
-// BF: the q and q_full rows are BF16, and the epilogue fills RowQ where it is bound
+// BF: the q and q_full rows are BF16.  The epilogue fills RowQ where it is bound (RDNA4; RDNA3's caller binds none)
 template <int KV, bool BF>
 __global__ void __launch_bounds__(256, 1)
     union_attn_r3_kernel(const void* __restrict__ q, QsaAttnPools p, const UnionTile* __restrict__ tiles, int n_q,
                                int n_kv_heads, int page_shift, const void* __restrict__ qfull, uint16_t* __restrict__ o16, RowQ rq) {
 #if defined(__HIP_DEVICE_COMPILE__)
-    constexpr bool F16 = KV == UR3_FP16, I8 = KV == UR3_INT8, ROT = KV == UR3_NVFP4;
+    constexpr bool F16 = KV == UR3_FP16, I8 = KV == UR3_INT8, ROT = KV == UR3_NVFP4, RQ = BF || UR3_W == 8;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     UnionR3Smem& s = *reinterpret_cast<UnionR3Smem*>(smem_raw);
     constexpr int STRIDE = UnionR3Smem::STRIDE;
@@ -424,24 +424,24 @@ __global__ void __launch_bounds__(256, 1)
             for (int k = 0; k < 8; ++k) {
                 const int d = 32 * k + lane;
                 const __half x = __float2half_rn(reg[k] * (1.0f / (1.0f + expf(-real(qfull, row * 512 + 256 + d)))));
-                if constexpr (BF) pm = fmaxf(pm, fabsf(__half2float(x)));
+                if constexpr (RQ) pm = fmaxf(pm, fabsf(__half2float(x)));
                 o16[row * 256 + d] = __half_as_ushort(x);
             }
         }
-        if constexpr (BF) {
+        if constexpr (RQ) {
 #pragma unroll
             for (int o2 = 16; o2 > 0; o2 >>= 1) pm = fmaxf(pm, __shfl_xor_sync(0xffffffffu, pm, o2));
             if (lane == 0) s.part[w][0] = pm;
         }
         __syncthreads();
-        if constexpr (BF) {
+        if constexpr (RQ) {
             const int qi = q0 + pass * 4 + (w >> 1);
             if (rq.codes != nullptr && lane == 0 && (w & 1) == 0 && qi < n_q)
                 rq.pamax[(size_t) qi * n_kv_heads + head] = fmaxf(s.part[w][0], s.part[w + 1][0]);
             __syncthreads();
         }
     }
-    if constexpr (BF) {
+    if constexpr (RQ) {
         if (rq.codes == nullptr || !rowq_last(rq, q0, n_kv_heads)) return;
         if (q0 + w < n_q) rowq_emit(rq, o16, q0 + w, n_kv_heads, lane, 32);
     }

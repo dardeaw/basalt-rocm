@@ -39,6 +39,14 @@ All notable ROCm/HIP (`gfx1200`/`gfx1201`) port milestones, performance optimiza
 | 16K | 1187 | 7340 |
 | 32K | 1161 | 7369 |
 
+- RDNA4 prefill with FP16 KV uses it as well, nearly 3 times faster at 32K (the same card and command with `--kv fp16`):
+
+| prompt | before | now |
+|---|---:|---:|
+| 4K | 3030 | 5996 |
+| 16K | 2636 | 7166 |
+| 32K | 2448 | 7197 |
+
 - INT8 dot products use the hardware instruction on RDNA3 and RDNA4. 35B decode on RDNA4: prose 130 to 133 tok/s, code 131 to 136, six runs each (RX 9070 16 GiB, ROCm 7.2.4, `basalt serve --kv int8 --ple-io ram --max-context 65536`); prefill and Mistral 5 are unchanged.
 - The console and `/metrics` show GPU readings on AMD cards.
 - Tried and left off on RDNA4: the fused decode attention, about 14% slower decode on the 35B (RX 9070 16 GiB, ROCm 7.2.4, `basalt serve --kv int8 --ple-io ram --max-context 65536`).
