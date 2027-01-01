@@ -16,6 +16,11 @@
 #include <cstdint>
 #include <type_traits>
 
+// RDNA3 has the same byte permute, signed dot product and lane exchange; only the E4M3 conversion is RDNA4's own.
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(BASALT_GFX12) || defined(BASALT_GFX11))
+#define BASALT_G12_OPS 1
+#endif
+
 namespace basalt::kernels {
 namespace {
 
@@ -25,7 +30,7 @@ __device__ __forceinline__ G12U4 g12_load16(const void* p) { return *(const __at
 
 // The sum over the 8 lanes of a lane's group.
 __device__ __forceinline__ float g12_sum8(float x) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(BASALT_G12_OPS)
     const auto swap = [](float v, auto m) {
         return __uint_as_float((uint32_t) __builtin_amdgcn_update_dpp((int) __float_as_uint(v), (int) __float_as_uint(v),
                                                                       0x160 + decltype(m)::value, 0xf, 0xf, true));
@@ -53,7 +58,7 @@ __device__ __forceinline__ void g12_e4m3x4(uint32_t w, float* v) {
 // Four E2M1 codes (the bytes' low nibbles) as int8 at twice their value: 0 1 2 3 4 6 8 12, and their negatives.
 __device__ __forceinline__ uint32_t g12_e2m1x2(uint32_t x) {
     const uint32_t i = x & 0x07070707u, n = x >> 3 & 0x01010101u, neg = (n << 8) - n;
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(BASALT_G12_OPS)
     const uint32_t p = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, i), m = __builtin_amdgcn_perm(0xF4F8FAFCu, 0xFDFEFF00u, i);
 #else
     uint32_t p = 0, m = 0;
@@ -66,11 +71,66 @@ __device__ __forceinline__ uint32_t g12_e2m1x2(uint32_t x) {
 }
 
 __device__ __forceinline__ int g12_dot4(uint32_t a, uint32_t b, int c) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(BASALT_G12_OPS)
     return (int) __builtin_amdgcn_sudot4(true, a, true, b, (uint32_t) c, false);
 #else
     for (int s = 0; s < 32; s += 8) c += (int) (int8_t) (a >> s) * (int) (int8_t) (b >> s);
     return c;
+#endif
+}
+
+// A lane's 16 activations, prepared once for all its rows, and the dot with 16 E4M3 codes times the activation scale.
+struct G12X {
+#if defined(BASALT_G12_OPS) && defined(BASALT_GFX11)
+    _Float16 x[16];
+#else
+    float x[16];
+#endif
+};
+__device__ __forceinline__ void g12_prepare(const G12U4& xi, float d, G12X& r) {
+#if defined(BASALT_G12_OPS) && defined(BASALT_GFX11)
+    typedef _Float16 H2 __attribute__((ext_vector_type(2)));
+    (void) d;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {   // the code + 128 as the low mantissa bits of 1024, less 1152: exact
+        const uint32_t w = xi[i >> 1] ^ 0x80808080u;
+        const H2 h = __builtin_bit_cast(H2, (uint32_t) __builtin_amdgcn_perm(0x64646464u, w, i & 1 ? 0x04030402u : 0x04010400u)) -
+                     (_Float16) 1152.0f;
+        r.x[2 * i] = h[0], r.x[2 * i + 1] = h[1];
+    }
+#else
+#pragma unroll
+    for (int i = 0; i < 16; ++i) r.x[i] = (float) (int8_t) (xi[i >> 2] >> (8 * (i & 3))) * d;
+#endif
+}
+__device__ __forceinline__ float g12_dot16(const G12U4& w, const G12X& x, float d) {
+#if defined(BASALT_G12_OPS) && defined(BASALT_GFX11)
+    typedef _Float16 H2 __attribute__((ext_vector_type(2)));
+    typedef short S2 __attribute__((ext_vector_type(2)));
+    float t = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {   // the codes as FP16 x 2^-8, exact: the exponent and mantissa one bit down, the sign in place
+        const uint32_t v = w[i >> 1];
+        const S2 b = __builtin_bit_cast(S2, (uint32_t) __builtin_amdgcn_perm(v, v, i & 1 ? 0x030C020Cu : 0x010C000Cu)) >> (short) 1;
+        const H2 c = __builtin_bit_cast(H2, __builtin_bit_cast(uint32_t, b) & 0xBF80BF80u);
+#if G12_DOT2
+        const H2 y = {x.x[2 * i], x.x[2 * i + 1]};
+        t = __builtin_amdgcn_fdot2(c, y, t, false);
+#else
+        t = i == 0 ? (float) c[0] * (float) x.x[0] : fmaf((float) c[0], (float) x.x[2 * i], t);
+        t = fmaf((float) c[1], (float) x.x[2 * i + 1], t);
+#endif
+    }
+    return t * (d * 256.0f);
+#else
+    (void) d;
+    float v[16];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) g12_e4m3x4(w[i], v + 4 * i);
+    float t = v[0] * x.x[0];
+#pragma unroll
+    for (int i = 1; i < 16; ++i) t = fmaf(v[i], x.x[i], t);
+    return t;
 #endif
 }
 
@@ -109,26 +169,18 @@ __global__ void __launch_bounds__(32) g12_mxfp8_mmvq_kernel(const uint8_t* __res
         }
     };
     const auto add = [&](const Read& k) {
-        float x[NC][16];
+        G12X x[NC];
+        float d[NC];
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            const float d = __half2float(__ushort_as_half((uint16_t) k.d[c]));
-#pragma unroll
-            for (int i = 0; i < 16; ++i) x[c][i] = (float) (int8_t) (k.xi[c][i >> 2] >> (8 * (i & 3))) * d;
+            d[c] = __half2float(__ushort_as_half((uint16_t) k.d[c]));
+            g12_prepare(k.xi[c], d[c], x[c]);
         }
 #pragma unroll
         for (int j = 0; j < J; ++j) {
-            float v[16];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) g12_e4m3x4(k.w[j][i], v + 4 * i);
             const float s = g12_scale(k.sw[j]);
 #pragma unroll
-            for (int c = 0; c < NC; ++c) {
-                float t = v[0] * x[c][0];
-#pragma unroll
-                for (int i = 1; i < 16; ++i) t = fmaf(v[i], x[c][i], t);
-                acc[j][c] = fmaf(s, t, acc[j][c]);
-            }
+            for (int c = 0; c < NC; ++c) acc[j][c] = fmaf(s, g12_dot16(k.w[j], x[c], d[c]), acc[j][c]);
         }
     };
     if constexpr (AHEAD) {
@@ -182,19 +234,13 @@ __global__ void __launch_bounds__(32) g12_mxfp8_mmvq_rows_kernel(const uint8_t* 
         const uint32_t* xp = x0 + 9 * (4 * b + (q >> 1));
         const G12U4 xi = g12_load16(xp + 1 + 4 * (q & 1));
         const float d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(xp)));
+        G12X x;
+        g12_prepare(xi, d, x);
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             const uint8_t* p = w[j] + (size_t) b * 132;
             const G12U4 c = g12_load16(p + 4 + 16 * q);
-            float v[16], t = 0.0f;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) g12_e4m3x4(c[i], v + 4 * i);
-#pragma unroll
-            for (int i = 0; i < 16; ++i) {
-                const float x = (float) (int8_t) (xi[i >> 2] >> (8 * (i & 3))) * d;
-                t = i == 0 ? v[0] * x : fmaf(v[i], x, t);
-            }
-            acc[j] = fmaf(g12_scale(p[q >> 1]), t, acc[j]);
+            acc[j] = fmaf(g12_scale(p[q >> 1]), g12_dot16(c, x, d), acc[j]);
         }
     }
 #pragma unroll
