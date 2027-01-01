@@ -2,6 +2,7 @@
 // src/models/mistral5/session_prompt.cpp - a Mistral 5 session's prompt: its chunks, a picture's encoding and its rows.
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "models/mistral5/experts.hpp"
@@ -148,7 +149,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     if (m_.experts()) m_.experts()->hold_copies();
     const uint64_t room = enc.region_bytes();
     size_t free_b = 0, total_b = 0;
-    hipMemGetInfo(&free_b, &total_b);
+    core::gpu_mem_info(&free_b, &total_b);
     const bool lend = tier && free_b < tier->free_floor() + room;
     if (lend) {
         if (hipStreamSynchronize(stream_) != hipSuccess || !m_.experts()->prompt_begin(stream_, err) ||
@@ -159,8 +160,10 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
                                               " MiB)"};
     }
+    const core::VramRelease released;
     const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err);
     if (lend) {
+        released.wait(0);   // the encoder's buffers, before the tier takes the room back
         std::string rerr;
         if (!tier->reclaim(rerr, true)) return {model::Status::Error, "mistral5: " + rerr};
         tier->grow();

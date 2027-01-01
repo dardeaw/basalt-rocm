@@ -12,8 +12,10 @@
 #include <hip/hip_runtime_api.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <thread>
 
 namespace basalt::core {
 
@@ -48,6 +50,51 @@ inline bool nvml_device_memory(size_t& free_bytes, size_t& total_bytes) {
     free_bytes = (size_t) m[1];
     return true;
 }
+
+/// The current ROCm device's VRAM as the system's driver counts it: every process's, and what was given back but is not free
+/// yet. False elsewhere. ROCm's own reading knows neither.
+inline bool kernel_device_memory(size_t& free_bytes, size_t& total_bytes) {
+#if defined(BASALT_ROCM)
+    int d = 0;
+    char bus[32] = {};
+    if (hipGetDevice(&d) != hipSuccess || hipDeviceGetPCIBusId(bus, (int) sizeof bus, d) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    uint64_t f = 0, t = 0;
+    if (!basalt::platform::driver_vram(bus, f, t)) return false;
+    free_bytes = (size_t) f, total_bytes = (size_t) t;
+    return true;
+#else
+    (void) free_bytes, (void) total_bytes;
+    return false;
+#endif
+}
+
+/// Made before a large release of VRAM; `wait(bytes)` after it returns once the driver has those bytes back (0: once the card
+/// is as free as it was), or after two seconds.
+///
+/// amdgpu wipes released VRAM before it is free. An allocation made meanwhile finds the card full, and the driver then moves
+/// the least recently used buffer out of VRAM: the expert arena's first segment. The engine's queues are not stopped for a
+/// buffer mapped through the virtual memory API, so the card goes on reading and writing its old place, which now belongs
+/// to the new allocation: wrong weights, NaN logits and no error.
+class VramRelease {
+public:
+    VramRelease() { ok_ = !current_device_integrated() && kernel_device_memory(free_, total_); }   // an integrated GPU's is the host's RAM
+    void wait(uint64_t bytes) const {
+        constexpr uint64_t kSlack = 64ull << 20;   // other programs' use moves too
+        if (!ok_) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        size_t f = 0, t = 0;
+        while (kernel_device_memory(f, t) && f + kSlack < free_ + bytes &&
+               std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2))
+            std::this_thread::sleep_for(std::chrono::microseconds(500));
+    }
+
+private:
+    bool ok_ = false;
+    size_t free_ = 0, total_ = 0;
+};
 
 /// An integrated GPU's free memory: the RAM this process can get (`host_available`, platform::available_memory), at
 /// most the total; the runtime's own reading where the host gives none (0).
@@ -84,6 +131,7 @@ inline hipError_t gpu_mem_info(size_t* free_bytes, size_t* total_bytes) {
                 *free_bytes = std::min({*free_bytes, nvml_free, *total_bytes});
             }
         }
+        if (size_t kf = 0, kt = 0; kernel_device_memory(kf, kt)) *free_bytes = std::min(*free_bytes, kf);
         return e;
     }
     size_t own_free = 0, own_total = 0;
