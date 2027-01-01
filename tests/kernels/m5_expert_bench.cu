@@ -7,7 +7,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -17,7 +17,7 @@
 
 namespace K = basalt::kernels;
 
-#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::printf("%s: %s\n", #x, cudaGetErrorString(e_)); return 1; } } while (0)
+#define CK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { std::printf("%s: %s\n", #x, hipGetErrorString(e_)); return 1; } } while (0)
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -35,8 +35,8 @@ int main(int argc, char** argv) {
     for (auto& b : blobs) {
         for (size_t i = 0; i < h.size(); ++i) h[i] = (uint8_t) rng();
         for (size_t i = 0; i < h.size(); i += 17) h[i] = (uint8_t) (124 + rng() % 5);
-        CK(cudaMalloc(&b, L.bytes));
-        CK(cudaMemcpy(b, h.data(), L.bytes, cudaMemcpyHostToDevice));
+        CK(hipMalloc(&b, L.bytes));
+        CK(hipMemcpy(b, h.data(), L.bytes, hipMemcpyHostToDevice));
     }
     // each layer's table: expert e of the first nexp at blob (l, e), the rest off the card
     std::vector<unsigned long long> tab((size_t) NL * NE, 0);
@@ -49,25 +49,25 @@ int main(int argc, char** argv) {
     int32_t *d_ids, *start, *ng, *dst, *tok;
     float *x, *out;
     void *xq, *scr;
-    CK(cudaMalloc(&d_tab, tab.size() * 8));
-    CK(cudaMemcpy(d_tab, tab.data(), tab.size() * 8, cudaMemcpyHostToDevice));
-    CK(cudaMalloc(&d_ids, ids.size() * 4));
-    CK(cudaMemcpy(d_ids, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
-    CK(cudaMalloc(&ptr, (size_t) NL * pairs * 8));
-    CK(cudaMalloc(&start, (size_t) NL * (pairs + 2) * 4));
-    CK(cudaMalloc(&ng, (size_t) NL * 4));
-    CK(cudaMalloc(&dst, (size_t) NL * pairs * 4));
-    CK(cudaMalloc(&tok, (size_t) NL * pairs * 4));
+    CK(hipMalloc(&d_tab, tab.size() * 8));
+    CK(hipMemcpy(d_tab, tab.data(), tab.size() * 8, hipMemcpyHostToDevice));
+    CK(hipMalloc(&d_ids, ids.size() * 4));
+    CK(hipMemcpy(d_ids, ids.data(), ids.size() * 4, hipMemcpyHostToDevice));
+    CK(hipMalloc(&ptr, (size_t) NL * pairs * 8));
+    CK(hipMalloc(&start, (size_t) NL * (pairs + 2) * 4));
+    CK(hipMalloc(&ng, (size_t) NL * 4));
+    CK(hipMalloc(&dst, (size_t) NL * pairs * 4));
+    CK(hipMalloc(&tok, (size_t) NL * pairs * 4));
     std::vector<float> hx((size_t) rows * LT);
     std::normal_distribution<float> nd(0.f, 1.f);
     for (auto& v : hx) v = nd(rng);
-    CK(cudaMalloc(&x, hx.size() * 4));
-    CK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
-    CK(cudaMalloc(&xq, (size_t) rows * LT * 2));
-    CK(cudaMalloc(&out, (size_t) NL * pairs * LT * 4));
-    CK(cudaMalloc(&scr, K::native_expert_scratch_bytes(L, pairs)));
-    cudaStream_t s;
-    CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    CK(hipMalloc(&x, hx.size() * 4));
+    CK(hipMemcpy(x, hx.data(), hx.size() * 4, hipMemcpyHostToDevice));
+    CK(hipMalloc(&xq, (size_t) rows * LT * 2));
+    CK(hipMalloc(&out, (size_t) NL * pairs * LT * 4));
+    CK(hipMalloc(&scr, K::native_expert_scratch_bytes(L, pairs)));
+    hipStream_t s;
+    CK(hipStreamCreateWithFlags(&s, hipStreamNonBlocking));
     auto pass = [&]() {
         K::native_quantize_q8_1(x, xq, LT, rows, s);
         for (int l = 0; l < NL; ++l) {
@@ -78,25 +78,25 @@ int main(int argc, char** argv) {
                                      out + (size_t) l * pairs * LT, s);
         }
     };
-    cudaGraph_t g;
-    cudaGraphExec_t ge;
-    CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+    hipGraph_t g;
+    hipGraphExec_t ge;
+    CK(hipStreamBeginCapture(s, hipStreamCaptureModeThreadLocal));
     pass();
-    CK(cudaStreamEndCapture(s, &g));
-    CK(cudaGraphInstantiate(&ge, g, 0));
-    CK(cudaGraphLaunch(ge, s));
-    CK(cudaStreamSynchronize(s));
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
-    cudaEventRecord(e0, s);
-    for (int i = 0; i < iters; ++i) cudaGraphLaunch(ge, s);
-    cudaEventRecord(e1, s);
-    CK(cudaStreamSynchronize(s));
+    CK(hipStreamEndCapture(s, &g));
+    CK(hipGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+    CK(hipGraphLaunch(ge, s));
+    CK(hipStreamSynchronize(s));
+    hipEvent_t e0, e1;
+    hipEventCreate(&e0);
+    hipEventCreate(&e1);
+    hipEventRecord(e0, s);
+    for (int i = 0; i < iters; ++i) hipGraphLaunch(ge, s);
+    hipEventRecord(e1, s);
+    CK(hipStreamSynchronize(s));
     float ms = 0;
-    cudaEventElapsedTime(&ms, e0, e1);
+    hipEventElapsedTime(&ms, e0, e1);
     std::vector<uint32_t> ho((size_t) NL * pairs * LT);
-    CK(cudaMemcpy(ho.data(), out, ho.size() * 4, cudaMemcpyDeviceToHost));
+    CK(hipMemcpy(ho.data(), out, ho.size() * 4, hipMemcpyDeviceToHost));
     uint64_t hash = 1469598103934665603ull;
     for (uint32_t v : ho) hash = (hash ^ v) * 1099511628211ull;
     const double us = 1000.0 * ms / iters / NL, mb = (double) nexp * L.bytes / 1e6;

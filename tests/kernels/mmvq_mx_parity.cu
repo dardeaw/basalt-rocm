@@ -13,8 +13,8 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
-#include <cuda_fp16.h>
-#include <cuda_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cmath>
@@ -38,9 +38,9 @@ using basalt::kernels::native_quantize_q8_1;
 
 int failures = 0;
 
-void ck(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "mmvq_mx_parity: CUDA error (%s): %s\n", what, cudaGetErrorString(e));
+void ck(hipError_t e, const char* what) {
+    if (e != hipSuccess) {
+        std::fprintf(stderr, "mmvq_mx_parity: CUDA error (%s): %s\n", what, hipGetErrorString(e));
         std::exit(1);
     }
 }
@@ -73,14 +73,14 @@ double half_lo(const uint8_t* p) {
 template <class T>
 T* dev(const std::vector<T>& h) {
     T* d = nullptr;
-    ck(cudaMalloc(&d, std::max<size_t>(h.size(), 1) * sizeof(T)), "malloc");
-    if (!h.empty()) ck(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");
+    ck(hipMalloc(&d, std::max<size_t>(h.size(), 1) * sizeof(T)), "malloc");
+    if (!h.empty()) ck(hipMemcpy(d, h.data(), h.size() * sizeof(T), hipMemcpyHostToDevice), "upload");
     return d;
 }
 template <class T>
 std::vector<T> host(const T* d, size_t n) {
     std::vector<T> h(n);
-    ck(cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost), "download");
+    ck(hipMemcpy(h.data(), d, n * sizeof(T), hipMemcpyDeviceToHost), "download");
     return h;
 }
 
@@ -136,29 +136,29 @@ __global__ void sweep_kernel(const uint4* p, size_t n, unsigned* sink) {
 // The time of one call with L2 cold (a 256 MiB buffer read before it: clean lines, none of the call's), the median of
 // `reps`.
 template <class F>
-double cold_us(F&& call, cudaStream_t s, int reps = 15) {
+double cold_us(F&& call, hipStream_t s, int reps = 15) {
     static void* flush = nullptr;
     const size_t fb = (size_t) 256 << 20;
     if (!flush) {
-        ck(cudaMalloc(&flush, fb + 16), "malloc flush");
-        ck(cudaMemset(flush, 1, fb + 16), "flush fill");
+        ck(hipMalloc(&flush, fb + 16), "malloc flush");
+        ck(hipMemset(flush, 1, fb + 16), "flush fill");
     }
-    cudaEvent_t a, b;
-    cudaEventCreate(&a);
-    cudaEventCreate(&b);
+    hipEvent_t a, b;
+    hipEventCreate(&a);
+    hipEventCreate(&b);
     std::vector<double> t;
     for (int i = 0; i < reps + 2; ++i) {
         sweep_kernel<<<1024, 256, 0, s>>>((const uint4*) flush, fb / 16, (unsigned*) ((char*) flush + fb));
-        cudaEventRecord(a, s);
+        hipEventRecord(a, s);
         call();
-        cudaEventRecord(b, s);
-        ck(cudaEventSynchronize(b), "bench");
+        hipEventRecord(b, s);
+        ck(hipEventSynchronize(b), "bench");
         float ms = 0.0f;
-        cudaEventElapsedTime(&ms, a, b);
+        hipEventElapsedTime(&ms, a, b);
         if (i >= 2) t.push_back(1e3 * ms);
     }
-    cudaEventDestroy(a);
-    cudaEventDestroy(b);
+    hipEventDestroy(a);
+    hipEventDestroy(b);
     std::sort(t.begin(), t.end());
     return t[t.size() / 2];
 }
@@ -174,14 +174,14 @@ void native_case(const Matrix& m, int max_cols, bool bench) {
     float* d_x = dev(x);
     const size_t qrow = basalt::kernels::native_q8_1_bytes(n_in, 1);
     void* d_q = nullptr;
-    ck(cudaMalloc(&d_q, qrow * max_cols), "malloc q");
+    ck(hipMalloc(&d_q, qrow * max_cols), "malloc q");
     float *d_y = nullptr, *d_y1 = nullptr;
-    ck(cudaMalloc(&d_y, sizeof(float) * (size_t) n_out * max_cols), "malloc y");
-    ck(cudaMalloc(&d_y1, sizeof(float) * (size_t) n_out), "malloc y1");
-    cudaStream_t s;
-    ck(cudaStreamCreate(&s), "stream");
+    ck(hipMalloc(&d_y, sizeof(float) * (size_t) n_out * max_cols), "malloc y");
+    ck(hipMalloc(&d_y1, sizeof(float) * (size_t) n_out), "malloc y1");
+    hipStream_t s;
+    ck(hipStreamCreate(&s), "stream");
     native_quantize_q8_1(d_x, d_q, n_in, max_cols, s);
-    ck(cudaStreamSynchronize(s), "quantize");
+    ck(hipStreamSynchronize(s), "quantize");
     const std::vector<uint8_t> q = host((const uint8_t*) d_q, qrow * max_cols);
     // the activations' exact values
     std::vector<double> xv((size_t) max_cols * n_in);
@@ -227,8 +227,8 @@ void native_case(const Matrix& m, int max_cols, bool bench) {
     if (m.type == 30) {
         // 8-byte-aligned (non-16-byte-aligned) pointer fallback must match 16-byte-aligned path bit for bit
         uint8_t* d_w8 = nullptr;
-        ck(cudaMalloc(&d_w8, m.bytes.size() + 8), "malloc w8");
-        ck(cudaMemcpy(d_w8 + 8, m.bytes.data(), m.bytes.size(), cudaMemcpyHostToDevice), "upload w8");
+        ck(hipMalloc(&d_w8, m.bytes.size() + 8), "malloc w8");
+        ck(hipMemcpy(d_w8 + 8, m.bytes.data(), m.bytes.size(), hipMemcpyHostToDevice), "upload w8");
         bool align_same = true;
         for (int T : {1, 6, 9, 16, 33}) {
             if (T > max_cols) continue;
@@ -237,7 +237,7 @@ void native_case(const Matrix& m, int max_cols, bool bench) {
             for (int c = 0; c < T && align_same; ++c)
                 align_same = std::memcmp(y.data() + (size_t) c * n_out, single[c].data(), 4 * n_out) == 0;
         }
-        cudaFree(d_w8);
+        hipFree(d_w8);
         std::snprintf(what, sizeof what, "BF16 [%d x %d]: 8-byte-aligned weights bitwise equal to 16-byte-aligned", n_out,
                       n_in);
         check(align_same, what);
@@ -250,12 +250,12 @@ void native_case(const Matrix& m, int max_cols, bool bench) {
                         us, (double) m.bytes.size() / (us * 1e3));
         }
     }
-    cudaFree(d_w);
-    cudaFree(d_x);
-    cudaFree(d_q);
-    cudaFree(d_y);
-    cudaFree(d_y1);
-    cudaStreamDestroy(s);
+    hipFree(d_w);
+    hipFree(d_x);
+    hipFree(d_q);
+    hipFree(d_y);
+    hipFree(d_y1);
+    hipStreamDestroy(s);
 }
 
 void pair_case(int n_out, int n_in, int max_cols, bool bench) {
@@ -270,15 +270,15 @@ void pair_case(int n_out, int n_in, int max_cols, bool bench) {
     float* d_x = dev(x);
     const size_t qrow = basalt::kernels::native_q8_1_bytes(n_in, 1);
     void* d_q = nullptr;
-    ck(cudaMalloc(&d_q, qrow * max_cols), "malloc q");
+    ck(hipMalloc(&d_q, qrow * max_cols), "malloc q");
     float *d_y0 = nullptr, *d_y1 = nullptr, *d_r0 = nullptr, *d_r1 = nullptr;
     const size_t ybytes = sizeof(float) * (size_t) n_out * max_cols;
-    ck(cudaMalloc(&d_y0, ybytes), "malloc y0");
-    ck(cudaMalloc(&d_y1, ybytes), "malloc y1");
-    ck(cudaMalloc(&d_r0, ybytes), "malloc r0");
-    ck(cudaMalloc(&d_r1, ybytes), "malloc r1");
-    cudaStream_t s;
-    ck(cudaStreamCreate(&s), "stream");
+    ck(hipMalloc(&d_y0, ybytes), "malloc y0");
+    ck(hipMalloc(&d_y1, ybytes), "malloc y1");
+    ck(hipMalloc(&d_r0, ybytes), "malloc r0");
+    ck(hipMalloc(&d_r1, ybytes), "malloc r1");
+    hipStream_t s;
+    ck(hipStreamCreate(&s), "stream");
     native_quantize_q8_1(d_x, d_q, n_in, max_cols, s);
     bool same = true;
     for (int T : {1, 2, 6, 8, 9, 16, 17, 32, 40}) {
@@ -310,15 +310,15 @@ void pair_case(int n_out, int n_in, int max_cols, bool bench) {
                         us_sep / us_pair);
         }
     }
-    cudaFree(d_w0);
-    cudaFree(d_w1);
-    cudaFree(d_x);
-    cudaFree(d_q);
-    cudaFree(d_y0);
-    cudaFree(d_y1);
-    cudaFree(d_r0);
-    cudaFree(d_r1);
-    cudaStreamDestroy(s);
+    hipFree(d_w0);
+    hipFree(d_w1);
+    hipFree(d_x);
+    hipFree(d_q);
+    hipFree(d_y0);
+    hipFree(d_y1);
+    hipFree(d_r0);
+    hipFree(d_r1);
+    hipStreamDestroy(s);
 }
 
 void grouped_case(int n_groups, int n_out, int n_in, int max_cols, bool bench) {
@@ -334,14 +334,14 @@ void grouped_case(int n_groups, int n_out, int n_in, int max_cols, bool bench) {
     const size_t qgrp = basalt::kernels::native_q8_1_bytes(n_in, 1);
     const size_t wgrp = m.bytes.size() / (size_t) n_groups;
     void* d_q = nullptr;
-    ck(cudaMalloc(&d_q, qgrp * (size_t) n_groups * max_cols), "malloc q");
+    ck(hipMalloc(&d_q, qgrp * (size_t) n_groups * max_cols), "malloc q");
     float *d_y = nullptr, *d_y1 = nullptr;
-    ck(cudaMalloc(&d_y, sizeof(float) * (size_t) total_out * max_cols), "malloc y");
-    ck(cudaMalloc(&d_y1, sizeof(float) * (size_t) n_out), "malloc y1");
-    cudaStream_t s;
-    ck(cudaStreamCreate(&s), "stream");
+    ck(hipMalloc(&d_y, sizeof(float) * (size_t) total_out * max_cols), "malloc y");
+    ck(hipMalloc(&d_y1, sizeof(float) * (size_t) n_out), "malloc y1");
+    hipStream_t s;
+    ck(hipStreamCreate(&s), "stream");
     native_quantize_q8_1(d_x, d_q, total_in, max_cols, s);
-    ck(cudaStreamSynchronize(s), "quantize");
+    ck(hipStreamSynchronize(s), "quantize");
     const std::vector<uint8_t> q = host((const uint8_t*) d_q, qgrp * (size_t) n_groups * max_cols);
     std::vector<double> xv((size_t) max_cols * total_in);
     for (int c = 0; c < max_cols; ++c)
@@ -422,12 +422,12 @@ void grouped_case(int n_groups, int n_out, int n_in, int max_cols, bool bench) {
                         us_s, (double) m.bytes.size() / (us_s * 1e3), us_s / us_g);
         }
     }
-    cudaFree(d_w);
-    cudaFree(d_x);
-    cudaFree(d_q);
-    cudaFree(d_y);
-    cudaFree(d_y1);
-    cudaStreamDestroy(s);
+    hipFree(d_w);
+    hipFree(d_x);
+    hipFree(d_q);
+    hipFree(d_y);
+    hipFree(d_y1);
+    hipStreamDestroy(s);
 }
 
 // --------------------------------------------------------------------------- prefill::mmq 46
@@ -446,18 +446,18 @@ void mmq_case(int rows, int cols, int T, bool bench) {
     int32_t *d_ident = dev(ident), *d_rev = dev(rev), *d_bounds = dev(bounds);
     const size_t qb = mmq::q8_bytes(T, cols);
     void *d_q = nullptr, *d_q2 = nullptr;
-    ck(cudaMalloc(&d_q, qb), "malloc q");
-    ck(cudaMalloc(&d_q2, qb), "malloc q2");
+    ck(hipMalloc(&d_q, qb), "malloc q");
+    ck(hipMalloc(&d_q2, qb), "malloc q2");
     float* d_y = nullptr;
-    ck(cudaMalloc(&d_y, sizeof(float) * (size_t) T * rows), "malloc y");
-    cudaStream_t s;
-    ck(cudaStreamCreate(&s), "stream");
+    ck(hipMalloc(&d_y, sizeof(float) * (size_t) T * rows), "malloc y");
+    hipStream_t s;
+    ck(hipStreamCreate(&s), "stream");
     char what[160];
     check(mmq::supported(46) && mmq::fits(46, rows) && qb >= basalt::prefill::mxfp8::act_bytes(T, cols),
           "mmq: MXFP8 supported, fits, q8 buffers hold its planes");
     mmq::quantize(d_x, nullptr, d_q, 46, cols, cols, T, s);
     mmq::quantize(d_x, d_rev, d_q2, 46, cols, cols, T, s);
-    ck(cudaStreamSynchronize(s), "quantize");
+    ck(hipStreamSynchronize(s), "quantize");
     const std::vector<uint8_t> act = host((const uint8_t*) d_q, basalt::prefill::mxfp8::act_bytes(T, cols));
     const std::vector<uint8_t> act2 = host((const uint8_t*) d_q2, basalt::prefill::mxfp8::act_bytes(T, cols));
     const uint8_t* sc = act.data() + scale_off(T, cols);
@@ -483,7 +483,7 @@ void mmq_case(int rows, int cols, int T, bool bench) {
     p.dst = d_y;
     p.ld_dst = rows;
     ctx.run(p, s);
-    ck(cudaStreamSynchronize(s), "run");
+    ck(hipStreamSynchronize(s), "run");
     const std::vector<float> y = host(d_y, (size_t) T * rows);
     double worst = 0.0;
     for (int t = 0; t < T; t += std::max(1, T / 37))
@@ -509,7 +509,7 @@ void mmq_case(int rows, int cols, int T, bool bench) {
     float* d_gu = dev(gu);
     const float limit = 10.0f;
     mmq::swiglu_clamped_quantize(d_gu, nullptr, d_q, 46, T, cols, limit, s);
-    ck(cudaStreamSynchronize(s), "swiglu");
+    ck(hipStreamSynchronize(s), "swiglu");
     const std::vector<uint8_t> hs = host((const uint8_t*) d_q, basalt::prefill::mxfp8::act_bytes(T, cols));
     double hw = 0.0;
     for (int t = 0; t < T; ++t)
@@ -529,16 +529,16 @@ void mmq_case(int rows, int cols, int T, bool bench) {
         std::printf("  bench mmq MXFP8 [%6d x %5d] x %5d rows  %8.1f us  %6.1f TFLOPS\n", rows, cols, T, sec * 1e6,
                     2.0 * T * rows * cols / sec / 1e12);
     }
-    cudaFree(d_gu);
-    cudaFree(d_w);
-    cudaFree(d_x);
-    cudaFree(d_ident);
-    cudaFree(d_rev);
-    cudaFree(d_bounds);
-    cudaFree(d_q);
-    cudaFree(d_q2);
-    cudaFree(d_y);
-    cudaStreamDestroy(s);
+    hipFree(d_gu);
+    hipFree(d_w);
+    hipFree(d_x);
+    hipFree(d_ident);
+    hipFree(d_rev);
+    hipFree(d_bounds);
+    hipFree(d_q);
+    hipFree(d_q2);
+    hipFree(d_y);
+    hipStreamDestroy(s);
 }
 
 void capture_case() {
@@ -553,32 +553,32 @@ void capture_case() {
     float* d_x = dev(x);
     const size_t qrow = basalt::kernels::native_q8_1_bytes(n_in, 1);
     void* d_q = nullptr;
-    ck(cudaMalloc(&d_q, qrow * T), "malloc q");
+    ck(hipMalloc(&d_q, qrow * T), "malloc q");
     const size_t n = (size_t) n_out * T;
     const size_t ybytes = sizeof(float) * n;
     float *d_r0 = nullptr, *d_r1 = nullptr, *d_y0 = nullptr, *d_p0 = nullptr, *d_p1 = nullptr;
-    ck(cudaMalloc(&d_r0, ybytes), "malloc r0");
-    ck(cudaMalloc(&d_r1, ybytes), "malloc r1");
-    ck(cudaMalloc(&d_y0, ybytes), "malloc y0");
-    ck(cudaMalloc(&d_p0, ybytes), "malloc p0");
-    ck(cudaMalloc(&d_p1, ybytes), "malloc p1");
-    cudaStream_t st = nullptr, br = nullptr;
-    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
-    ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "stream st");
-    ck(cudaStreamCreateWithFlags(&br, cudaStreamNonBlocking), "stream br");
-    ck(cudaEventCreateWithFlags(&ev0, cudaEventDisableTiming), "event ev0");
-    ck(cudaEventCreateWithFlags(&ev1, cudaEventDisableTiming), "event ev1");
+    ck(hipMalloc(&d_r0, ybytes), "malloc r0");
+    ck(hipMalloc(&d_r1, ybytes), "malloc r1");
+    ck(hipMalloc(&d_y0, ybytes), "malloc y0");
+    ck(hipMalloc(&d_p0, ybytes), "malloc p0");
+    ck(hipMalloc(&d_p1, ybytes), "malloc p1");
+    hipStream_t st = nullptr, br = nullptr;
+    hipEvent_t ev0 = nullptr, ev1 = nullptr;
+    ck(hipStreamCreateWithFlags(&st, hipStreamNonBlocking), "stream st");
+    ck(hipStreamCreateWithFlags(&br, hipStreamNonBlocking), "stream br");
+    ck(hipEventCreateWithFlags(&ev0, hipEventDisableTiming), "event ev0");
+    ck(hipEventCreateWithFlags(&ev1, hipEventDisableTiming), "event ev1");
 
     native_quantize_q8_1(d_x, d_q, n_in, T, st);
-    ck(cudaStreamSynchronize(st), "quantize");
+    ck(hipStreamSynchronize(st), "quantize");
 
     const struct {
-        cudaStreamCaptureMode mode;
+        hipStreamCaptureMode mode;
         const char* name;
     } modes[] = {
-        {cudaStreamCaptureModeGlobal, "Global"},
-        {cudaStreamCaptureModeThreadLocal, "ThreadLocal"},
-        {cudaStreamCaptureModeRelaxed, "Relaxed"},
+        {hipStreamCaptureModeGlobal, "Global"},
+        {hipStreamCaptureModeThreadLocal, "ThreadLocal"},
+        {hipStreamCaptureModeRelaxed, "Relaxed"},
     };
     std::vector<std::vector<float>> cap_y0, cap_p0, cap_p1;
     std::vector<std::string> cap_notes;
@@ -588,33 +588,33 @@ void capture_case() {
     cap_notes.resize(3);
     for (size_t mi = 0; mi < 3; ++mi) {
         const auto& mc = modes[mi];
-        ck(cudaMemsetAsync(d_y0, 0, ybytes, st), "zero y0");
-        ck(cudaMemsetAsync(d_p0, 0, ybytes, st), "zero p0");
-        ck(cudaMemsetAsync(d_p1, 0, ybytes, st), "zero p1");
-        ck(cudaStreamSynchronize(st), "zero sync");
+        ck(hipMemsetAsync(d_y0, 0, ybytes, st), "zero y0");
+        ck(hipMemsetAsync(d_p0, 0, ybytes, st), "zero p0");
+        ck(hipMemsetAsync(d_p1, 0, ybytes, st), "zero p1");
+        ck(hipStreamSynchronize(st), "zero sync");
 
         std::string note;
-        cudaGraph_t g = nullptr;
-        cudaGraphExec_t ge = nullptr;
-        if (cudaStreamBeginCapture(st, mc.mode) == cudaSuccess) {
+        hipGraph_t g = nullptr;
+        hipGraphExec_t ge = nullptr;
+        if (hipStreamBeginCapture(st, mc.mode) == hipSuccess) {
             try {
                 native_mmvq(46, d_w0, d_q, d_y0, n_in, n_out, T, st);
-                if (cudaEventRecord(ev0, st) != cudaSuccess || cudaStreamWaitEvent(br, ev0, 0) != cudaSuccess) {
+                if (hipEventRecord(ev0, st) != hipSuccess || hipStreamWaitEvent(br, ev0, 0) != hipSuccess) {
                     throw std::runtime_error("fork event failed");
                 }
                 native_mxfp8_mmvq_pair(d_w0, d_w1, d_q, d_p0, d_p1, n_in, n_out, T, br);
-                if (cudaEventRecord(ev1, br) != cudaSuccess || cudaStreamWaitEvent(st, ev1, 0) != cudaSuccess) {
+                if (hipEventRecord(ev1, br) != hipSuccess || hipStreamWaitEvent(st, ev1, 0) != hipSuccess) {
                     throw std::runtime_error("join event failed");
                 }
-                const cudaError_t ce = cudaStreamEndCapture(st, &g);
-                if (ce != cudaSuccess) {
-                    note = std::string("end capture: ") + cudaGetErrorString(ce);
+                const hipError_t ce = hipStreamEndCapture(st, &g);
+                if (ce != hipSuccess) {
+                    note = std::string("end capture: ") + hipGetErrorString(ce);
                 } else {
-                    const cudaError_t ci = cudaGraphInstantiateWithFlags(&ge, g, 0);
-                    if (ci != cudaSuccess) {
-                        note = std::string("instantiate: ") + cudaGetErrorString(ci);
-                    } else if (cudaGraphLaunch(ge, st) != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
-                        note = std::string("replay: ") + cudaGetErrorString(cudaGetLastError());
+                    const hipError_t ci = hipGraphInstantiateWithFlags(&ge, g, 0);
+                    if (ci != hipSuccess) {
+                        note = std::string("instantiate: ") + hipGetErrorString(ci);
+                    } else if (hipGraphLaunch(ge, st) != hipSuccess || hipStreamSynchronize(st) != hipSuccess) {
+                        note = std::string("replay: ") + hipGetErrorString(hipGetLastError());
                     } else {
                         cap_y0[mi] = host(d_y0, n);
                         cap_p0[mi] = host(d_p0, n);
@@ -623,23 +623,23 @@ void capture_case() {
                 }
             } catch (const std::exception& ex) {
                 note = ex.what();
-                cudaGraph_t junk = nullptr;
-                (void) cudaStreamEndCapture(st, &junk);
-                if (junk) cudaGraphDestroy(junk);
+                hipGraph_t junk = nullptr;
+                (void) hipStreamEndCapture(st, &junk);
+                if (junk) hipGraphDestroy(junk);
             }
         } else {
-            note = std::string("begin capture: ") + cudaGetErrorString(cudaGetLastError());
+            note = std::string("begin capture: ") + hipGetErrorString(hipGetLastError());
         }
-        if (ge) cudaGraphExecDestroy(ge);
-        if (g) cudaGraphDestroy(g);
-        (void) cudaGetLastError();
+        if (ge) hipGraphExecDestroy(ge);
+        if (g) hipGraphDestroy(g);
+        (void) hipGetLastError();
         cap_notes[mi] = note;
     }
 
-    // Plain (non-capturing) reference after capture exercises the cudaStreamGetDevice path too.
+    // Plain (non-capturing) reference after capture exercises the hipStreamGetDevice path too.
     native_mmvq(46, d_w0, d_q, d_r0, n_in, n_out, T, st);
     native_mmvq(46, d_w1, d_q, d_r1, n_in, n_out, T, st);
-    ck(cudaStreamSynchronize(st), "plain ref");
+    ck(hipStreamSynchronize(st), "plain ref");
     const std::vector<float> r0 = host(d_r0, n), r1 = host(d_r1, n);
 
     for (size_t mi = 0; mi < 3; ++mi) {
@@ -661,19 +661,19 @@ void capture_case() {
         check(ok, what);
     }
 
-    cudaEventDestroy(ev0);
-    cudaEventDestroy(ev1);
-    cudaStreamDestroy(st);
-    cudaStreamDestroy(br);
-    cudaFree(d_w0);
-    cudaFree(d_w1);
-    cudaFree(d_x);
-    cudaFree(d_q);
-    cudaFree(d_r0);
-    cudaFree(d_r1);
-    cudaFree(d_y0);
-    cudaFree(d_p0);
-    cudaFree(d_p1);
+    hipEventDestroy(ev0);
+    hipEventDestroy(ev1);
+    hipStreamDestroy(st);
+    hipStreamDestroy(br);
+    hipFree(d_w0);
+    hipFree(d_w1);
+    hipFree(d_x);
+    hipFree(d_q);
+    hipFree(d_r0);
+    hipFree(d_r1);
+    hipFree(d_y0);
+    hipFree(d_p0);
+    hipFree(d_p1);
 }
 
 void edge_scale_case() {
@@ -716,10 +716,10 @@ void edge_scale_case() {
     uint8_t* d_w = dev(m.bytes);
     uint8_t* d_q = dev(q);
     float *d_y = nullptr, *d_y1 = nullptr;
-    ck(cudaMalloc(&d_y, sizeof(float) * (size_t) n_out * T), "malloc edge y");
-    ck(cudaMalloc(&d_y1, sizeof(float) * (size_t) n_out), "malloc edge y1");
-    cudaStream_t s;
-    ck(cudaStreamCreate(&s), "edge stream");
+    ck(hipMalloc(&d_y, sizeof(float) * (size_t) n_out * T), "malloc edge y");
+    ck(hipMalloc(&d_y1, sizeof(float) * (size_t) n_out), "malloc edge y1");
+    hipStream_t s;
+    ck(hipStreamCreate(&s), "edge stream");
     native_mmvq(46, d_w, d_q, d_y, n_in, n_out, T, s);
     const std::vector<float> y = host(d_y, (size_t) n_out * T);
     double worst = 0.0;
@@ -743,11 +743,11 @@ void edge_scale_case() {
     char what[160];
     std::snprintf(what, sizeof what, "MXFP8 UE8M0 edge scales (0x00/0xFF) + full int8 range (rel %.2e)", worst);
     check(same && worst < std::ldexp(1.0, -20), what);
-    cudaFree(d_w);
-    cudaFree(d_q);
-    cudaFree(d_y);
-    cudaFree(d_y1);
-    cudaStreamDestroy(s);
+    hipFree(d_w);
+    hipFree(d_q);
+    hipFree(d_y);
+    hipFree(d_y1);
+    hipStreamDestroy(s);
 }
 
 }  // namespace
@@ -755,7 +755,7 @@ void edge_scale_case() {
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     int n = 0;
-    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
+    if (hipGetDeviceCount(&n) != hipSuccess || n == 0) {
         std::printf("mmvq_mx_parity: no GPU\n");
         return 77;
     }

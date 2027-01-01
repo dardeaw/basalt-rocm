@@ -32,7 +32,7 @@ std::vector<uint8_t> synthetic_nvfp4_blob(const cpu::NativeFmt& f, int seed) {
 // and s_down on the output; (3) a single-thread microbench line; (4) the GPU (gpu_nvfp4).
 int gpu_nvfp4(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, const std::vector<float>& x,
               const std::vector<float>& G, const std::vector<float>& U, const std::vector<float>& D, const float* sc,
-              const std::vector<float>& ref, const std::vector<float>& got_c, cudaStream_t s);
+              const std::vector<float>& ref, const std::vector<float>& got_c, hipStream_t s);
 
 // NVFP4 multi-token AVX-512 kernel against the single-token ggml dot this CPU would otherwise run (gate/up with s_gate,
 // s_up and SwiGLU, down with s_down): bitwise equal for every token count 1..9 (9 crosses the 8-token pass) and for
@@ -136,7 +136,7 @@ int check_nvfp4_multi(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob,
 }
 
 int check_nvfp4_cpu(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
-                    cudaStream_t s) {
+                    hipStream_t s) {
     int failures = 0;
     float sc[4];
     std::memcpy(sc, blob.data() + f.bytes - f.tail, sizeof sc);
@@ -281,7 +281,7 @@ int check_nvfp4_cpu(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, i
 //  - a microbench line: one token, the blob L2-resident.
 int gpu_nvfp4(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, const std::vector<float>& x,
               const std::vector<float>& G, const std::vector<float>& U, const std::vector<float>& D, const float* sc,
-              const std::vector<float>& ref, const std::vector<float>& got_c, cudaStream_t s) {
+              const std::vector<float>& ref, const std::vector<float>& got_c, hipStream_t s) {
     namespace K = basalt::kernels;
     int failures = 0;
     if (!K::native_expert_supported(f.gu_type, f.d_type, H, FF)) {
@@ -298,37 +298,37 @@ int gpu_nvfp4(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, const s
     float *dx, *dout;
     unsigned long long* dptr;
     int32_t *dstart, *dn, *didx;
-    cudaMalloc((void**) &dblob, blob.size());
-    cudaMalloc((void**) &dx, x.size() * 4);
-    cudaMalloc((void**) &dxq, (size_t) NT * H / 32 * 36);
-    cudaMalloc((void**) &dscr, scr_bytes);
-    cudaMalloc((void**) &dout, (size_t) NT * H * 4);
-    cudaMalloc((void**) &dptr, 8);
-    cudaMalloc((void**) &dstart, 8);
-    cudaMalloc((void**) &dn, 4);
-    cudaMalloc((void**) &didx, NT * 4);
-    cudaMemcpy(dblob, blob.data(), blob.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+    hipMalloc((void**) &dblob, blob.size());
+    hipMalloc((void**) &dx, x.size() * 4);
+    hipMalloc((void**) &dxq, (size_t) NT * H / 32 * 36);
+    hipMalloc((void**) &dscr, scr_bytes);
+    hipMalloc((void**) &dout, (size_t) NT * H * 4);
+    hipMalloc((void**) &dptr, 8);
+    hipMalloc((void**) &dstart, 8);
+    hipMalloc((void**) &dn, 4);
+    hipMalloc((void**) &didx, NT * 4);
+    hipMemcpy(dblob, blob.data(), blob.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice);
     const unsigned long long p = (unsigned long long) dblob;
     const int32_t st[2] = {0, NT}, one = 1, idx[NT] = {0, 1, 2};
-    cudaMemcpy(dptr, &p, 8, cudaMemcpyHostToDevice);
-    cudaMemcpy(dstart, st, 8, cudaMemcpyHostToDevice);
-    cudaMemcpy(dn, &one, 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(didx, idx, NT * 4, cudaMemcpyHostToDevice);
-    cudaMemset(dscr, 0, scr_bytes);
+    hipMemcpy(dptr, &p, 8, hipMemcpyHostToDevice);
+    hipMemcpy(dstart, st, 8, hipMemcpyHostToDevice);
+    hipMemcpy(dn, &one, 4, hipMemcpyHostToDevice);
+    hipMemcpy(didx, idx, NT * 4, hipMemcpyHostToDevice);
+    hipMemset(dscr, 0, scr_bytes);
     K::quantize_q8_1_rows(dx, NT, H, dxq, s);
     K::native_expert_grouped(L, dptr, dstart, dn, didx, didx, 1, NT, dxq, dscr, dout, s);
-    cudaStreamSynchronize(s);
+    hipStreamSynchronize(s);
     std::vector<float> got((size_t) NT * H), gate((size_t) NT * FF), up((size_t) NT * FF);
     std::vector<uint8_t> xq((size_t) NT * H / 32 * 36), hq((size_t) NT * FF / 32 * 36);
     // the scratch: gate, up, h (fp32, cap x n_ff each, 256-aligned), then h as q8_1
     const size_t fa = (((size_t) NT * FF * 4) + 255) & ~(size_t) 255;
-    cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(gate.data(), dscr, gate.size() * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(up.data(), dscr + fa, up.size() * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(hq.data(), dscr + 3 * fa, hq.size(), cudaMemcpyDeviceToHost);
-    cudaMemcpy(xq.data(), dxq, xq.size(), cudaMemcpyDeviceToHost);
-    const cudaError_t ce = cudaGetLastError();
+    hipMemcpy(got.data(), dout, got.size() * 4, hipMemcpyDeviceToHost);
+    hipMemcpy(gate.data(), dscr, gate.size() * 4, hipMemcpyDeviceToHost);
+    hipMemcpy(up.data(), dscr + fa, up.size() * 4, hipMemcpyDeviceToHost);
+    hipMemcpy(hq.data(), dscr + 3 * fa, hq.size(), hipMemcpyDeviceToHost);
+    hipMemcpy(xq.data(), dxq, xq.size(), hipMemcpyDeviceToHost);
+    const hipError_t ce = hipGetLastError();
     // q8_1 blocks: {half d, half s} then 32 int8
     auto deq8_1 = [](const uint8_t* b, int64_t n, std::vector<double>& o) {
         o.resize((size_t) n);
@@ -357,15 +357,15 @@ int gpu_nvfp4(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, const s
         }
     }
     const double eg = rel(gate, rg), eu = rel(up, ru), eo = rel(got, ro), e = rel(got, ref), ecg = rel(got, got_c);
-    const bool ok = ce == cudaSuccess && eg < 1e-5 && eu < 1e-5 && eo < 1e-5 && e < 3e-2 && std::isfinite(e);
+    const bool ok = ce == hipSuccess && eg < 1e-5 && eu < 1e-5 && eo < 1e-5 && e < 3e-2 && std::isfinite(e);
     std::printf("          gpu: gate %.2e up %.2e down %.2e vs double on its own q8_1 x/h; vs double ref %.2e; "
                 "cpu-gpu %.2e  %s\n", eg, eu, eo, e, ecg, ok ? "ok" : "FAIL");
     if (!ok) ++failures;
     {   // the dequantizers: fp32 unscaled vs to_float bitwise; fp16 scaled (the prompt fallback) vs fp16(to_float * s)
         float* dq = nullptr;
         uint16_t* dh = nullptr;
-        cudaMalloc((void**) &dq, (size_t) FF * H * 4);
-        cudaMalloc((void**) &dh, (size_t) 2 * FF * H * 2);
+        hipMalloc((void**) &dq, (size_t) FF * H * 4);
+        hipMalloc((void**) &dh, (size_t) 2 * FF * H * 2);
         std::vector<float> got_dq((size_t) FF * H);
         std::vector<uint16_t> got_h((size_t) 2 * FF * H);
         const float* dtail = (const float*) (dblob + f.bytes - f.tail);
@@ -374,23 +374,23 @@ int gpu_nvfp4(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, const s
             {dblob, &G}, {dblob + f.up_off, &U}, {dblob + f.down_off, &D}};
         for (const auto& m : mats) {
             K::iq_dequant_f32(GGML_TYPE_NVFP4, m.src, FF * H, dq, s);
-            cudaStreamSynchronize(s);
-            cudaMemcpy(got_dq.data(), dq, got_dq.size() * 4, cudaMemcpyDeviceToHost);
+            hipStreamSynchronize(s);
+            hipMemcpy(got_dq.data(), dq, got_dq.size() * 4, hipMemcpyDeviceToHost);
             for (size_t i = 0; i < got_dq.size(); ++i) differ += std::memcmp(&got_dq[i], &(*m.want)[i], 4) != 0;
         }
         K::iq_dequant_gu_f16(GGML_TYPE_NVFP4, dblob, dblob + f.up_off, FF, H, dh, s, dtail);
-        cudaStreamSynchronize(s);
-        cudaMemcpy(got_h.data(), dh, got_h.size() * 2, cudaMemcpyDeviceToHost);
+        hipStreamSynchronize(s);
+        hipMemcpy(got_h.data(), dh, got_h.size() * 2, hipMemcpyDeviceToHost);
         for (int64_t r = 0; r < FF; ++r)
             for (int64_t c = 0; c < H; ++c) {
                 h_differ += got_h[(size_t) (2 * r) * H + c] != ggml_fp32_to_fp16(G[r * H + c] * sc[0]);
                 h_differ += got_h[(size_t) (2 * r + 1) * H + c] != ggml_fp32_to_fp16(U[r * H + c] * sc[1]);
             }
         K::iq_dequant_f16(GGML_TYPE_NVFP4, dblob + f.down_off, FF * H, dh, s, dtail + 2);
-        cudaStreamSynchronize(s);
-        cudaMemcpy(got_h.data(), dh, (size_t) FF * H * 2, cudaMemcpyDeviceToHost);
+        hipStreamSynchronize(s);
+        hipMemcpy(got_h.data(), dh, (size_t) FF * H * 2, hipMemcpyDeviceToHost);
         for (size_t i = 0; i < (size_t) FF * H; ++i) h_differ += got_h[i] != ggml_fp32_to_fp16(D[i] * sc[2]);
-        cudaFree(dq); cudaFree(dh);
+        hipFree(dq); hipFree(dh);
         std::printf("          gpu dequant: fp32 vs to_float %zu of %lld differ in any bit; scaled fp16 (prompt "
                     "fallback) vs fp16(to_float * s): %zu differ  %s\n", differ, (long long) (3 * FF * H), h_differ,
                     differ || h_differ ? "FAIL" : "ok");
@@ -398,26 +398,26 @@ int gpu_nvfp4(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, const s
     }
     {   // microbench: one entry, one group, the blob L2-resident (repeated launches); the generic per-entry kernels
         const int32_t st1[2] = {0, 1};
-        cudaMemcpy(dstart, st1, 8, cudaMemcpyHostToDevice);
-        cudaEvent_t a, b;
-        cudaEventCreate(&a);
-        cudaEventCreate(&b);
+        hipMemcpy(dstart, st1, 8, hipMemcpyHostToDevice);
+        hipEvent_t a, b;
+        hipEventCreate(&a);
+        hipEventCreate(&b);
         for (int i = 0; i < 20; ++i) K::native_expert_grouped(L, dptr, dstart, dn, didx, didx, 1, 1, dxq, dscr, dout, s);
         const int it = 200;
-        cudaEventRecord(a, s);
+        hipEventRecord(a, s);
         for (int i = 0; i < it; ++i) K::native_expert_grouped(L, dptr, dstart, dn, didx, didx, 1, 1, dxq, dscr, dout, s);
-        cudaEventRecord(b, s);
-        cudaEventSynchronize(b);
+        hipEventRecord(b, s);
+        hipEventSynchronize(b);
         float ms = 0.f;
-        cudaEventElapsedTime(&ms, a, b);
+        hipEventElapsedTime(&ms, a, b);
         const double us = 1e3 * ms / it;
         std::printf("          bench: gpu expert (native_expert_grouped, 1 entry) %.1f us (%.0f GB/s of weights)\n", us,
                     (double) f.bytes / us * 1e-3);
-        cudaEventDestroy(a);
-        cudaEventDestroy(b);
+        hipEventDestroy(a);
+        hipEventDestroy(b);
     }
-    cudaFree(dblob); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout); cudaFree(dptr);
-    cudaFree(dstart); cudaFree(dn); cudaFree(didx);
+    hipFree(dblob); hipFree(dx); hipFree(dxq); hipFree(dscr); hipFree(dout); hipFree(dptr);
+    hipFree(dstart); hipFree(dn); hipFree(didx);
     return failures;
 }
 
