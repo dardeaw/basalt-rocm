@@ -782,7 +782,7 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
                                                            const uint16_t* __restrict__ wi, float eps,
                                                            float* __restrict__ rs_out, uint16_t* __restrict__ xn16,
                                                            int8_t* __restrict__ xq, float* __restrict__ xs,
-                                                           HcCombine cb) {
+                                                           HcCombine cb, int64_t pt) {   // pt: the tokens of an xn16 in panels (0: rows)
     __shared__ float sh_ss[32], sh_m[32], sh_d[HC][32];
     __shared__ __align__(16) float sh_bo[COMB ? N : 1];
     const int64_t t = blockIdx.x;
@@ -889,7 +889,12 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
             uint32_t o[4] = {0u, 0u, 0u, 0u};
 #pragma unroll
             for (int e = 0; e < 8; ++e) o[e >> 1] |= (uint32_t) bf(v[p][e]) << ((e & 1) * 16);
-            *reinterpret_cast<uint4*>(xn16 + row * N + i * 8) = make_uint4(o[0], o[1], o[2], o[3]);
+            int64_t at = row * N + i * 8;
+            if (pt > 0) {   // panels of 64 tokens, 64-value columns (Gemm::bf16_w_panels)
+                const int64_t tb = t & ~63ll, h = pt - tb < 64 ? pt - tb : 64;
+                at = tb * D + (k >> 6) * h * 64 + (t - tb) * 64 + (k & 63);
+            }
+            *reinterpret_cast<uint4*>(xn16 + at) = make_uint4(o[0], o[1], o[2], o[3]);
         }
     }
     amax = warp_max(amax);

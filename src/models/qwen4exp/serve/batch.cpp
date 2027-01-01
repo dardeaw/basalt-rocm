@@ -30,7 +30,7 @@ bool Engine::round_begin(int running, std::string& e) {
     }
     pipe_since_upkeep_ = 0;   // (nothing is in flight here: the pipeline's upkeep is this call)
     pipe_ok_ = false;
-    if (!keep_own_ && !own_may_stay()) {   // the buffers a read kept for the admission that followed it: reclaimed only while no read is open
+    if (!keep_own_ && !own_may_stay(kReadStayFree)) {   // the buffers a read kept for the admission that followed it: reclaimed only while no read is open
         release_kept_own();
     }
     const Clock::time_point rb0 = Clock::now();

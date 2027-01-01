@@ -1,7 +1,10 @@
-// src/models/qwen4exp/prefill/wait_event.hpp - a stream's wait for an expert's copy or for its slot
+// src/models/qwen4exp/prefill/wait_event.hpp - a stream's wait for an expert's copy or for its slot, and the
+// host's for a layer's routing
 #pragma once
 
 #include <hip/hip_runtime.h>
+
+#include "basalt/core/gpu_mem_info.hpp"
 
 #include <chrono>
 #include <thread>
@@ -26,6 +29,20 @@ inline void wait_event(hipStream_t stream, hipEvent_t event, unsigned flags, boo
     (void) hold;
 #endif
     (void) hipStreamWaitEvent(stream, event, flags);
+}
+
+// hipEventSynchronize.  It spins, and an integrated GPU shares the package's power limit with the spinning core: there the
+// thread sleeps between looks.  A discrete card keeps the spin.
+inline hipError_t host_wait(hipEvent_t event) {
+#if defined(BASALT_ROCM)
+    static const bool integrated = core::current_device_integrated();
+    while (integrated) {
+        const hipError_t q = hipEventQuery(event);
+        if (q != hipErrorNotReady) return q;
+        std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+#endif
+    return hipEventSynchronize(event);
 }
 
 }  // namespace basalt::prefill

@@ -463,9 +463,16 @@ __global__ void quantize_q8_planes_scalar_kernel(const float* __restrict__ x, in
 }
 
 // quantize_q8_planes_vec4_kernel over 16-bit rows: a warp takes four blocks of 32, a lane four values (8 bytes)
+// where row r's 32-value block k starts among the codes: row by row, or in panels (q8_gemm.hpp)
+__device__ __forceinline__ int64_t code_at(bool panel, int64_t r, int64_t k, int64_t rows, int64_t cols) {
+    if (!panel) return r * cols + (k << 5);
+    const int64_t r0 = r & ~int64_t(127), n = min(rows - r0, int64_t(128));
+    return r0 * cols + (k >> 1) * 64 * n + (r - r0) * 64 + ((k & 1) << 5);
+}
+
 __global__ void quantize_q8_planes_h4_kernel(const uint16_t* __restrict__ x, bool bf16, int64_t rows, int64_t cols,
                                              int64_t ld, int64_t sc_ld, int8_t* __restrict__ codes,
-                                             float* __restrict__ scales) {
+                                             float* __restrict__ scales, bool panel) {
     const int64_t nb = cols >> 5;
     const int64_t b0 = (((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5) * 4;
     const int lane = (int) (threadIdx.x & 31);
@@ -485,14 +492,14 @@ __global__ void quantize_q8_planes_h4_kernel(const uint16_t* __restrict__ x, boo
     const float d = amax * (1.0f / 127.0f), id = amax > 0.0f ? (127.0f / amax) : 0.0f;
     char4 q{(signed char) __float2int_rn(v0 * id), (signed char) __float2int_rn(v1 * id),
             (signed char) __float2int_rn(v2 * id), (signed char) __float2int_rn(v3 * id)};
-    *reinterpret_cast<char4*>(codes + r * cols + (k << 5) + idx) = q;
+    *reinterpret_cast<char4*>(codes + code_at(panel, r, k, rows, cols) + idx) = q;
     if ((lane & 7) == 0) scales[k * sc_ld + r] = d;
 }
 
 // quantize_q8_planes_scalar_kernel over 16-bit rows (one warp a block of 32)
 __global__ void quantize_q8_planes_h_kernel(const uint16_t* __restrict__ x, bool bf16, int64_t rows, int64_t cols,
                                             int64_t ld, int64_t sc_ld, int8_t* __restrict__ codes,
-                                            float* __restrict__ scales) {
+                                            float* __restrict__ scales, bool panel) {
     const int64_t nb = cols >> 5;
     const int64_t b = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     if (b >= rows * nb) return;
@@ -588,7 +595,7 @@ struct VArgs {
     const int8_t* a;
     const float* a_scale;
     int64_t K;
-    int nseg, ntok, tok_tiles, total_tiles, k_blocks, a_sc_ld, epi;
+    int nseg, ntok, tok_tiles, total_tiles, k_blocks, a_sc_ld, epi, panel;
 };
 
 // |c| <= 32 * 128 * 128 < 2^22: the int32 as fp32 exactly, on the FP32 / INT pipes instead of I2F
@@ -704,7 +711,12 @@ __global__ void
 #pragma unroll
             for (int i = 0; i < 4; ++i)
 #pragma unroll
-                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(v_i2f(c[i][j]), __fmul_rn(da[i], dw[j]), acc[i][j]);
+                for (int j = 0; j < 4; ++j)
+#if defined(BASALT_ROCM)   // the WMMA kernel's order (fewer live registers there)
+                    acc[i][j] = fmaf(__fmul_rn(v_i2f(c[i][j]), dw[j]), da[i], acc[i][j]);
+#else
+                    acc[i][j] = fmaf(v_i2f(c[i][j]), __fmul_rn(da[i], dw[j]), acc[i][j]);
+#endif
         }
         if (kt + 1 < k_tiles) put(b ^ 1);
         __syncthreads();
@@ -730,10 +742,11 @@ __global__ void
 
 #if defined(BASALT_ROCM)
 #include "q8_gemm_wmma_gfx12.cuh"
+#include "q8_gemm_f16_gfx11.cuh"
 #endif
 
 void volta_q8_gemm(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi,
-                   hipStream_t st) {
+                   hipStream_t st, bool panel) {
 #if defined(BASALT_ROCM)
     const bool wide = wmma_q8_takes(rows);
     const int br = wide ? WQ_B : VBR, bt = wide ? WQ_B : VBT;
@@ -759,6 +772,7 @@ void volta_q8_gemm(const Segment* seg, int nseg, int64_t w_cols, const void* act
     p.k_blocks = (int) (w_cols >> 5);
     p.a_sc_ld = (int) act_scale_ld(rows);
     p.epi = (int) epi;
+    p.panel = panel;
 #if defined(BASALT_ROCM)
     if (wide) {
         wmma_q8_gemm_kernel<<<(unsigned) (p.tok_tiles * p.total_tiles), WQ_NT, 0, st>>>(p);
@@ -1093,7 +1107,7 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
     ck("quantize");
 }
 
-void quantize_h(const uint16_t* x, bool bf16, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream) {
+void quantize_h(const uint16_t* x, bool bf16, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream, bool panel) {
     if (rows <= 0) return;
     if (cols % 64 != 0) {
         basalt::log::error("basalt", "prefill q8: quantize cols %lld", (long long) cols);
@@ -1102,10 +1116,10 @@ void quantize_h(const uint16_t* x, bool bf16, int64_t rows, int64_t cols, int64_
     const int64_t nblocks = rows * (cols >> 5);
     if (((uintptr_t) x & 7) == 0 && (ld & 3) == 0 && (((uintptr_t) act) & 3) == 0) {
         quantize_q8_planes_h4_kernel<<<(unsigned) (((nblocks + 3) / 4 + 7) / 8), 256, 0, (hipStream_t) stream>>>(
-            x, bf16, rows, cols, ld, act_scale_ld(rows), static_cast<int8_t*>(act), act_scales(act, rows, cols));
+            x, bf16, rows, cols, ld, act_scale_ld(rows), static_cast<int8_t*>(act), act_scales(act, rows, cols), panel);
     } else {
         quantize_q8_planes_h_kernel<<<(unsigned) ((nblocks + 7) / 8), 256, 0, (hipStream_t) stream>>>(
-            x, bf16, rows, cols, ld, act_scale_ld(rows), static_cast<int8_t*>(act), act_scales(act, rows, cols));
+            x, bf16, rows, cols, ld, act_scale_ld(rows), static_cast<int8_t*>(act), act_scales(act, rows, cols), panel);
     }
     ck("quantize_h");
 }
@@ -1128,8 +1142,59 @@ void from_q8_0(const void* blocks, int64_t row0, int64_t rows, int64_t cols, int
     ck("from_q8_0");
 }
 
+bool f16_blocks(int64_t rows) {
+#if defined(BASALT_GFX11) && defined(BASALT_VOLTA)
+    static const bool off = [] {
+        const char* e = std::getenv("BASALT_Q8_F16");
+        return e != nullptr && *e == '0';
+    }();
+    return !off && rows >= 96 && ::volta::is_gfx11();
+#else
+    (void) rows;
+    return false;
+#endif
+}
+
+void gemm_blocks_f16(const Segment* seg, int nseg, int64_t w_cols, const uint16_t* x, int64_t rows, Epilogue epi, void* stream) {
+    if (rows <= 0 || nseg < 1) return;
+#if defined(BASALT_ROCM) && defined(BASALT_VOLTA)
+    if (nseg <= MAX_SEG && w_cols % FQ_K == 0 && f16_blocks(rows)) {
+        VArgs p{};
+        int tiles = 0;
+        for (int i = 0; i < nseg; ++i) {
+            const Segment& s = seg[i];
+            p.w[i] = s.w;
+            p.seg[i] = {nullptr, s.dst, s.ld_dst, (int) s.rows, 0, tiles};
+            tiles += (int) ((s.rows + FQ_R - 1) / FQ_R);
+        }
+        p.K = w_cols;
+        p.nseg = nseg;
+        p.ntok = (int) rows;
+        p.tok_tiles = (int) ((rows + FQ_T - 1) / FQ_T);
+        p.total_tiles = tiles;
+        p.epi = (int) epi;
+        wmma_q8_f16_kernel<<<(unsigned) (p.tok_tiles * tiles), 256, 0, (hipStream_t) stream>>>(p, x);
+        ck("wmma f16 gemm");
+        return;
+    }
+#else
+    (void) seg; (void) x; (void) epi; (void) stream;
+#endif
+    basalt::log::error("basalt", "prefill q8: %d segments of %lld columns in FP16", nseg, (long long) w_cols);
+    std::exit(1);
+}
+
+bool panels(int64_t rows) {
+#if defined(BASALT_ROCM) && defined(BASALT_VOLTA)
+    return wmma_q8_takes(rows);
+#else
+    (void) rows;
+    return false;
+#endif
+}
+
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi,
-                    void* stream) {
+                    void* stream, bool panel) {
     if (rows <= 0 || nseg < 1) return;
     if (nseg > MAX_SEG || w_cols % 64 != 0) {
         basalt::log::error("basalt", "prefill q8: %d segments of %lld columns", nseg, (long long) w_cols);
@@ -1148,7 +1213,8 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     int tiles_128 = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
-        if (s.rows <= 0 || s.rows % 2 != 0 || !s.w_scales_t || ((uintptr_t) s.w & 15) != 0 ||
+        const bool blocks = s.w_scales_t == nullptr && panels(rows);
+        if (s.rows <= 0 || s.rows % 2 != 0 || (!blocks && (!s.w_scales_t || ((uintptr_t) s.w & 15) != 0)) ||
             ((uintptr_t) s.w_scales_t & 15) != 0 || ((uintptr_t) s.dst & (epi == Epilogue::StoreBF16 ? 3 : 7)) != 0 || s.ld_dst % 2 != 0 ||
             s.ld_dst < s.rows) {
             basalt::log::error("basalt", "prefill q8: segment %d: [%lld x %lld] matrix, ld %lld", i, (long long) s.rows,
@@ -1159,8 +1225,9 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     }
 #ifdef BASALT_VOLTA
     if (volta_q8_hmma_takes(seg, nseg, w_cols, rows)) return volta_q8_hmma(seg, nseg, w_cols, act, rows, epi, (hipStream_t) stream);
-    return volta_q8_gemm(seg, nseg, w_cols, act, rows, epi, (hipStream_t) stream);
+    return volta_q8_gemm(seg, nseg, w_cols, act, rows, epi, (hipStream_t) stream, panel);
 #endif
+    (void) panel;   // panels() is false here
     const int tok_128 = (int) ((rows + 127) / 128);
     const bool use_128 = (rows >= 1024 && tiles_128 >= 32 && tok_128 * tiles_128 >= 800);
     const int bt = use_128 ? 128 : 64;

@@ -60,7 +60,8 @@ struct HcCombine {
     int k = 0;
 };
 void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
-             uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb = nullptr);
+             uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb = nullptr,
+             bool panels = false);   // xn16 as Gemm::bf16_w_panels reads it
 /// The 2048-wide shape's hc read for its FP8 hc down product: hc_read without xn16, the normed rows' image as E4M3 codes
 /// xq [T][D] with one scale xs[t] = amax / 448 (basalt/kernels/fp8_gemm.hpp's activation rows).
 void hc_read_f8(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,

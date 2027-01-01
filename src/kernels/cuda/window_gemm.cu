@@ -15,7 +15,7 @@
 #include <utility>
 
 #include "basalt/log.hpp"
-#include "window_gemm_small_r3.cuh"
+#include "window_gemm_small.cuh"
 
 namespace basalt::kernels::wgemm {
 namespace {
@@ -408,7 +408,7 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
 
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
     if (T <= 0) return;
-#if defined(BASALT_GFX11)
+#if defined(BASALT_ROCM)
     if (detail::gemm_small(c, act, T, (hipStream_t) stream)) {
         check("window gemm: small");
         return;

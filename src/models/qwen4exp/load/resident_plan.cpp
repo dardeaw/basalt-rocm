@@ -5,6 +5,7 @@
 #include "context.hpp"
 #include "pin_plan.hpp"
 #include "peer_keep.hpp"
+#include "../serve/loan_moves.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -201,9 +202,21 @@ int resident_plan(Context& context) {
     int64_t lend_chunk = o.prefill_chunk;
     if (o.prefill_chunk > 0 && d_res != nullptr && xcache.slots() > 0) {
         int64_t chunk = o.prefill_chunk;
+        // Nothing to stream on an integrated GPU that holds every expert: the grouped walk pays from a few hundred tokens on
+        if (basalt::core::current_device_integrated() && xcache.slots() >= (int64_t) g.n_layers * g.n_expert)
+            basalt::prefill::Prefill::set_stream_all_min(basalt::prefill::Prefill::kStreamAllMinResident);
         const int64_t k = serve_loans::plan_lend(chunk, xcache, g, ss, o.prefill_auto, auto_ceiling,
                                                 (int) auto_lend_pct);
         if (k > 0) { lend_from = xcache.slots() - k; lend_chunk = chunk; }
+        // An integrated GPU that holds every expert and has room for the prompt path's own buffers lends nothing
+        // (serve::own_buffers_fit), and a RAM copy of those slots would take the same memory a second time.
+        if (k > 0 && basalt::core::current_device_integrated() && xcache.slots() >= (int64_t) g.n_layers * g.n_expert) {
+            const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, ss, chunk);
+            const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + (4ull << 30);   // and what the start loads after
+            size_t free_b = 0, total_b = 0;
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) != hipSuccess) (void) hipGetLastError();
+            else if (serve::own_buffers_fit((uint64_t) free_b, floor, need)) lend_from = -1;
+        }
     }
     // a layer split: the stages' caches are GPU tiers the RAM copy leaves out, except each one's last slots, which the
     // prompt path lends for the chunk the first card's loan was sized for

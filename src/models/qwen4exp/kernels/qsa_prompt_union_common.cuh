@@ -35,11 +35,13 @@ struct UnionBlock {
     int id;
     unsigned membership;   // bit 8 * (cell % 4) + query
 };
-struct UnionTile {
+template <int CAP>
+struct UnionTileOf {
     int count;
     unsigned live;
-    UnionBlock blocks[UCAP];
+    UnionBlock blocks[CAP];
 };
+using UnionTile = UnionTileOf<UCAP>;
 
 // The o-projection's int8 image of the gated rows (prefill/i8_rows.cuh), written in the epilogue in place of a
 // quantize pass: a row (a query's n_head x 256 values) spans the KV heads' CTAs, so each CTA publishes its part's amax

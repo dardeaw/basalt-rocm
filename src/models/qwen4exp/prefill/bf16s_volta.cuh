@@ -36,6 +36,7 @@ struct Args {
     const int* ws;            // [Nv] row shifts
     int nseg, Nv, T, K, beta;
     int rtiles, ttiles, group;
+    int xpanel;               // X in panels of 64 tokens (the last may be shorter), a panel's 64-value columns one after the other
 };
 
 __device__ __forceinline__ float pow2f(int e) { return __uint_as_float((unsigned) (127 + e) << 23); }   // |e| <= 126
@@ -638,13 +639,17 @@ __global__ void __launch_bounds__(G12_NT, 2) gemm_wmma_gfx12_kernel(const __grid
 #endif
 }
 
-// RDNA3/3.5 (gfx1100-gfx1151) BK=64 BF16 WMMA GEMM: reads a full 128 B cache line per row
+// BK=64 BF16 WMMA GEMM, RDNA3 and RDNA4: reads a full 128 B cache line per row
 // (2x fewer barriers and ~1.8-2.0x faster than BK=32 across thin-N and large-N shapes).
-// Double-buffered sx/sw with +16B row pad = 36 KiB LDS (fits 64 KiB LDS/WGP on all RDNA3 GPUs).
+// Double-buffered sx/sw with +16B row pad = 36 KiB LDS (fits 64 KiB LDS/WGP on all of them).
 constexpr int G11_BK64 = 64, G11_LD64 = 72;
-__global__ void __launch_bounds__(G12_NT, 1) gemm_wmma_r3_bk64_kernel(const __grid_constant__ Args p) {
+__global__ void __launch_bounds__(G12_NT, 1) gemm_wmma_bk64_kernel(const __grid_constant__ Args p) {
+#if defined(BASALT_GFX11) || defined(__gfx1200__) || defined(__gfx1201__)
 #if defined(BASALT_GFX11)
-    using v16s_t = short __attribute__((ext_vector_type(16)));
+    using vs_t = short __attribute__((ext_vector_type(16)));   // a lane holds its row's 16 values
+#else
+    using vs_t = short __attribute__((ext_vector_type(8)));    // ... its half's 8 of them
+#endif
     using v8f_t = float __attribute__((ext_vector_type(8)));
     __shared__ __align__(16) uint16_t sx[2][G12_BT * G11_LD64];
     __shared__ __align__(16) uint16_t sw[2][G12_BR * G11_LD64];
@@ -657,8 +662,10 @@ __global__ void __launch_bounds__(G12_NT, 1) gemm_wmma_r3_bk64_kernel(const __gr
     // 256 threads load 64 rows x 8 uint4s (64 bf16 = 128 B) = 2 uint4s per thread.
     const int r0 = tid >> 3, c0 = (tid & 7) * 8;
     const int r1 = r0 + 32;
-    const uint16_t* x0_p = (tok0 + r0 < p.T) ? (p.X + (int64_t) (tok0 + r0) * p.K + c0) : nullptr;
-    const uint16_t* x1_p = (tok0 + r1 < p.T) ? (p.X + (int64_t) (tok0 + r1) * p.K + c0) : nullptr;
+    const int64_t xrow = p.xpanel ? G11_BK64 : p.K, xcol = p.xpanel ? (int64_t) min(G12_BT, p.T - tok0) * G11_BK64 : G11_BK64;
+    const uint16_t* const xt = p.X + (int64_t) tok0 * p.K;
+    const uint16_t* x0_p = (tok0 + r0 < p.T) ? (xt + r0 * xrow + c0) : nullptr;
+    const uint16_t* x1_p = (tok0 + r1 < p.T) ? (xt + r1 * xrow + c0) : nullptr;
     const uint16_t* w0_p = nullptr;
     const uint16_t* w1_p = nullptr;
     if (row0 + r0 < p.Nv) {
@@ -674,8 +681,8 @@ __global__ void __launch_bounds__(G12_NT, 1) gemm_wmma_r3_bk64_kernel(const __gr
     const uint4 z4 = make_uint4(0, 0, 0, 0);
     auto load_tile = [&](int s, uint4& lx0, uint4& lx1, uint4& lw0, uint4& lw1) {
         const int k0 = s * G11_BK64;
-        lx0 = x0_p ? __ldg(reinterpret_cast<const uint4*>(x0_p + k0)) : z4;
-        lx1 = x1_p ? __ldg(reinterpret_cast<const uint4*>(x1_p + k0)) : z4;
+        lx0 = x0_p ? __ldg(reinterpret_cast<const uint4*>(x0_p + s * xcol)) : z4;
+        lx1 = x1_p ? __ldg(reinterpret_cast<const uint4*>(x1_p + s * xcol)) : z4;
         lw0 = w0_p ? __ldg(reinterpret_cast<const uint4*>(w0_p + k0)) : z4;
         lw1 = w1_p ? __ldg(reinterpret_cast<const uint4*>(w1_p + k0)) : z4;
     };
@@ -700,12 +707,21 @@ __global__ void __launch_bounds__(G12_NT, 1) gemm_wmma_r3_bk64_kernel(const __gr
         if (has_next) load_tile(s + 1, nx0, nx1, nw0, nw1);
 #pragma unroll
         for (int kh = 0; kh < 4; ++kh) {
+#if defined(BASALT_GFX11)
             const int koff = kh * 16;
-            const v16s_t a0 = *reinterpret_cast<const v16s_t*>(sx[cur] + (wm * 32 + id16) * G11_LD64 + koff);
-            const v16s_t a1 = *reinterpret_cast<const v16s_t*>(sx[cur] + (wm * 32 + 16 + id16) * G11_LD64 + koff);
-            const v16s_t b0 = *reinterpret_cast<const v16s_t*>(sw[cur] + (wn * 16 + id16) * G11_LD64 + koff);
+#else
+            const int koff = kh * 16 + hi * 8;
+#endif
+            const vs_t a0 = *reinterpret_cast<const vs_t*>(sx[cur] + (wm * 32 + id16) * G11_LD64 + koff);
+            const vs_t a1 = *reinterpret_cast<const vs_t*>(sx[cur] + (wm * 32 + 16 + id16) * G11_LD64 + koff);
+            const vs_t b0 = *reinterpret_cast<const vs_t*>(sw[cur] + (wn * 16 + id16) * G11_LD64 + koff);
+#if defined(BASALT_GFX11)
             acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, acc[0]);
             acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b0, acc[1]);
+#else
+            acc[0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a0, b0, acc[0]);
+            acc[1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a1, b0, acc[1]);
+#endif
         }
         if (has_next) {
             store_tile(nxt, nx0, nx1, nw0, nw1);
@@ -720,7 +736,11 @@ __global__ void __launch_bounds__(G12_NT, 1) gemm_wmma_r3_bk64_kernel(const __gr
         for (int m = 0; m < 2; ++m) {
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
+#if defined(BASALT_GFX11)
                 const int tk = tok0 + wm * 32 + m * 16 + 2 * e + hi;
+#else
+                const int tk = tok0 + wm * 32 + m * 16 + 8 * hi + e;
+#endif
                 if (tk < p.T) {
                     float* y = sg.Y + (int64_t) tk * sg.ldy + col;
                     *y = p.beta ? __fadd_rn(*y, acc[m][e]) : acc[m][e];
@@ -734,10 +754,108 @@ __global__ void __launch_bounds__(G12_NT, 1) gemm_wmma_r3_bk64_kernel(const __gr
 }
 #endif
 
+// The same products for many tokens on RDNA3: a block takes WT = 256 tokens x RN rows.  Each thread keeps its own token's
+// 64 values in registers and trades them with the lane of the other half, so that X, the wide side, is read once a block
+// and only W's rows go through shared memory (RN x 128 B).  Only for a tall W: a block's 256 token rows
+// lie far apart when K is long, which costs a few-row W more than it saves.  K adds up in the 64 x 64 kernel's order: the same bits.
+constexpr int WT = 256;
+template <int RN>
+__global__ void __launch_bounds__(256) gemm_wmma_wide_kernel(const __grid_constant__ Args p) {
+#if defined(BASALT_GFX11) && defined(__HIP_DEVICE_COMPILE__)
+    using vs_t = short __attribute__((ext_vector_type(16)));
+    using v8f_t = float __attribute__((ext_vector_type(8)));
+    constexpr int NR = RN / 16, NA = RN * 8 / 256;
+    static_assert(RN % 32 == 0, "whole threads stage W");
+    __shared__ __align__(16) uint4 sw[RN * 8];   // a row's eight 16-byte pieces, permuted by row pair
+    const int tid = threadIdx.x, wave = tid >> 5, lane = tid & 31, id16 = lane & 15, hi = lane >> 4;
+    const int row0 = blockIdx.x * RN, tok0 = blockIdx.y * WT, tok = tok0 + tid;
+    const uint4* const xp = tok < p.T ? reinterpret_cast<const uint4*>(p.X + (int64_t) tok * p.K) : nullptr;
+    const uint4* wp[NA];
+    int at[NA];
+#pragma unroll
+    for (int i = 0; i < NA; ++i) {
+        const int c = tid + i * 256, r = c >> 3, k = c & 7, nv = row0 + r;
+        wp[i] = nullptr;
+        if (nv < p.Nv) {
+            const Seg& sg = p.seg[seg_of(p, nv)];
+            wp[i] = reinterpret_cast<const uint4*>(sg.W + (int64_t) (nv - sg.row0) * p.K + k * 8);
+        }
+        at[i] = r * 8 + (k ^ ((r >> 1) & 7));
+    }
+    const uint4 z4 = make_uint4(0, 0, 0, 0);
+    uint4 rx[8], rw[NA];
+    const auto fetch = [&](int s) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) rx[i] = xp != nullptr ? __ldg(xp + s * 8 + i) : z4;
+#pragma unroll
+        for (int i = 0; i < NA; ++i) rw[i] = wp[i] != nullptr ? __ldg(wp[i] + s * 8) : z4;
+    };
+    v8f_t acc[2][NR];
+#pragma unroll
+    for (int n = 0; n < NR; ++n) acc[0][n] = acc[1][n] = v8f_t{0, 0, 0, 0, 0, 0, 0, 0};
+    const int ns = p.K / 64;
+    fetch(0);
+#pragma unroll 1
+    for (int s = 0; s < ns; ++s) {
+#pragma unroll
+        for (int i = 0; i < NA; ++i) sw[at[i]] = rw[i];
+        uint4 own[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) own[i] = rx[i];
+        __syncthreads();
+        if (s + 1 < ns) fetch(s + 1);
+        __builtin_amdgcn_sched_barrier(0);   // the loads stay ahead of the products
+#pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            const uint32_t o[8] = {own[2 * g].x, own[2 * g].y, own[2 * g].z, own[2 * g].w,
+                                   own[2 * g + 1].x, own[2 * g + 1].y, own[2 * g + 1].z, own[2 * g + 1].w};
+            uint32_t w0[8], w1[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t q = __builtin_amdgcn_permlanex16(o[i], o[i], 0x76543210u, 0xfedcba98u, false, false);
+                w0[i] = hi ? q : o[i];
+                w1[i] = hi ? o[i] : q;
+            }
+            vs_t a0, a1;
+            __builtin_memcpy(&a0, w0, 32);
+            __builtin_memcpy(&a1, w1, 32);
+#pragma unroll
+            for (int n = 0; n < NR; ++n) {
+                const int r = n * 16 + id16, z = (r >> 1) & 7;
+                const uint4 v[2] = {sw[r * 8 + ((g * 2) ^ z)], sw[r * 8 + ((g * 2 + 1) ^ z)]};
+                vs_t b;
+                __builtin_memcpy(&b, v, 32);
+                acc[0][n] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b, acc[0][n]);
+                acc[1][n] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b, acc[1][n]);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int n = 0; n < NR; ++n) {
+        const int nv = row0 + n * 16 + id16;
+        if (nv >= p.Nv) continue;
+        const Seg& sg = p.seg[seg_of(p, nv)];
+#pragma unroll
+        for (int m = 0; m < 2; ++m)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int tk = tok0 + wave * 32 + m * 16 + 2 * e + hi;
+                if (tk >= p.T) continue;
+                float* y = sg.Y + (int64_t) tk * sg.ldy + (nv - sg.row0);
+                *y = p.beta ? __fadd_rn(*y, acc[m][n][e]) : acc[m][n][e];
+            }
+    }
+#else
+    (void) p;
+#endif
+}
+
 // segs[i].row0 is filled here.  ws: device scratch of ws_bytes(T, Nv, K), free for the launch's duration on st.
 inline void run(const uint16_t* X, Seg* segs, int n, int64_t T, int64_t K, float beta, void* ws, hipStream_t st,
-                Guard* guard = nullptr) {
+                Guard* guard = nullptr, bool xpanel = false) {
     Args p{};
+    p.xpanel = xpanel;
     p.X = X;
     int Nv = 0;
     for (int i = 0; i < n; ++i) {
@@ -765,8 +883,13 @@ inline void run(const uint16_t* X, Seg* segs, int n, int64_t T, int64_t K, float
     if (::volta::is_gfx12() || ::volta::is_gfx11()) {
         (void) counts; (void) xs; (void) wsh; (void) lx; (void) lw; (void) xn; (void) wn; (void) tl; (void) g; (void) codes;
         const dim3 grid((unsigned) ((Nv + G12_BR - 1) / G12_BR), (unsigned) ((T + G12_BT - 1) / G12_BT));
-        if (::volta::is_gfx11() && (K & 63) == 0)
-            gemm_wmma_r3_bk64_kernel<<<grid, G12_NT, 0, st>>>(p);
+#if defined(BASALT_GFX11)
+        if (!xpanel && (K & 63) == 0 && Nv >= 2048 && T >= WT) {
+            gemm_wmma_wide_kernel<128><<<dim3((unsigned) ((Nv + 127) / 128), (unsigned) ((T + WT - 1) / WT)), 256, 0, st>>>(p);
+        } else
+#endif
+        if ((K & 63) == 0)
+            gemm_wmma_bk64_kernel<<<grid, G12_NT, 0, st>>>(p);
         else
             gemm_wmma_gfx12_kernel<<<grid, G12_NT, 0, st>>>(p);
         if (guard != nullptr) { guard->list = nullptr; guard->count = nullptr; }

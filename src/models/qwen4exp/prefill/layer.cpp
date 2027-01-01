@@ -79,7 +79,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                            (uint8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
             else if (bf)
                 hc_read(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs, m.xn16,
-                        nullptr, nullptr, T, m.cs);
+                        nullptr, nullptr, T, m.cs, nullptr, m.gemm.bf16_panels(m.xn16, T, LR, D));
             else
                 hc_read(m.Rb, nullptr, m.inj, (const float*) wn->data, (const uint16_t*) wi->data, EPS, m.grs, nullptr,
                         (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs);
@@ -96,7 +96,13 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             fg.tokens = (int) T;
             basalt::kernels::fp8_a8_gemm_f32(fg, m.lo, m.cs);
         } else if (bf) {
-            if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
+            if (m.gemm.bf16_panels(m.xn16, T, LR, D)) {   // as the hc read stored them
+                if (wd->kind != core::WeightKind::Bf16InF32 || !wd->data || wd->ne1 != LR || wd->ne0 != D) {
+                    err = "prefill: " + sd + " is not a resident BF16 tensor of the hc shape";
+                    return false;
+                }
+                m.gemm.bf16_w_panels(m.xn16, (const uint16_t*) wd->data, m.lo, T, LR, D);
+            } else if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
             gr_silu(m.lo, m.lo16, T, m.cs);
             if (wu->kind != core::WeightKind::Bf16InF32 || !wu->data || wu->ne1 != D || wu->ne0 != LR) {
                 err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
@@ -158,7 +164,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                            m.comb.Dm != nullptr ? &m.comb : nullptr);
             else if (wdn->i8 == nullptr)   // BF16 matrices: the BF16 image of the normed rows
                 hc_read(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs, m.xn16,
-                        nullptr, nullptr, T, m.cs, m.comb.Dm != nullptr ? &m.comb : nullptr);
+                        nullptr, nullptr, T, m.cs, m.comb.Dm != nullptr ? &m.comb : nullptr,
+                        m.gemm.bf16_panels(m.xn16, T, LR, D));
             else
                 hc_read(m.Rb, m.bo, m.inj, (const float*) wnn->data, (const uint16_t*) win->data, EPS, m.grs, nullptr,
                         (int8_t*) m.gemm.i8_plane(), i8::plane_scales(m.gemm.i8_plane(), T, D), T, m.cs,

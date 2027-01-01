@@ -259,6 +259,9 @@ private:
     // else allocates meanwhile.
     static constexpr uint64_t kOwnHeadroom = 1ull << 30;
     static constexpr uint64_t kOwnStayFree = 16ull << 30;   // the free memory beside kept buffers (own_may_stay)
+    // the same for a read's own buffers: less, since each round's start gives them back once memory is short, and taking
+    // some GiB anew for every prompt keeps the GPU waiting
+    static constexpr uint64_t kReadStayFree = 6ull << 30;
     // A read of at most this many tokens runs alone even while slots decode: they wait for it (a few seconds at
     // most) and it lends and reads as on an idle engine.  A longer read goes beside them, within the limits above,
     // and so does the rest of one that gave way to a shorter request (in its chunk).
@@ -391,7 +394,7 @@ private:
     void release_kept_own();
     /// Whether a read's own buffers may stay for the next one: an integrated GPU (allocating them again costs tens of
     /// milliseconds a prompt there) with far more free memory than the KV can ask for.  Asked again every round.
-    bool own_may_stay() const;
+    bool own_may_stay(uint64_t stay_free = kOwnStayFree) const;
     bool keep_own_ = false;            ///< another admission's read follows at once: a read keeps its own buffers for it (round_begin gives them back)
     bool read_no_split_ = false;       ///< the read in hand needs the main card alone (pictures, a slot's own table rows)
     int64_t mrope_cells() const { return o.max_context + 64; }

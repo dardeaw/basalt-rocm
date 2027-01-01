@@ -54,6 +54,10 @@ public:
     /// `bf16`, or, when W is an 8-bit copy standing for a BF16 matrix that is not
     /// in VRAM (hc_fused.hpp), the same product with W's row slices dequantized to BF16 in the scratch.
     void bf16_w(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0);
+    /// Whether `bf16_w_panels` runs here (RDNA3): `bf16_w` of an X stored in panels of 64 tokens (the last may be shorter), a
+    /// panel's 64-value columns one after the other, which a tile reads in one piece.  The same bits.
+    bool bf16_panels(const uint16_t* X, int64_t T, int64_t N, int64_t K) const;
+    void bf16_w_panels(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K);
 
     /// Up to three `bf16_w` products over the same X: Y_i[T, N_i] = X . W_i^T.  When every W_i is a resident BF16 matrix the
     /// thin kernel takes (at most 256 rows each), they run as ONE launch (X is read once); the same bits as separate calls.
@@ -91,8 +95,8 @@ public:
         int64_t ldy;
     };
     /// Products of one FP16 X [T][K] with Q8_0 matrices on the int8 tensor cores (prefill/q8_gemm.hpp): X rounded per
-    /// 32 values into the bound plane once, each W's codes and scales moved into planes in the scratch (in row slices
-    /// when it cannot hold them all), the FP32 sums stored, added or rounded once to BF16 by `epi`.
+    /// 32 values into the bound plane once, each W read as it is (prefill::q8::panels) or moved into planes in the
+    /// scratch (in row slices when it cannot hold them all), the FP32 sums stored, added or rounded once to BF16 by `epi`.
     void q8_multi(const uint16_t* X, int64_t T, int64_t K, const Q8Out* outs, int n, prefill::q8::Epilogue epi);
 
     /// Y = X . W^T on the int8 tensor cores (prefill/i8_gemm.hpp): X (`x_type` 1 FP16, 2 BF16) rounded to int8 per
@@ -127,6 +131,7 @@ public:
 #ifdef BASALT_VOLTA
     /// basalt-volta: k > 0 marks the next BF16 products as a router choosing k (bf16_multi: its segment 0): tokens near a
     /// top-k tie get their logits recomputed with the previous path's arithmetic, so no token's top-k set changes.  0 ends.
+    bool x_panel_ = false;   // the running product's X is in panels (bf16_w_panels)
     void topk_guard(int k) { topk_guard_ = k; }
 #endif
 private:

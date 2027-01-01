@@ -129,11 +129,11 @@ void gr_up_mix_q(const float* lo, int8_t* lq, float* ls, const int8_t* wq, const
         default: prefill_flash::gr_up_mix_q(lo, lq, ls, wq, ws, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream);
     }
 }
-void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs, uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
+void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs, uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb, bool panels) {
     switch (shape_index()) {
-        case kMoeShape: prefill_moe::hc_read(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb); break;
-        case kA3bShape: prefill_a3b::hc_read(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb); break;
-        default: prefill_flash::hc_read(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb);
+        case kMoeShape: prefill_moe::hc_read(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb, panels); break;
+        case kA3bShape: prefill_a3b::hc_read(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb, panels); break;
+        default: prefill_flash::hc_read(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb, panels);
     }
 }
 // the FP8 forms: the 2048-wide shape's (its packs' hc_fp8 section)

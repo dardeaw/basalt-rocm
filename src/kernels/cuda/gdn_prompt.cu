@@ -75,7 +75,7 @@ __host__ __device__ constexpr int fragment_index(int row, int col) {
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ float ex2(float x) {
     float y;
-#if defined(BASALT_GFX11) && defined(__HIP_DEVICE_COMPILE__)
+#if defined(BASALT_ROCM) && defined(__HIP_DEVICE_COMPILE__)
     // Single-instruction hardware exp2 (matches PTX ex2.approx.ftz.f32; avoids ROCm exp2f subnormal wrapper).
     // Verified on gfx1151: exact on 0, -0, -1, -100, -150, -inf -> 0.
     asm("v_exp_f32_e32 %0, %1" : "=v"(y) : "v"(x));
@@ -487,12 +487,12 @@ template <class In, int DV> struct alignas(16) Stage {
     QkTile qk;
     ControlTile control;
     In value[CK * DV];   // the stripe's conv inputs, [token][column] swizzled by value_index
-#ifdef BASALT_GFX11   // not GDN_R3: the host sizes the shared memory from this struct
+#ifdef BASALT_ROCM   // not the device's macro: the host sizes the shared memory from this struct
     alignas(16) __hip_bfloat16 k_t[S * CK];   // K^T[key][t] for ds_load_b128 in step2
 #endif
 };
 template <class In, int DV> struct ChunkShared {
-#ifdef BASALT_GFX11   // the barriers first: they stay under 32 KiB
+#ifdef BASALT_ROCM   // the barriers first: they stay under 32 KiB
     uint64_t full[ST], empty[ST];
     Stage<In, DV> stage[ST];
 #else
@@ -751,7 +751,7 @@ __device__ __forceinline__ void produce_volta(ChunkShared<In, DV>& sm, const In*
                 }
             }
         }
-#if defined(GDN_R3)
+#if defined(GDN_R3) || defined(__gfx1200__) || defined(__gfx1201__)
         __syncwarp();
         {
             const int cb = lane & 15, hi = lane >> 4;
@@ -917,13 +917,10 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
                                      *reinterpret_cast<const unsigned*>(&db2), *reinterpret_cast<const unsigned*>(&db3));
         const gdn_s8_t db = *reinterpret_cast<const gdn_s8_t*>(&dbu);
         const float decay = p.prefix[CK - 1];
-        const short* kk = reinterpret_cast<const short*>(sg.qk.k);
+        const short* kt = reinterpret_cast<const short*>(sg.k_t);
 #pragma unroll 2
         for (int m = 0; m < MT; ++m) {
-            gdn_s8_t ka;
-            const int key = m * 16 + id16;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) ka[i] = kk[vector_index(rbase + i, key)];
+            const gdn_s8_t ka = *reinterpret_cast<const gdn_s8_t*>(kt + (m * 16 + id16) * CK + rbase);
             st[m] = gdn_wmma_bf16(ka, db, st[m] * decay);
         }
         __syncwarp();
@@ -1422,7 +1419,8 @@ __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x
 // BF16 (yn16) with the token's largest |value| as stored (rowmax, for prefill::fp4_dense::quantize_amax).  Half: into
 // the FP16 copy (y16) and the FP32 rows (yn), either may be null.  I8: the token's row of an i8_gemm plane
 // (prefill/i8_rows.cuh), the codes at codes + t * HV * S and the scale at scales[t].
-enum class NormOut { E4M3, I8, Bf16, Half };
+// Bf16AsHalf: Bf16's values as FP16 rows (yn16; held at FP16's range), for a product that reads FP16.
+enum class NormOut { E4M3, I8, Bf16, Half, Bf16AsHalf };
 constexpr int kNormWarps = 16;
 template <class In, NormOut Out, int HV>
 __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(const In* __restrict__ z,
@@ -1469,8 +1467,13 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
                 m = fmaxf(m, fabsf(v[i][k]));
             } else {
                 const __hip_bfloat16 bv = __float2bfloat16_rn(val);
-                yn16[base + col] = bv;
-                m = fmaxf(m, fabsf(__bfloat162float(bv)));
+                const float bf = __bfloat162float(bv);
+                if constexpr (Out == NormOut::Bf16AsHalf)
+                    reinterpret_cast<uint16_t*>(yn16)[base + col] =
+                        __half_as_ushort(__float2half_rn(isnan(bf) ? bf : fminf(fmaxf(bf, -65504.0f), 65504.0f)));
+                else
+                    yn16[base + col] = bv;
+                m = fmaxf(m, fabsf(bf));
             }
         }
     }
@@ -1621,7 +1624,7 @@ template <class In, int HV>
 void recurrence_impl(float* state, float* history, const In* qkv, const float* conv_w, const float* gate,
                      const float* beta, const In* z, const float* gamma, float eps, void* work, __hip_bfloat16* y, uint16_t* y16,
                      int64_t T, void* stream, GdnGate act, float* yn, uint8_t* y8, float* y8_scale,
-                     uint16_t* yn16 = nullptr, float* rowmax = nullptr, int8_t* yq = nullptr, float* yq_scale = nullptr) {
+                     uint16_t* yn16 = nullptr, float* rowmax = nullptr, int8_t* yq = nullptr, float* yq_scale = nullptr, bool yn16_half = false) {
     if (T > 0) {
         constexpr int C = conv_channels<HV>();
         const hipStream_t s = (hipStream_t) stream;
@@ -1656,6 +1659,9 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
         else if (y8)
             gdn_out_norm_token_kernel<In, NormOut::E4M3, HV><<<(unsigned) T, NT, 0, s>>>(z, gamma, eps, y, y8, y8_scale, nullptr,
                                                                                     nullptr, nullptr, nullptr, act);
+        else if (yn16 && yn16_half)
+            gdn_out_norm_token_kernel<In, NormOut::Bf16AsHalf, HV><<<(unsigned) T, NT, 0, s>>>(
+                z, gamma, eps, y, nullptr, nullptr, reinterpret_cast<__hip_bfloat16*>(yn16), rowmax, nullptr, nullptr, act);
         else if (yn16)
             gdn_out_norm_token_kernel<In, NormOut::Bf16, HV><<<(unsigned) T, NT, 0, s>>>(
                 z, gamma, eps, y, nullptr, nullptr, reinterpret_cast<__hip_bfloat16*>(yn16), rowmax, nullptr, nullptr, act);
@@ -1682,15 +1688,15 @@ void gdn_recurrence(float* state, float* history, const float* qkv, const float*
 void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, const float* conv_w, const float* gate,
                          const float* beta, const uint16_t* z, const float* gamma, float eps, void* work, void* y, int64_t T,
                          void* stream, GdnGate act, uint8_t* y8, float* y8_scale, uint16_t* yn16, float* rowmax, int v_heads,
-                         int8_t* yq, float* yq_scale) {
+                         int8_t* yq, float* yq_scale, bool yn16_half) {
     const auto* qb = reinterpret_cast<const __hip_bfloat16*>(qkv);
     const auto* zb = reinterpret_cast<const __hip_bfloat16*>(z);
     if (v_heads == 32)
         recurrence_impl<__hip_bfloat16, 32>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__hip_bfloat16*>(y), nullptr, T, stream, act,
-                                           nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
+                                           nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale, yn16_half);
     else
         recurrence_impl<__hip_bfloat16, 48>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__hip_bfloat16*>(y), nullptr, T, stream, act,
-                                           nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
+                                           nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale, yn16_half);
 }
 
 void gdn_prompt_warm() {

@@ -638,7 +638,18 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
         case 0: break;
         case 1: HC8_DOWN_LAUNCH(1, rows, 1); HC8_UP_LAUNCH(1, up_grid); break;
         case 2: HC8_DOWN_LAUNCH(2, rows, 1); HC8_UP_LAUNCH(2, up_grid); break;
-        case 3: HC8_DOWN_LAUNCH(3, rows, 1); HC8_UP_LAUNCH(3, up_grid); break;
+        case 3:
+#if defined(BASALT_ROCM)
+            if (!d3) {   // two and one: about 50 us against 645 for the kernel of three (Radeon 8060S), the same values
+                HC8_DOWN_LAUNCH(2, rows, 1);
+                p.t_base += 2;
+                HC8_DOWN_LAUNCH(1, rows, 1);
+                p.t_base -= 2;
+                HC8_UP_LAUNCH(3, up_grid);
+                break;
+            }
+#endif
+            HC8_DOWN_LAUNCH(3, rows, 1); HC8_UP_LAUNCH(3, up_grid); break;
         case 4: HC8_DOWN_LAUNCH(4, rows, 1); HC8_UP_LAUNCH(4, up_grid); break;
         case 5: HC8_DOWN_LAUNCH(5, rows, 1); HC8_UP_LAUNCH(5, up_grid); break;
         case 6: HC8_DOWN_LAUNCH(6, rows, 1); HC8_UP_LAUNCH(6, up_grid); break;

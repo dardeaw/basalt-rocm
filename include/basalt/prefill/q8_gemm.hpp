@@ -37,7 +37,16 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
 
 /// `quantize` for 16-bit rows (`bf16` false: FP16 bits, true: BF16 bits): each value widened to fp32 exactly, then the
 /// same rule, so the planes are `quantize`'s of the widened rows bit for bit.
-void quantize_h(const uint16_t* x, bool bf16, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
+void quantize_h(const uint16_t* x, bool bf16, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream, bool panel = false);
+
+/// Whether a product of `rows` tokens can read its activations in panels (codes stored 128 rows at a time, the last panel
+/// possibly shorter, a panel's 64-value columns one after the other; `quantize_h` and `gemm_segmented` then take `panel`)
+/// and its weights straight from Q8_0 blocks (Segment).
+bool panels(int64_t rows);
+
+/// Whether `gemm_blocks_f16` runs here for `rows` tokens (RDNA3): the product of FP16 rows `x` [rows][w_cols] with Q8_0
+/// blocks (Segment.w, its `w_scales_t` unused), the activations not quantized.
+bool f16_blocks(int64_t rows);
 
 /// Rows [row0, row0 + rows) of a Q8_0 matrix (ggml's 34-byte blocks, `cols` values a row, a multiple of 32) as planes the
 /// gemm reads: the codes [rows][cols] at `codes` and the fp16 block scales transposed and zero-padded,
@@ -50,7 +59,8 @@ void from_q8_0(const void* blocks, int64_t row0, int64_t rows, int64_t cols, int
 enum class Epilogue { Store, Add, StoreBF16 };
 
 /// One weight matrix of a segmented product: int8 codes `w` [rows][w_cols] and coalesced fp16 scales `w_scales_t`
-/// [w_cols / 32][scale_plane_ld(rows)] built by `transpose_scales`.
+/// [w_cols / 32][scale_plane_ld(rows)] built by `transpose_scales`. Where `panels(rows)` holds, `w_scales_t` may be null: `w` is
+/// then the matrix's ggml Q8_0 blocks as they are.
 struct Segment {
     const int8_t* w;
     int64_t rows;
@@ -63,7 +73,10 @@ struct Segment {
 /// gemm of it alone would give (bitwise), in one launch. w_cols a multiple of 64; each segment's rows even and
 /// ld_dst >= rows (ld_dst even, dst 8-byte aligned).
 void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t rows, Epilogue epi,
-                    void* stream);
+                    void* stream, bool panel = false);
+
+void gemm_blocks_f16(const Segment* seg, int nseg, int64_t w_cols, const uint16_t* x, int64_t rows, Epilogue epi,
+                     void* stream);
 
 void gemm(const int8_t* w, const uint16_t* w_scales_t, int64_t w_rows, int64_t w_cols, const void* act, int64_t rows,
           float* dst, int64_t ld_dst, Epilogue epi, void* stream);

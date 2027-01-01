@@ -7,8 +7,8 @@
 namespace basalt::kernels::wgemm::detail {
 namespace {
 constexpr int RS = 64, CH = 128, MW = 1;
-#ifdef BASALT_GFX11
-// RDNA3 LDS opt-in is 64 KiB: ST=4 would need 64 KiB exactly (rejected by hipOccupancy).
+#ifdef BASALT_ROCM
+// The LDS opt-in is 64 KiB: ST=4 would need 64 KiB exactly (rejected by hipOccupancy).
 constexpr int ST = 3;
 #else
 constexpr int ST = 4;
@@ -32,8 +32,8 @@ const Kernel& f8(int kw, int nt) {
     static const Kernel k[3][4] = {{make_sliced<2, 1>(), make_sliced<2, 2>(), make_sliced<2, 4>(), make_sliced<2, 8>()},
                                    {make_sliced<4, 1>(), make_sliced<4, 2>(), make_sliced<4, 4>(), make_sliced<4, 8>()},
                                    {make_sliced<8, 1>(), make_sliced<8, 2>(), make_sliced<8, 4>(), make_sliced<8, 8>()}};
-#ifdef BASALT_GFX11
-// KW=8 stages need 73 KiB LDS, over the RDNA3 64 KiB opt-in.
+#ifdef BASALT_ROCM
+// KW=8 stages need 73 KiB LDS, over the 64 KiB opt-in.
     kw = kw > 4 ? 4 : kw;
 #endif
     return k[kw > 4 ? 2 : kw > 2 ? 1 : 0][nt > 4 ? 3 : nt > 2 ? 2 : nt > 1 ? 1 : 0];

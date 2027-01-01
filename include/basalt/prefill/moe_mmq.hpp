@@ -77,6 +77,11 @@ struct Product {
     /// Row i of the product reads row xq_ids[i] of the `xq_rows` rows in `xq` (no gather_q8); where bf16_out() says so.
     const int32_t* xq_ids = nullptr;
     int64_t xq_rows = 0;
+    /// The activations as FP16 rows `x16_ld` values apart in place of `xq` (x16_out); row i of the product reads row
+    /// xq_ids[i] (null: i) and, with BF16 output, is multiplied by x16_scale[i] (null: 1).
+    const uint16_t* x16 = nullptr;
+    int64_t x16_ld = 0;
+    const float* x16_scale = nullptr;
 };
 
 /// The gate/up rows before their experts' scales reach 1e5 and more: this brings them into FP16's range.
@@ -84,6 +89,10 @@ constexpr float kGuScale = 1.0f / 64.0f;
 
 /// Whether Context::run can write this product's rows as BF16 (every row count: such a product never takes MMQ).
 bool bf16_out(int type, int64_t w_rows, int64_t w_cols, int n);
+
+/// Whether Context::run can take this product's activations as FP16 rows (Product::x16), and `swiglu_f16` `n_ff` values.
+bool x16_out(int type, int64_t w_rows, int64_t w_cols);
+bool swiglu_f16_fits(int64_t n_ff);
 
 /// Optional per-expert NVFP4 FP32 scale tails {s_gate, s_up, s_down, 0} for `swiglu_clamped_quantize`.
 struct ClampedTails {
@@ -100,6 +109,10 @@ struct ClampedTails {
 void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff,
                              float limit, void* stream, const ClampedTails* tails = nullptr, bool exact_exp = false,
                              bool f16 = false);
+
+/// The SwiGLU of FP16 rows [rows][2 n_ff] (gate then up, times kGuScale) as FP16 rows over the gate half, each times a
+/// power of two whose inverse goes to `scale`: the down product's x16 (x16_ld = 2 n_ff) and x16_scale.
+void swiglu_f16(uint16_t* gu, float* scale, int64_t rows, int64_t n_ff, void* stream, const ClampedTails* tails = nullptr);
 
 /// Readies on the current device every tile `Context::run` may launch for weights of `ggml_type` with `w_rows` rows (its
 /// kernels loaded, their shared memory limit raised): done at a tile's first launch, that waits for the copies queued on
@@ -146,9 +159,10 @@ bool gather_native_group(const GatherGroup& g, size_t up_off, size_t gate_bytes,
                          size_t tail_off = 0, void* tail_dst = nullptr, size_t up_bytes = 0);
 /// The MMQ group's experts [first, n) read in place (Product::w_ptrs): expert q's gate matrix pointer to ptrs[q], its up
 /// matrix's (+up_off) to ptrs[kGatherGroupMax + q] and its down matrix's (+down_off) to ptrs[2 kGatherGroupMax + q], in ONE
-/// launch.  With `tail_dst`, expert q's 16-byte scale tail (at +tail_off in its blob) goes to tail_dst + 16 q.
+/// launch.  With `tail_dst`, expert q's 16-byte scale tail (at +tail_off in its blob) goes to tail_dst + 16 q.  `stride`:
+/// the entries from one of the three pointer tables to the next.
 void point_group(const GatherGroup& g, size_t up_off, size_t down_off, const void** ptrs, void* stream,
-                 size_t tail_off = 0, void* tail_dst = nullptr);
+                 size_t tail_off = 0, void* tail_dst = nullptr, int stride = kGatherGroupMax);
 /// A the engine-pack Q2_0 expert blob (codes and fp16 scales in separate planes, gate/up rows interleaved) into GGUF
 /// Q2_0 blocks: gate/up [1280, 2560] at `gu_dst` (rows stay interleaved), down [2560, 640] at `d_dst`.  Same values.
 void gather_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream);

@@ -13,19 +13,33 @@ All notable ROCm/HIP (`gfx1200`/`gfx1201`) port milestones, performance optimiza
 
 - RDNA3 cards run the NVFP4 experts on their own WMMA kernel, and the shared-memory and INT8 KV crashes there are fixed. The build picks the kernels from the gfx target; RDNA4 keeps its own.
 - RDNA3 prompt processing on the 35B: the recurrence, the prompt attention, the FP8 products and the NVFP4 experts now have their own matrix kernels, and the RDNA4-only ones are no longer called there. This fixes wrong output on prompts over about 76 tokens.
-- The 35B runs on RDNA3.5 (`gfx1151`): short and long prompts answer correctly with FP16, NVFP4 and INT8 KV. Radeon 8060S, 124 GiB shared memory, ROCm 7.2.4, `basalt serve --kv fp16 --ple-io ram --max-running 1 --max-context 262144`:
+- The 35B and the 125B run on RDNA3.5 (`gfx1151`) with FP16, NVFP4 and INT8 KV. Radeon 8060S (Ryzen AI MAX+ 395, 124 GiB shared memory), ROCm 7.2.4, `basalt serve --kv fp16 --max-running 1 --max-context 262144`, the 35B with `--ple-io ram --drafter dflash2`, the 125B with `--drafter mtp`; tok/s:
 
-| prompt | tok/s |
-|---|---:|
-| 4K | 2536 |
-| 8K | 2778 |
-| 16K | 2986 |
-| 32K | 2876 |
-| 64K | 2684 |
-| 128K | 2417 |
-| 250K | 2100 |
+| prompt | 35B | 125B |
+|---|---:|---:|
+| 2K | 2473 | 1390 |
+| 4K | 2856 | 1589 |
+| 8K | 3144 | 1660 |
+| 16K | 3281 | 1594 |
+| 32K | 3027 | 1529 |
+| 64K | 2840 | 1532 |
+| 128K | 2586 | 1469 |
+| 250K | 2218 | 1335 |
 
-  Prefill is the median of repeated runs. Decode with the DFlash2 drafter (`--drafter dflash2`), 256 tokens, mean of two runs: story 66, Fibonacci 145, code 158 tok/s.
+| decode, 512 tokens | 35B | 125B |
+|---|---:|---:|
+| story | 68 | 38 |
+| Fibonacci | 141 | 46 |
+| JSON | 125 | 46 |
+| code | 125 | 49 |
+| repeated sentence | 225 | 99 |
+
+  Prefill is one run, decode the mean of two.
+- 125B prefill on RDNA3.5: the experts stay on the GPU on shared memory, and the NVFP4 experts, the Q8 and BF16 products, the mixing layers and the prompt attention have faster kernels. The attention takes eight tokens at a time over two tiles at once, 18% faster than before.
+- Prefill reads the n-gram table once per chunk, so a row several tokens share is read from the SSD once. The first chunk's read starts beside the first layer.
+- The DFlash2 drafter starts on RDNA4. With it the 35B decodes structured output at 284 tok/s, from about 174 with the MTP drafter; prose is faster with MTP (RX 9070 16 GiB, ROCm 7.2.4, `basalt-bench --seed 1 -t conv,struct,prose -- --kv nvfp4 --max-context 262144`).
+- 35B prefill at 16K on the same card: 7205 to 7371 tok/s with NVFP4 KV and 7187 to 7282 with FP16 (means of two runs).
+- Tried and left out in the prompt attention: K read straight into registers, blocks of six waves, and grouping tokens by their selected keys.
 - RDNA3 prefill: prompt attention over the union of the selected blocks, the indexer's scores, the recurrence and the INT8 and BF16 products have faster kernels. RDNA4 keeps its own.
 - RDNA3 decode: the DFlash2 drafter's small products have their own kernel, about 7 to 1.8 ms a round.
 - Reading one of two elements of a register array no longer compiles to a search through the whole array on AMD. A verify window of 8 tokens takes 36.8 ms, from 45.9 with the drafter's kernel above (Radeon 8060S).

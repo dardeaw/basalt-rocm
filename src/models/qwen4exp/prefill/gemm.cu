@@ -593,7 +593,8 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
         if (workspace_ != nullptr && bf16s::fits(X, &sg, 1, T, K, beta, ws_bytes_)) {
             bf16s::Guard gd;
             gd.k = topk_guard_;
-            bf16s::run(X, &sg, 1, T, K, beta, workspace_, (hipStream_t) stream_, topk_guard_ > 0 && beta == 0.0f ? &gd : nullptr);
+            bf16s::run(X, &sg, 1, T, K, beta, workspace_, (hipStream_t) stream_, topk_guard_ > 0 && beta == 0.0f ? &gd : nullptr,
+                       x_panel_);
             const hipError_t e = hipGetLastError();
             if (e != hipSuccess) {
                 basalt::log::error("basalt", "prefill gemm: bf16s product: %s", hipGetErrorString(e));
@@ -603,6 +604,10 @@ void Gemm::product(int type, const uint16_t* X, const uint16_t* W, float* Y, int
         }
     }
 #endif
+    if (x_panel_) {
+        basalt::log::error("basalt", "prefill gemm: %lld tokens in panels have no kernel", (long long) T);
+        std::exit(1);
+    }
     if ((type == HIP_R_16BF || type == HIP_R_16F) && thin_fits(X, W, N, K, beta)) {
         thin(type == HIP_R_16F, X, W, Y, T, N, K, ldy, beta, (hipStream_t) stream_);
         return;
@@ -654,6 +659,24 @@ void Gemm::i8(const uint16_t* X, int x_type, const void* codes, const void* scal
               int64_t ldy, float beta) {
     const I8Out o{codes, scales, N, Y, ldy};
     i8_multi(X, x_type, T, K, &o, 1, beta != 0.0f ? prefill::i8::Epilogue::Add : prefill::i8::Epilogue::Store);
+}
+
+bool Gemm::bf16_panels(const uint16_t* X, int64_t T, int64_t N, int64_t K) const {
+#if defined(BASALT_VOLTA) && defined(BASALT_GFX11)
+    static const bool off = [] { const char* e = std::getenv("BASALT_BF16_PANELS"); return e != nullptr && *e == '0'; }();
+    bf16s::Seg sg{X, nullptr, N, (int) N, 0};
+    return !off && ::volta::is_gfx11() && X != nullptr && bf16s_on() && T >= 64 && K % 64 == 0 && workspace_ != nullptr &&
+           bf16s::fits(X, &sg, 1, T, K, 0.0f, ws_bytes_);
+#else
+    (void) X; (void) T; (void) N; (void) K;
+    return false;
+#endif
+}
+
+void Gemm::bf16_w_panels(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K) {
+    x_panel_ = true;
+    bf16_w(X, W, Y, T, N, K);
+    x_panel_ = false;
 }
 
 void Gemm::bf16_w(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy) {
@@ -764,7 +787,7 @@ void Gemm::q8_act(const uint16_t* X, int64_t T, int64_t K) {
         basalt::log::error("basalt", "prefill q8: %lld x %lld activations past the bound plane", (long long) T, (long long) K);
         std::exit(1);
     }
-    prefill::q8::quantize_h(X, false, T, K, K, i8_act_, stream_);
+    prefill::q8::quantize_h(X, false, T, K, K, i8_act_, stream_, prefill::q8::panels(T));
 }
 
 int64_t Gemm::q8_rows(int64_t N, int64_t K) const {
@@ -793,7 +816,8 @@ prefill::q8::Segment Gemm::q8_planes(const void* W_blocks, int64_t r0, int64_t n
 
 void Gemm::q8_multi(const uint16_t* X, int64_t T, int64_t K, const Q8Out* outs, int n, prefill::q8::Epilogue epi) {
     if (T <= 0 || n <= 0) return;
-    q8_act(X, T, K);   // once for every output
+    const bool f16 = prefill::q8::f16_blocks(T) && K % 64 == 0;
+    if (!f16) q8_act(X, T, K);   // once for every output
     const bool bf = epi == prefill::q8::Epilogue::StoreBF16;
     const auto out_ptr = [&](const Q8Out& o, int64_t r0) {
         return bf ? reinterpret_cast<float*>(static_cast<uint16_t*>(o.Y) + r0) : static_cast<float*>(o.Y) + r0;
@@ -801,6 +825,19 @@ void Gemm::q8_multi(const uint16_t* X, int64_t T, int64_t K, const Q8Out* outs, 
     const auto plane_bytes = [&](int64_t rows) {
         return (((size_t) rows * (size_t) K + 15) & ~size_t(15)) + ((prefill::q8::scale_plane_bytes(rows, K) + 15) & ~size_t(15));
     };
+    if (f16 || prefill::q8::panels(T)) {   // the blocks as they are, three outputs a launch
+        for (int i = 0; i < n; i += 3) {
+            prefill::q8::Segment sg[3];
+            const int m = std::min(3, n - i);
+            for (int j = 0; j < m; ++j) {
+                const Q8Out& o = outs[i + j];
+                sg[j] = prefill::q8::Segment{static_cast<const int8_t*>(o.W_blocks), o.N, nullptr, out_ptr(o, 0), o.ldy > 0 ? o.ldy : o.N};
+            }
+            if (f16) prefill::q8::gemm_blocks_f16(sg, m, K, X, T, epi, stream_);
+            else prefill::q8::gemm_segmented(sg, m, K, i8_act_, T, epi, stream_, true);
+        }
+        return;
+    }
     // every output's planes side by side in the scratch when they fit: one launch for up to three outputs
     size_t all = 0;
     for (int i = 0; i < n; ++i) all += plane_bytes(outs[i].N);

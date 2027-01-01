@@ -8,6 +8,7 @@
 #include "mmq/quantize.cuh"
 #ifdef BASALT_VOLTA
 #include "mmq/volta_hmma_nvfp4.cuh"
+#include "mmq/nvfp4_f16_rdna3.cuh"
 #include "mmq/volta_hmma_q6k.cuh"
 #ifdef BASALT_ROCM
 #include "mmq/gfx12_wmma_q8_0.cuh"
@@ -363,8 +364,32 @@ bool bf16_out(int type, int64_t w_rows, int64_t w_cols, int n) {
     return false;
 #endif
 }
+bool x16_out(int type, int64_t w_rows, int64_t w_cols) {
+#if defined(BASALT_VOLTA) && defined(BASALT_GFX11)
+    static const bool on = [] { const char* e = std::getenv("BASALT_NVFP4_X16"); return e == nullptr || e[0] != '0'; }();
+    return on && type == GGML_TYPE_NVFP4 && nvfp4_f16_r3::covers(w_rows, w_cols);
+#else
+    (void) type; (void) w_rows; (void) w_cols;
+    return false;
+#endif
+}
+bool swiglu_f16_fits(int64_t n_ff) { return n_ff % 128 == 0 && n_ff <= 1024; }   // whole waves, a block of at most 256
+
+void swiglu_f16(uint16_t* gu, float* scale, int64_t rows, int64_t n_ff, void* stream, const ClampedTails* tails) {
+    if (rows <= 0) return;
+    const ClampedTails t = tails ? *tails : ClampedTails{};
+    nvfp4_f16_r3::swiglu_kernel<<<(unsigned) rows, (unsigned) (n_ff / 4), 0, (hipStream_t) stream>>>(
+        gu, scale, (int) n_ff, reinterpret_cast<const float4*>(t.blobs), t.bounds, t.n);
+    ck(hipGetLastError(), "swiglu_f16");
+}
+
 void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;
+    if (p.x16 != nullptr) {
+        nvfp4_f16_r3::launch(p, (hipStream_t) stream);
+        ck(hipGetLastError(), "nvfp4_f16_rdna3");
+        return;
+    }
     if (p.type == kMxfp8) {
         if (p.n > kMxfp8Experts) {
             basalt::log::error("basalt", "prefill mmq: %d MXFP8 matrices in one product", p.n);
@@ -539,24 +564,24 @@ struct PointArgs {
     const uint8_t* blob[kGatherGroupMax];
 };
 __global__ void point_group_kernel(PointArgs pa, int first, int n, size_t up_off, size_t down_off, const void** ptrs,
-                                   size_t tail_off, uint8_t* tail_dst) {
+                                   size_t tail_off, uint8_t* tail_dst, int stride) {
     const int q = first + (int) threadIdx.x;
     if (q >= n) return;
     const uint8_t* b = pa.blob[q];
     ptrs[q] = b;
-    ptrs[kGatherGroupMax + q] = b + up_off;
-    ptrs[2 * kGatherGroupMax + q] = b + down_off;
+    ptrs[stride + q] = b + up_off;
+    ptrs[2 * stride + q] = b + down_off;
     if (tail_dst != nullptr)
         for (int i = 0; i < 16; ++i) tail_dst[16 * q + i] = b[tail_off + i];
 }
 
 void point_group(const GatherGroup& g, size_t up_off, size_t down_off, const void** ptrs, void* stream, size_t tail_off,
-                 void* tail_dst) {
+                 void* tail_dst, int stride) {
     if (g.n <= g.first) return;
     PointArgs pa{};
     for (int q = g.first; q < g.n; ++q) pa.blob[q] = g.blob[q];
     point_group_kernel<<<1, kGatherGroupMax, 0, (hipStream_t) stream>>>(pa, g.first, g.n, up_off, down_off, ptrs, tail_off,
-                                                                         (uint8_t*) tail_dst);
+                                                                         (uint8_t*) tail_dst, stride);
     ck(hipGetLastError(), "point_group");
 }
 

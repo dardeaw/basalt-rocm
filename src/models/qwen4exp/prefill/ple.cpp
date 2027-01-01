@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 #include <future>
+#include <thread>
 
 namespace basalt::prefill {
 using namespace detail;
@@ -36,9 +37,23 @@ bool Prefill::Run::ple_gather(int64_t c0, int buf, std::string& e) {
         return ss.ple.table->gather_rows(ids + a * basalt::kernels::PLE_N_HEADS, (size_t) (b - a),
                                          m.ple_emb_host[buf] + a * N, pe);
     };
-    constexpr int64_t kPerThread = 2048;
-    const int nt = (int) std::clamp<int64_t>(T / kPerThread, 1, 8);
+    // (a share is mostly the rows' decode: with too few threads the GPU waits for it before layer 1)
+    constexpr int64_t kPerThread = 512;
+    const int64_t most = std::clamp<int64_t>(std::thread::hardware_concurrency() / 2, 1, 16);
+    const int nt = (int) std::clamp<int64_t>(T / kPerThread, 1, most);
     if (nt == 1) return part(0, T, e);
+    if (ss.ple.table->direct()) {
+        // one request for the chunk: its shares repeat each other's rows, and the SSD's reads are what takes the time
+        uint32_t* const ids = m.ple_rows[buf].data();
+        int32_t pv[2] = {at(c0), at(c0 + 1)};
+        for (int64_t t = 0; t < T; ++t) {
+            const int32_t tok = (int32_t) tokens[c0 + t];
+            basalt::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts, ids + t * basalt::kernels::PLE_N_HEADS);
+            pv[0] = pv[1];
+            pv[1] = tok;
+        }
+        return ss.ple.table->gather_rows(ids, (size_t) T, m.ple_emb_host[buf], e, nt);
+    }
     std::vector<std::string> errs((size_t) nt);
     std::vector<std::future<bool>> fut;
     for (int w = 1; w < nt; ++w)

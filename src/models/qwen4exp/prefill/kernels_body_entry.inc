@@ -84,7 +84,14 @@ bool gr_up_mix_t(const uint16_t* lo16, const uint16_t* w_up, const RT* R, const 
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
 #if defined(BASALT_ROCM)
     static const bool wmma = [] { const char* e = std::getenv("BASALT_UPMIX_WMMA"); return !(e && e[0] == '0'); }();
-    if (wmma && mixed16_lo == nullptr && ::volta::is_gfx12()) {   // the WMMA kernel is a stub outside gfx12
+    if (wmma && mixed16_lo == nullptr && (::volta::is_gfx12() || ::volta::is_gfx11())) {   // the WMMA kernel is a stub elsewhere
+        static const bool wide = [] { const char* e = std::getenv("BASALT_UPMIX_WIDE"); return !(e && e[0] == '0'); }();
+        if (wide && ::volta::is_gfx11() && LR % 64 == 0 && T >= GX_BM) {
+            gr_up_mix_wide_kernel<RT><<<dim3(N / GW_BD, (unsigned) ((T + GX_BM - 1) / GX_BM)), 256, 0, (hipStream_t) stream>>>(
+                lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+            check("gr_up_mix_wide");
+            return true;
+        }
         gr_up_mix_wmma_kernel<RT><<<dim3(N / GW_BD, (unsigned) ((T + GW_BM - 1) / GW_BM)), GW_NT, 0, (hipStream_t) stream>>>(
             lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
         check("gr_up_mix_wmma");
@@ -220,20 +227,21 @@ void gr_up_mix_f8(const float* lo, uint8_t* lq, float* ls, const uint8_t* wq, co
 }
 template <bool F8>
 void hc_read_t(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
-               uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
+               uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb, bool panels = false) {
     if (T <= 0) return;
+    const int64_t pt = panels ? T : 0;
     const hipStream_t s = (hipStream_t) stream;
     if (cb != nullptr)
-        hc_read_kernel<true, true, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, *cb);
+        hc_read_kernel<true, true, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, nullptr, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, *cb, pt);
     else if (bo != nullptr)
-        hc_read_kernel<true, false, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
+        hc_read_kernel<true, false, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{}, pt);
     else
-        hc_read_kernel<false, false, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{});
+        hc_read_kernel<false, false, F8><<<(unsigned) T, 256 * HC, 0, s>>>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, HcCombine{}, pt);
     check("hc_read");
 }
 void hc_read(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps, float* rs,
-             uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {
-    hc_read_t<false>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb);
+             uint16_t* xn16, int8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb, bool panels) {
+    hc_read_t<false>(R, bo, inj, w_norm, w_inj, eps, rs, xn16, xq, xs, T, stream, cb, panels);
 }
 void hc_read_f8(uint16_t* R, const uint16_t* bo, float* inj, const float* w_norm, const uint16_t* w_inj, float eps,
                 float* rs, uint8_t* xq, float* xs, int64_t T, void* stream, const HcCombine* cb) {

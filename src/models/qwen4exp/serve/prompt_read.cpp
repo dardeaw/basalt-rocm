@@ -672,13 +672,13 @@ bool PromptRead::read_part(int64_t a0, int64_t b0, std::string& e) {
     return ok;
 }
 
-bool Engine::own_may_stay() const {
+bool Engine::own_may_stay(uint64_t stay_free) const {
     if (multi_gpu || pf_parts.size() != 1) return false;
     const basalt::core::OnDevice on(pf_parts[0].dev);
     if (!basalt::core::current_device_integrated()) return false;
     size_t free_b = 0, total_b = 0;
     if (basalt::core::gpu_mem_info(&free_b, &total_b) != hipSuccess) { (void) hipGetLastError(); return false; }
-    return (uint64_t) free_b >= ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + kOwnStayFree;
+    return (uint64_t) free_b >= ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + stay_free;
 }
 
 void Engine::release_kept_own() {
@@ -728,7 +728,7 @@ bool PromptRead::finish(const std::vector<uint32_t>& hist, std::string& e, bool 
     if (!(rt_.pf_parts.size() == 1 && rt_.begin_loan_return(rt_.pf_parts[0], hist)) && !refill(e)) return false;
     rt_.loan_part_complete_ = false;
     // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any
-    if (release_own && !rt_.keep_own_ && !rt_.own_may_stay())
+    if (release_own && !rt_.keep_own_ && !rt_.own_may_stay(rt_.kReadStayFree))
         for (PfPart& p : rt_.pf_parts) free_own(p);
     return true;
 }

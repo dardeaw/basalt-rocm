@@ -1,11 +1,11 @@
-// src/kernels/cuda/window_gemm_small_r3.cuh - wgemm's products of up to eight rows on gfx11, for a drafter's blocks
+// src/kernels/cuda/window_gemm_small.cuh - wgemm's products of up to eight rows on AMD cards, for a drafter's blocks
 // (Call::small).  window_gemm.cuh stages the weights in shared memory, which lets few of its blocks run at once on these
 // cards; here every lane keeps the 16 K values of its own of all the rows in registers and walks eight matrix rows over
 // them, so the matrices are read at memory speed.  A block is 32 matrix rows by four K segments, a warp eight rows of one
 // segment.  The sums are made in another order than window_gemm.cuh's, so a target's products do not take it.
 #pragma once
 
-#if defined(BASALT_GFX11)
+#if defined(BASALT_ROCM)
 
 #include "basalt/kernels/nvfp4_planes.hpp"
 
@@ -159,7 +159,7 @@ __global__ void __launch_bounds__(512) wgemm_small_kernel(const SmallArgs a) {
 
 // runs the call here when its shape fits; false: the caller's path
 inline bool gemm_small(const Call& c, const void* act, int T, hipStream_t s) {
-    static const bool on = [] { const char* e = std::getenv("BASALT_GFX11_DRAFT_GEMM"); return !e || std::atoi(e) != 0; }();
+    static const bool on = [] { const char* e = std::getenv("BASALT_DRAFT_GEMM"); return !e || std::atoi(e) != 0; }();
     if (!on || !c.small || T < 1 || T > kSmallT || c.K % kSmallK != 0 || c.epi == Epilogue::SwiGLU || c.act_out ||
         c.n < 1 || c.n > kMaxMatrices || (c.fmt != Format::Nvfp4 && c.fmt != Format::Bf16))
         return false;

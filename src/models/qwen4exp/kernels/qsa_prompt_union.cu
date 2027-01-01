@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <type_traits>
 
 // One translation unit on purpose.  A .cu file is one CUDA module, and a module loads as a whole at the first use of
 // any of its kernels (the engine loads kernels lazily).  The .cuh parts are this file's sections by role, included
@@ -37,16 +38,18 @@ namespace basalt::kernels {
 namespace {
 
 // ---- the union of a tile's selections: ascending blocks, a byte of membership per cell ----
+// NQ: the queries a tile takes (at most UQ), CAP: the blocks it holds
+template <int NQ, int CAP>
 __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
-                                                    int n_q, int cap, int limit, UnionTile* __restrict__ tiles) {
+                                                    int n_q, int cap, int limit, UnionTileOf<CAP>* __restrict__ tiles) {
     __shared__ unsigned bits[UWORDS];
     __shared__ int pre[UWORDS];
     __shared__ int wsum[8], wmax[8];
     const int t = threadIdx.x, lane = t & 31, w = t >> 5;
-    const int q = blockIdx.x * UQ + w;
-    const int n = q < n_q ? __ldg(steps + (size_t) q * kStepCount + kStepWidth) : 0;
+    const int q = blockIdx.x * NQ + w;
+    const int n = w < NQ && q < n_q ? __ldg(steps + (size_t) q * kStepCount + kStepWidth) : 0;
     const int32_t* my = ids + (size_t) q * cap;
-    UnionTile& tile = tiles[blockIdx.x];
+    UnionTileOf<CAP>& tile = tiles[blockIdx.x];
     int hi = n > 0 ? __ldg(my + n - 1) >> 2 : -1;
     if (lane == 0) wmax[w] = hi;
     __syncthreads();
@@ -103,7 +106,7 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
                 while (m) {
                     const int bit = __ffs(m) - 1;
                     m &= m - 1;
-                    if (r < UCAP) tile.blocks[r] = UnionBlock{b0 + i * 32 + bit, 0u};
+                    if (r < CAP) tile.blocks[r] = UnionBlock{b0 + i * 32 + bit, 0u};
                     ++r;
                 }
             }
@@ -114,7 +117,7 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
             const int cell = __ldg(my + i), b = (cell >> 2) - b0;
             if (b >= 0 && b < UWIN) {
                 const int r = pre[b >> 5] + __popc(bits[b >> 5] & ((1u << (b & 31)) - 1u));
-                if (r < UCAP) atomicOr(&tile.blocks[r].membership, 1u << (8 * (cell & 3) + w));
+                if (r < CAP) atomicOr(&tile.blocks[r].membership, 1u << (8 * (cell & 3) + w));
             }
         }
         base += total;
@@ -126,7 +129,7 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
     if (t == 0) {
         unsigned m = 0;
         for (int i = 0; i < 8; ++i) m |= (unsigned) wsum[i] << i;
-        tile.count = min(base, UCAP);
+        tile.count = min(base, CAP);
         tile.live = m;
     }
 }
@@ -320,24 +323,32 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
                          !pools.v_q51;
         const bool i8 = pools.k_q && pools.v_q && pools.k_scale && pools.v_scale && !pools.k_pool && !pools.v_pool &&
                         !pools.k_q4 && !pools.v_q4 && !pools.k_q80 && !pools.v_q51;
+        const bool h12 = s.n_head == (int64_t) 12 * s.n_head_kv;   // Flash-Next: twelve waves a tile
         if (off || (!nv4 && !f16 && !i8) || !pools.page_table || !q_full || !out16 || q_codes || !page_ok ||
-            s.head_dim != 256 || s.n_head != (int64_t) UHEADS * s.n_head_kv || s.idx_block != 4 || cap <= 0 || cap > 4 * 513 ||
+            s.head_dim != 256 || (s.n_head != (int64_t) UHEADS * s.n_head_kv && !h12) || s.idx_block != 4 || cap <= 0 || cap > 4 * 513 ||
             !ids || !steps || !scratch || scratch_bytes < qsa_prompt_union_scratch_bytes(n_q) ||
             (((uintptr_t) pools.k_q4 | (uintptr_t) pools.v_q4 | (uintptr_t) pools.k_pool | (uintptr_t) pools.v_pool |
               (uintptr_t) pools.k_q | (uintptr_t) pools.v_q) & 15) != 0 ||
-            !(f16 ? union_attn_r3_ready<UR3_FP16, false>() : i8 ? union_attn_r3_ready<UR3_INT8, false>() : union_attn_r3_ready<UR3_NVFP4, false>()))
+            !(h12   ? (f16 ? union_attn_r3_ready<UR3_FP16, false, 12>() : i8 ? union_attn_r3_ready<UR3_INT8, false, 12>() : union_attn_r3_ready<UR3_NVFP4, false, 12>())
+              : f16 ? union_attn_r3_ready<UR3_FP16, false>() : i8 ? union_attn_r3_ready<UR3_INT8, false>() : union_attn_r3_ready<UR3_NVFP4, false>()))
             return false;
         hipStream_t st = (hipStream_t) stream;
-        UnionTile* tiles = reinterpret_cast<UnionTile*>(((uintptr_t) scratch + 255) & ~(uintptr_t) 255);
-        const int groups = (int) ((n_q + UQ - 1) / UQ);
-        union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, ULIMIT, tiles);
-        if (union_order_on()) union_order_kernel<<<groups, 256, 0, st>>>(tiles);
-        auto* const kernel = f16  ? union_attn_r3_kernel<UR3_FP16, false>
-                             : i8 ? union_attn_r3_kernel<UR3_INT8, false>
-                                  : union_attn_r3_kernel<UR3_NVFP4, false>;
-        kernel<<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, sizeof(UnionR3Smem), st>>>(
-            q, pools, tiles, (int) n_q, (int) s.n_head_kv, __builtin_ctzll((unsigned long long) s.page_size), q_full, out16,
-            RowQ{nullptr, nullptr, nullptr, nullptr});
+        const uintptr_t at = ((uintptr_t) scratch + 255) & ~(uintptr_t) 255;
+        const auto run = [&](auto heads) {
+            constexpr int H = decltype(heads)::value, NQ = ur3_queries<H>, CAP = ur3_cap<H>;
+            auto* const tiles = reinterpret_cast<UnionTileOf<CAP>*>(at);
+            const unsigned groups = (unsigned) ((n_q + NQ - 1) / NQ);
+            union_kernel<NQ, CAP><<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, CAP, tiles);
+            if (union_order_on()) union_order_kernel<NQ, CAP><<<groups, 256, 0, st>>>(tiles);
+            auto* const kernel = f16  ? union_attn_r3_kernel<UR3_FP16, false, H>
+                                 : i8 ? union_attn_r3_kernel<UR3_INT8, false, H>
+                                      : union_attn_r3_kernel<UR3_NVFP4, false, H>;
+            kernel<<<dim3(groups, (unsigned) s.n_head_kv), NQ * H * 4, sizeof(UnionR3Smem<NQ * H>), st>>>(
+                q, pools, tiles, (int) n_q, (int) s.n_head_kv, __builtin_ctzll((unsigned long long) s.page_size), q_full, out16,
+                RowQ{nullptr, nullptr, nullptr, nullptr});
+        };
+        if (h12) run(std::integral_constant<int, 12>{});
+        else run(std::integral_constant<int, UHEADS>{});
         const hipError_t e = hipGetLastError();
         if (e != hipSuccess) {
             basalt::log::error("basalt", "qsa_prompt_attn_union (rdna3): %s", hipGetErrorString(e));
@@ -383,10 +394,10 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
     if (whole && gate && out16 && !q8 && !heads12 && n_q >= 160 && s.page_size >= 4 && (s.page_size & (s.page_size - 1)) == 0 &&
         (((uintptr_t) pools.k_pool | (uintptr_t) pools.v_pool) & 15) == 0 &&
         (fp4 ? union_attn_r3_ready<UR3_NVFP4, BF>() : union_attn_r3_ready<UR3_FP16, BF>())) {
-        union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, ULIMIT, tiles);
-        if (union_order_on()) union_order_kernel<<<groups, 256, 0, st>>>(tiles);
+        union_kernel<UQ, UCAP><<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, ULIMIT, tiles);
+        if (union_order_on()) union_order_kernel<UQ, UCAP><<<groups, 256, 0, st>>>(tiles);
         auto* const kernel = fp4 ? union_attn_r3_kernel<UR3_NVFP4, BF> : union_attn_r3_kernel<UR3_FP16, BF>;
-        kernel<<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, sizeof(UnionR3Smem), st>>>(
+        kernel<<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, sizeof(UnionR3Smem<UQ * UHEADS>), st>>>(
             q, pools, tiles, (int) n_q, (int) s.n_head_kv, __builtin_ctzll((unsigned long long) s.page_size), q_full, out16, rq);
         const hipError_t e = hipGetLastError();
         if (e != hipSuccess) {
@@ -409,7 +420,7 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
             const int v = e ? std::atoi(e) : ULIMIT;
             return v < 1 ? 1 : v > ULIMIT ? ULIMIT : v;
         }();
-        union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, limit, tiles);
+        union_kernel<UQ, UCAP><<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, limit, tiles);
         // the tiles within the cap walk their union; the wider ones take split-D, per query
 #if defined(BASALT_ROCM)
         if constexpr (!BF) {
@@ -449,7 +460,7 @@ bool qsa_prompt_union_nvfp4_ready() {
 
 void qsa_prompt_union_warm() {
     hipFuncAttributes a;
-    (void) hipFuncGetAttributes(&a, reinterpret_cast<const void*>(union_kernel));
+    (void) hipFuncGetAttributes(&a, reinterpret_cast<const void*>(union_kernel<UQ, UCAP>));
     (void) hipGetLastError();
     // the int8 and NVFP4 KV gated kernels: their first call otherwise loads them inside the first prompt
     (void) union_attn_ready<true, true, true>();

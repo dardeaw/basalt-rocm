@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <memory>
+#include <future>
 #include <thread>
 #include <vector>
 #include <stdexcept>
@@ -631,14 +632,23 @@ GatherPool& gather_pool() { static GatherPool* p = new GatherPool; return *p; }
 void ple_gather_set_capture_delay_us(double us) { GatherPool::capture_delay_us.store(us); }
 #endif
 
-bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
+bool PleTable::direct() const { return impl_->mode == PleIo::Direct && impl_->reader.is_open(); }
+
+bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, int decoders) {
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
         // own ticket and own buffer: nothing here touches the decode path's ring or single-token slot
         std::vector<uint8_t> raw(n * impl_->rb);
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;
-        for (size_t i = 0; i < n; ++i) impl_->decode(rows[i], raw.data() + i * impl_->rb, out + i * impl_->hd);
+        const auto decode = [&](size_t a, size_t b) {
+            for (size_t i = a; i < b; ++i) impl_->decode(rows[i], raw.data() + i * impl_->rb, out + i * impl_->hd);
+        };
+        const size_t nd = (size_t) std::max(decoders, 1);
+        std::vector<std::future<void>> parts;
+        for (size_t w = 1; w < nd; ++w) parts.push_back(std::async(std::launch::async, decode, n * w / nd, n * (w + 1) / nd));
+        decode(0, n / nd);
+        for (std::future<void>& p : parts) p.get();
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }

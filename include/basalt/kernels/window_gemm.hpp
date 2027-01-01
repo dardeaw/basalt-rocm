@@ -77,8 +77,8 @@ struct Call {
     Matrix m[kMaxMatrices];
     int n = 1;
     Epilogue epi = Epilogue::Store;
-    bool small = false;        // a drafter's product of few rows, whose bits may depend on the row count: gfx11 runs it in
-                               // window_gemm_small_r3.cuh, the other cards as any call
+    bool small = false;        // a drafter's product of few rows, whose bits may depend on the row count: AMD cards run it
+                               // in window_gemm_small.cuh, the others as any call
     void* act_out = nullptr;   // SwiGLU: h also as bf16 rows for the next product ([16][rows], act_bytes(rows)); m[0].y may be null
 };
 

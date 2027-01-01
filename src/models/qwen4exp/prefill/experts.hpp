@@ -139,6 +139,15 @@ struct Prefill::Run::Chunk::Experts {
         return false;
 #endif
     }
+    // gu_f16's products on the FP16 rows themselves, nothing quantized: the rows of `mixed` by token, and the SwiGLU's rows
+    // over the group's gate rows.  One product for gate and up.
+    bool x16() const {
+        const auto& f = lay.fmt[(size_t) l];
+        return gu_f16() && !m.mixed32_ok && m.mixed_h != nullptr && mmq_ut == mmq_gt &&
+               f.up_off == mmq::matrix_bytes(mmq_gt, FF, N) && mmq::x16_out(mmq_gt, 2 * FF, N) &&
+               mmq::x16_out(mmq_dt, N, FF) && mmq::swiglu_f16_fits(FF);
+    }
+    bool use_x16 = false;   // x16() as prepare_products found it
     // CPU results form the last rows_cpu rows of Dm.
     std::vector<char> on_cpu;
     std::future<bool> cpu_fut;
@@ -163,6 +172,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     bool compute_fp4(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_mx8(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_mmq(size_t j, const uint8_t* blob_dev, int slot);
+    bool compute_layer(size_t j, const uint8_t* blob_dev);
     bool compute_fp16(size_t j, const uint8_t* blob_dev, int slot);
     const uint8_t* resident_blob(size_t j);
     bool walk();
@@ -270,13 +280,15 @@ struct Prefill::Run::Chunk::Experts::Group {
 #endif
     const bool in_place = use_mmq && !fp4_l && (!stream_all || (kStreamInPlace && m.ring >= 2 * MMQ_GROUP)) &&
                           lay.native && MMQ_GROUP <= mmq::kGatherGroupMax &&
-                          mmq::read_past_bytes(mmq_gt, N) == 0 && mmq::read_past_bytes(mmq_ut, N) == 0 &&
-                          mmq::read_past_bytes(mmq_dt, FF) == 0;
+                          (experts.gu_f16() ||   // both products on the kernel that reads whole blocks only
+                           (mmq::read_past_bytes(mmq_gt, N) == 0 && mmq::read_past_bytes(mmq_ut, N) == 0 &&
+                            mmq::read_past_bytes(mmq_dt, FF) == 0));
     const bool group_gather = stream_all && use_mmq && lay.native && !in_place &&
                               MMQ_GROUP <= mmq::kGatherGroupMax;
     mmq::GatherGroup gg;
     int gg_slots[MMQ_GROUP];
     int gg_nslots = 0;   // ring slots gathered by the next flush
+    bool whole = false;  // use_x16 with every expert of the layer resident: one launch a product for all of them (compute_layer)
     // the FP4 (and MXFP8) path's open group: its experts' blobs (read in place until the down product is done)
     const uint8_t* fp4_blob[MMQ_GROUP];
     size_t fp4_j0 = 0;

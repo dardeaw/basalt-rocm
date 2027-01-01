@@ -9,6 +9,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
+#include "wait_event.hpp"
 #include <algorithm>
 #include <string>
 #include <vector>
@@ -109,7 +110,7 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     core::progress_at("reading the prompt (batched): waiting for the GPU (attention, router) at layer",
                       l, p0);
     // the CPU's share also reads the FP32 rows widened above: it waits for the whole stream
-    if ((sent && !cpu_maybe ? hipEventSynchronize(m.ids_ev) : hipStreamSynchronize(m.cs)) != hipSuccess) {
+    if ((sent && !cpu_maybe ? host_wait(m.ids_ev) : hipStreamSynchronize(m.cs)) != hipSuccess) {
         err = "prefill: waiting for expert routing failed";
         return false;
     }
