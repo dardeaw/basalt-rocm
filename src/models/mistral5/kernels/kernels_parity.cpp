@@ -494,6 +494,24 @@ void test_gdp() {
             expect(eo < 1e-3 && es < 1e-3, "gdp_scan_prompt of 2048 rows");
             for (float* p : {l_S, l_S2, l_o}) hipFree(p);
         }
+        {   // the same chunk again and again: the same bits every time, or a wave read what another had already overwritten
+            const size_t ns = (size_t) full.heads * kGdpV * kGdpK, no = (size_t) RB * full.heads * kGdpV;
+            const int reps = 200;
+            const std::vector<float> zero(ns, 0.f);
+            float *l_S = dev(zero), *l_z = dev(zero), *l_o = zeros<float>(no);
+            std::vector<float> o0, s0;
+            int differ = 0;
+            gdp_gram(b_conv, b_abw, LW, RB, full, nullptr);
+            for (int i = 0; i < reps; ++i) {
+                gdp_scan_prompt(b_conv, b_abw, LW, l_z, l_S, RB, full, l_o, nullptr);
+                auto o = host(l_o, no), e = host(l_S, ns);
+                if (i == 0) o0 = std::move(o), s0 = std::move(e);
+                else differ += std::memcmp(o.data(), o0.data(), no * 4) != 0 || std::memcmp(e.data(), s0.data(), ns * 4) != 0;
+            }
+            std::printf("gdp_scan_prompt repeated: %d of %d runs differ\n", differ, reps);
+            expect(differ == 0, "gdp_scan_prompt repeats its bits");
+            for (float* p : {l_S, l_z, l_o}) hipFree(p);
+        }
         gdp_gram(b_conv, b_abw, LW, RB, full, nullptr);
         std::printf("bench gdp_gram 2048 rows x 24 heads: %.0f us\n", time_us([&] { gdp_gram(b_conv, b_abw, LW, RB, full, nullptr); }, 5));
         std::printf("bench gdp_scan_prompt 2048 rows x 24 heads: %.0f us\n",
@@ -806,6 +824,72 @@ void test_topk_split() {
     }
 }
 
+#if defined(BASALT_ROCM)
+// bf16_gemm and its batches against sums in double, and a row's bits alone against the same row among others.
+void test_bf16_gemm() {
+    constexpr int H = 3, hd = 128, W = H * hd, rows = 150, n = 205, ld_y = 211;
+    std::mt19937 g(71);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    const auto codes = [&](size_t count) {
+        std::vector<uint16_t> v(count);
+        for (uint16_t& c : v) {
+            const float f = nd(g);
+            uint32_t u;
+            std::memcpy(&u, &f, 4);
+            c = (uint16_t) (u >> 16);
+        }
+        return v;
+    };
+    const auto x = codes((size_t) rows * W), w = codes((size_t) n * W);
+    uint16_t *d_x = dev(x), *d_w = dev(w);
+    // y [rows][ld_y] against x rows [K] at ld W, w rows [K] at ld W, both from value `at` on
+    const auto worst = [&](const std::vector<float>& y, size_t y0, int at, int K, double scale) {
+        double e = 0;
+        for (int r = 0; r < rows; ++r)
+            for (int c = 0; c < n; ++c) {
+                double want = 0, mag = 1e-30;
+                for (int k = 0; k < K; ++k) {
+                    const double t = (double) bf16(x[(size_t) r * W + at + k]) * bf16(w[(size_t) c * W + at + k]);
+                    want += t, mag += std::fabs(t);
+                }
+                e = std::max(e, std::fabs(y[y0 + (size_t) r * ld_y + c] - want * scale) / (mag * scale));
+            }
+        return e;
+    };
+    const size_t ny = (size_t) rows * ld_y;
+    float* d_y = zeros<float>(ny * H);
+    if (!bf16_gemm(d_w, n, W, d_x, rows, d_y, ld_y, false, nullptr)) {
+        std::printf("bf16_gemm: no matrix units on this target\n");
+    } else {
+        const auto once = host(d_y, ny);
+        bf16_gemm(d_w, n, W, d_x, rows, d_y, ld_y, true, nullptr);
+        const double e1 = worst(once, 0, 0, W, 1), e2 = worst(host(d_y, ny), 0, 0, W, 2);
+        int differ = 0;
+        for (int r : {0, 15, 16, 127, 128, rows - 1}) {
+            bf16_gemm(d_w, n, W, d_x + (size_t) r * W, 1, d_y, ld_y, false, nullptr);
+            differ += std::memcmp(host(d_y, n).data(), once.data() + (size_t) r * ld_y, n * 4) != 0;
+        }
+        bf16_gemm_batch(d_w, n, hd, d_x, rows, d_y, ld_y, false, {H, W, W, hd, hd, (int64_t) ny, 0.25f}, nullptr);
+        const auto y = host(d_y, ny * H);
+        double e3 = 0;
+        for (int h = 0; h < H; ++h) e3 = std::max(e3, worst(y, h * ny, h * hd, hd, 0.25));
+        std::printf("bf16_gemm: worst error over the sum of magnitudes %.2e, accumulated %.2e, batched %.2e; %d rows alone differ\n", e1, e2, e3, differ);
+        expect(e1 < 1e-6 && e2 < 1e-6 && e3 < 1e-6, "bf16_gemm against double sums");
+        expect(differ == 0, "bf16_gemm: a row alone has the bits it has among others");
+    }
+    // the values by column
+    constexpr int ld = 192;
+    uint16_t* d_t = zeros<uint16_t>((size_t) W * ld);
+    v_turn_values(d_x, rows, H, hd, ld, d_t, nullptr);
+    const auto t = host(d_t, (size_t) W * ld);
+    bool ok = true;
+    for (int c = 0; c < W; ++c)
+        for (int r = 0; r < ld; ++r) ok = ok && t[(size_t) c * ld + r] == (r < rows ? x[(size_t) r * W + c] : 0);
+    expect(ok, "v_turn_values");
+    for (void* q : {(void*) d_x, (void*) d_w, (void*) d_y, (void*) d_t}) hipFree(q);
+}
+#endif
+
 // ---- 4. the vision glue ---------------------------------------------------------------------------------------------
 void test_vision() {
     const int gx = 6, gy = 4, rows = gx * gy, heads = 2, hd = 64;
@@ -995,6 +1079,9 @@ int main() {
         test_sdsa(KvFmt::Int8);
         test_topk_split();
         test_vision();
+#if defined(BASALT_ROCM)
+    test_bf16_gemm();
+#endif
         test_head_screen();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());

@@ -13,9 +13,13 @@ LLVM = pathlib.Path("/opt/rocm/lib/llvm/bin")
 # per target: the object, and the kernels in it that must hold WMMA instructions
 KERNELS = {"gfx11": [("moe_mmq.cu.o", "volta_hmma_nvfp4.*kernel_gfx11"), ("moe_mmq.cu.o", "nvfp4_wmma_r3.*kernel"),
                      ("gdn_prompt.cu.o", "gdn_chunk_kernel"),
-                     ("qsa_prompt_attn*.o", "prompt_attn_warp_kernel_r3")],
+                     ("qsa_prompt_attn*.o", "prompt_attn_warp_kernel_r3"),
+                     ("ops.cu.o", "(bf16_gemm|gdp_scan_wy)_kernel"),
+                     ("sdsa.cu.o", "(idx_scores|attend_rows_wmma)_kernel")],
            "gfx12": [("moe_mmq.cu.o", "volta_hmma_nvfp4.*kernel"), ("moe_mmq.cu.o", "gfx12_wmma_q8_0.*kernel"),
-                     ("gdn_prompt.cu.o", "gdn_chunk_kernel")]}
+                     ("gdn_prompt.cu.o", "gdn_chunk_kernel"),
+                     ("ops.cu.o", "(bf16_gemm|gdp_scan_wy)_kernel"),
+                     ("sdsa.cu.o", "(idx_scores|attend_rows_wmma)_kernel")]}
 
 
 def disassembly(obj, gfx):

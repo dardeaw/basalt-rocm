@@ -135,10 +135,21 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
 void gdp_scan_layers(const float* conv, int64_t conv_stride, const float* ab, int64_t ab_stride, int64_t ld_ab, float* state,
                      int layers, int rows, const GdpShape& s, void* stream);
 #if defined(BASALT_ROCM)
-/// y [rows][ld_y] (+)= x [rows][K] . w [n_out][K]^T, BF16 (as uint16_t) in, FP32 sums, on RDNA4's matrix units. False, and
+/// `count` products of one shape: the rows of w and x ld_w and ld_x values apart, product z at w + z sw, x + z sx, y + z sy.
+/// `scale` multiplies a result that is not accumulated.
+struct Bf16Batch {
+    int count;
+    int64_t ld_w, ld_x, sw, sx, sy;
+    float scale;
+};
+/// y [rows][ld_y] (+)= x [rows][K] . w [n_out][K]^T, BF16 (as uint16_t) in, FP32 sums, on RDNA4's or RDNA3's matrix units. False, and
 /// nothing launched, when K is no multiple of 64.
 bool bf16_gemm(const uint16_t* w, int n_out, int K, const uint16_t* x, int rows, float* y, int64_t ld_y, bool accumulate,
                void* stream);
+bool bf16_gemm_batch(const uint16_t* w, int n_out, int K, const uint16_t* x, int rows, float* y, int64_t ld_y, bool accumulate,
+                     const Bf16Batch& b, void* stream);
+/// v [rows][heads * hd] as [heads][hd][ld], zeros past `rows` (ld >= rows).
+void v_turn_values(const uint16_t* v, int rows, int heads, int hd, int ld, uint16_t* out, void* stream);
 #endif
 /// A prompt slice's records for gdp_scan_prompt: per row and head the decay, the betas, the inner products k_i . k_j (i < j,
 /// pair order (0,1), (0,2) .. (n-2,n-1)) and k_j . q of the rows gdp_prep left in `conv`, in 16 floats at
@@ -244,8 +255,8 @@ void v_rms_bf16(const float* x, const float* w, int rows, int n, float eps, uint
 /// i < hd / 4, else by x * f(2(i - hd / 4) + 1), f(m) = theta^(-2m / hd).
 void v_qkv_rope(const float* qkv, int rows, int gx, int heads, int hd, float theta, uint16_t* q, uint16_t* k, uint16_t* v,
                 void* stream);
-/// Softmax of each of `rows` rows of n fp32 scores to BF16 probabilities.
-void v_softmax_bf16(const float* s, int64_t rows, int n, uint16_t* p, void* stream);
+/// Softmax of each of `rows` rows of n fp32 scores to BF16 probabilities, rows `ld_p` apart (0: n), zeros past n.
+void v_softmax_bf16(const float* s, int64_t rows, int n, uint16_t* p, void* stream, int ld_p = 0);
 /// silu(gu[r][0..f)) * gu[r][f..2f) to BF16 [rows][f].
 void v_swiglu(const float* gu, int rows, int f, uint16_t* out, void* stream);
 /// The 2x2 merge's input: rows [gy * gx][w] (BF16) to [(gy / 2) * (gx / 2)][w * 4], a merged row holding each channel's
