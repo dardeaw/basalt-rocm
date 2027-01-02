@@ -42,6 +42,26 @@ All notable ROCm/HIP (`gfx1200`/`gfx1201`) port milestones, performance optimiza
 - Tried and left out in the prompt attention: K read straight into registers, blocks of six waves, and grouping tokens by their selected keys.
 - RDNA3 prefill: prompt attention over the union of the selected blocks, the indexer's scores, the recurrence and the INT8 and BF16 products have faster kernels. RDNA4 keeps its own.
 - Mistral 5 Nano runs on RDNA3 past 2000 prompt tokens: the MXFP8 and MXFP4 experts, the recurrence, the sparse attention, the index scores and the BF16 products have their own matrix kernels there, and decode reads MXFP8 weights as FP16 pairs. The image encoder uses the same BF16 products in place of hipBLAS.
+- Mistral 5 Nano on RDNA3.5 (`gfx1151`): new prompt kernels for the experts, the indexer, the attention and the BF16 products, and a decode path that skips the experts' zero activations and picks a token from a 4-bit copy of the head. Images and MTP drafts work. Radeon 8060S (Ryzen AI MAX+ 395, 128 GB shared memory), ROCm 7.2.4, `basalt serve --kv int8 --max-running 1`, prefill with `--max-context 262144`, decode with `--max-context 32768`; tok/s, one run:
+
+| prompt | prefill |
+|---|---:|
+| 2K | 1898 |
+| 4K | 2052 |
+| 9K | 2235 |
+| 17K | 2204 |
+| 35K | 2226 |
+| 70K | 2111 |
+| 140K | 2068 |
+
+| decode, up to 512 tokens | |
+|---|---:|
+| technical prose | 67 |
+| JSON | 88 |
+| code | 91 |
+| HTML | 96 |
+
+- Mistral 5 Nano: the recurrence could read a row another wave had already written, on RDNA3 and RDNA4. It no longer can.
 - ROCm: the engine waits for the driver to have released VRAM back before it allocates again. An allocation made too early had the driver move part of the expert cache away while the card still used it, and every later answer was `<unk>`.
 - RDNA3 decode: the DFlash2 drafter's small products have their own kernel, about 7 to 1.8 ms a round.
 - Reading one of two elements of a register array no longer compiles to a search through the whole array on AMD. A verify window of 8 tokens takes 36.8 ms, from 45.9 with the drafter's kernel above (Radeon 8060S).
