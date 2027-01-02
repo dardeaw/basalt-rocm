@@ -33,7 +33,17 @@ uint64_t os_available_memory() {
 }
 uint64_t os_pinnable_memory() { return os_available_memory(); }
 }  // namespace
+bool driver_vram(const char*, uint64_t&, uint64_t&) { return false; }
 #else
+bool driver_vram(const char* pci_bus, uint64_t& free_bytes, uint64_t& total_bytes) {
+    const std::string dir = std::string("/sys/bus/pci/devices/") + pci_bus + "/mem_info_vram_";
+    uint64_t used = 0, total = 0;
+    if (!(std::ifstream(dir + "used") >> used) || !(std::ifstream(dir + "total") >> total) || total == 0) return false;
+    total_bytes = total;
+    free_bytes = total > used ? total - used : 0;
+    return true;
+}
+
 namespace {
 // One "<key>: <n> kB" line of /proc/meminfo in bytes (0 when absent).
 uint64_t meminfo_bytes(const char* key) {

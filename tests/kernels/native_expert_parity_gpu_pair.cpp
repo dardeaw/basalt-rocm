@@ -4,7 +4,7 @@ namespace native_expert_parity_test {
 
 // The three ways and the dequantizers for one expert blob; returns the number of failed checks.
 int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
-               cudaStream_t s) {
+               hipStream_t s) {
     int failures = 0;
     const int64_t H = f.n_embd, FF = f.n_ff;   // the layer's own shape, not the file's default
     const float limit = f.swiglu_limit;
@@ -300,33 +300,33 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         float* dout;
         unsigned long long* dptr;
         int32_t *dstart, *dn, *ddst, *dtok;
-        cudaMalloc(&dblob, blob.size());
-        cudaMalloc(&dx, x.size() * 4);
-        cudaMalloc(&dxq, (size_t) NT * H / 32 * 36);
-        cudaMalloc(&dscr, basalt::kernels::native_expert_scratch_bytes(NT, FF));
-        cudaMalloc((void**) &dout, (size_t) NT * H * 4);
-        cudaMalloc((void**) &dptr, 8);
-        cudaMalloc((void**) &dstart, 8);
-        cudaMalloc((void**) &dn, 4);
-        cudaMalloc((void**) &ddst, NT * 4);
-        cudaMalloc((void**) &dtok, NT * 4);
-        cudaMemcpy(dblob, blob.data(), blob.size(), cudaMemcpyHostToDevice);
-        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+        hipMalloc(&dblob, blob.size());
+        hipMalloc(&dx, x.size() * 4);
+        hipMalloc(&dxq, (size_t) NT * H / 32 * 36);
+        hipMalloc(&dscr, basalt::kernels::native_expert_scratch_bytes(NT, FF));
+        hipMalloc((void**) &dout, (size_t) NT * H * 4);
+        hipMalloc((void**) &dptr, 8);
+        hipMalloc((void**) &dstart, 8);
+        hipMalloc((void**) &dn, 4);
+        hipMalloc((void**) &ddst, NT * 4);
+        hipMalloc((void**) &dtok, NT * 4);
+        hipMemcpy(dblob, blob.data(), blob.size(), hipMemcpyHostToDevice);
+        hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice);
         const unsigned long long p = (unsigned long long) dblob;
         const int32_t st[2] = {0, NT}, one = 1, idx[NT] = {0, 1, 2};
-        cudaMemcpy(dptr, &p, 8, cudaMemcpyHostToDevice);
-        cudaMemcpy(dstart, st, 8, cudaMemcpyHostToDevice);
-        cudaMemcpy(dn, &one, 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(ddst, idx, NT * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(dtok, idx, NT * 4, cudaMemcpyHostToDevice);
+        hipMemcpy(dptr, &p, 8, hipMemcpyHostToDevice);
+        hipMemcpy(dstart, st, 8, hipMemcpyHostToDevice);
+        hipMemcpy(dn, &one, 4, hipMemcpyHostToDevice);
+        hipMemcpy(ddst, idx, NT * 4, hipMemcpyHostToDevice);
+        hipMemcpy(dtok, idx, NT * 4, hipMemcpyHostToDevice);
         auto gpu_run = [&](float* out, int width) {   // the limited layer goes through the clamped kernel, as the model does
             if (limit > 0.f) basalt::kernels::native_expert_grouped_clamped(L, limit, dptr, dstart, dn, ddst, dtok, 1, width, dxq, dscr, out, s);
             else             basalt::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, width, dxq, dscr, out, s);
         };
         basalt::kernels::quantize_q8_1_rows((const float*) dx, NT, H, dxq, s);
         gpu_run(dout, NT);
-        cudaStreamSynchronize(s);
-        cudaMemcpy(got_g.data(), dout, got_g.size() * 4, cudaMemcpyDeviceToHost);
+        hipStreamSynchronize(s);
+        hipMemcpy(got_g.data(), dout, got_g.size() * 4, hipMemcpyDeviceToHost);
         {   // the kernels that decode a weight part once for the NT entries, bitwise vs the per-entry ones (
             // the formats without a decode-once split take the per-entry kernels either way)
             std::vector<float> old_g(got_g.size());
@@ -334,8 +334,8 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             basalt::kernels::iq_set_old_kernels(!was);
             gpu_run(dout, NT);
             basalt::kernels::iq_set_old_kernels(was);
-            cudaStreamSynchronize(s);
-            cudaMemcpy(old_g.data(), dout, old_g.size() * 4, cudaMemcpyDeviceToHost);
+            hipStreamSynchronize(s);
+            hipMemcpy(old_g.data(), dout, old_g.size() * 4, hipMemcpyDeviceToHost);
             const bool same = std::memcmp(old_g.data(), got_g.data(), got_g.size() * 4) == 0;
             std::printf("          gpu decode-once vs per-entry kernels: %s\n", same ? "bitwise equal" : "MISMATCH");
             if (!same) ++failures;
@@ -344,12 +344,12 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             // Compare each row in isolation and in reverse routing order with its original batch position.
             std::vector<float> actual(got_g.size());
             auto check_order = [&](const int32_t* tokens, int width) {
-                cudaMemcpy(dstart + 1, &width, sizeof(width), cudaMemcpyHostToDevice);
-                cudaMemcpy(dtok, tokens, width * sizeof(*tokens), cudaMemcpyHostToDevice);
-                cudaMemsetAsync(dout, 0, got_g.size() * sizeof(float), s);
+                hipMemcpy(dstart + 1, &width, sizeof(width), hipMemcpyHostToDevice);
+                hipMemcpy(dtok, tokens, width * sizeof(*tokens), hipMemcpyHostToDevice);
+                hipMemsetAsync(dout, 0, got_g.size() * sizeof(float), s);
                 gpu_run(dout, width);
-                cudaStreamSynchronize(s);
-                cudaMemcpy(actual.data(), dout, width * H * sizeof(float), cudaMemcpyDeviceToHost);
+                hipStreamSynchronize(s);
+                hipMemcpy(actual.data(), dout, width * H * sizeof(float), hipMemcpyDeviceToHost);
                 for (int r = 0; r < width; ++r)
                     if (std::memcmp(actual.data() + r * H, got_g.data() + tokens[r] * H, H * sizeof(float))) return false;
                 return true;
@@ -364,14 +364,14 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             float* dq = nullptr;
             uint16_t* dh = nullptr;
             int32_t* dtk = nullptr;
-            cudaMalloc((void**) &dq, (size_t) FF * H * 4);
-            cudaMalloc((void**) &dh, (size_t) FF * H * 2);
-            cudaMalloc((void**) &dtk, (size_t) FF * 4);
+            hipMalloc((void**) &dq, (size_t) FF * H * 4);
+            hipMalloc((void**) &dh, (size_t) FF * H * 2);
+            hipMalloc((void**) &dtk, (size_t) FF * 4);
             std::vector<float> got_dq((size_t) FF * H);
             std::vector<uint16_t> got_h((size_t) FF * H);
             std::vector<int32_t> tk((size_t) FF);
             for (int64_t r = 0; r < FF; ++r) tk[(size_t) r] = (int32_t) (FF - 1 - r);   // rows in reverse order
-            cudaMemcpy(dtk, tk.data(), tk.size() * 4, cudaMemcpyHostToDevice);
+            hipMemcpy(dtk, tk.data(), tk.size() * 4, hipMemcpyHostToDevice);
             double dq_err = 0.0;
             size_t differ = 0, h_differ = 0;
             const struct { const uint8_t* src; int type; const std::vector<float>* want; } mats[3] = {
@@ -380,9 +380,9 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             for (const auto& m : mats) {
                 basalt::kernels::iq_dequant_f32(m.type, m.src, FF * H, dq, s);
                 basalt::kernels::iq_dequant_f16(m.type, m.src, FF * H, dh, s);
-                cudaStreamSynchronize(s);
-                cudaMemcpy(got_dq.data(), dq, got_dq.size() * 4, cudaMemcpyDeviceToHost);
-                cudaMemcpy(got_h.data(), dh, got_h.size() * 2, cudaMemcpyDeviceToHost);
+                hipStreamSynchronize(s);
+                hipMemcpy(got_dq.data(), dq, got_dq.size() * 4, hipMemcpyDeviceToHost);
+                hipMemcpy(got_h.data(), dh, got_h.size() * 2, hipMemcpyDeviceToHost);
                 dq_err = (std::max)(dq_err, rel(got_dq, *m.want));
                 for (size_t i = 0; i < got_dq.size(); ++i) {
                     differ += std::memcmp(&got_dq[i], &(*m.want)[i], 4) != 0;
@@ -391,12 +391,12 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             }
             // the gate matrix as an embedding table of FF rows of H values
             basalt::kernels::iq_embed_rows(f.gu_type, dblob, f.gu_row, dtk, FF, H, dq, s);
-            cudaStreamSynchronize(s);
-            cudaMemcpy(got_dq.data(), dq, got_dq.size() * 4, cudaMemcpyDeviceToHost);
+            hipStreamSynchronize(s);
+            hipMemcpy(got_dq.data(), dq, got_dq.size() * 4, hipMemcpyDeviceToHost);
             size_t emb_differ = 0;
             for (int64_t r = 0; r < FF; ++r)
                 emb_differ += std::memcmp(got_dq.data() + r * H, G.data() + (FF - 1 - r) * H, (size_t) H * 4) != 0;
-            cudaFree(dq); cudaFree(dh); cudaFree(dtk);
+            hipFree(dq); hipFree(dh); hipFree(dtk);
             std::printf("          GPU dequant vs ggml to_float: rel %.2e, %zu of %lld values differ in any bit; fp16 of "
                         "it: %zu differ; embedding rows: %zu of %lld differ\n", dq_err, differ, (long long) (3 * FF * H),
                         h_differ, emb_differ, (long long) FF);
@@ -404,8 +404,8 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             const bool exact = f.gu_type == 8 && f.d_type == 8;
             if (!(dq_err < 1e-6) || h_differ || (exact && (differ || emb_differ))) ++failures;
         }
-        cudaFree(dblob); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout); cudaFree(dptr);
-        cudaFree(dstart); cudaFree(dn); cudaFree(ddst); cudaFree(dtok);
+        hipFree(dblob); hipFree(dx); hipFree(dxq); hipFree(dscr); hipFree(dout); hipFree(dptr);
+        hipFree(dstart); hipFree(dn); hipFree(ddst); hipFree(dtok);
     }
     const double ec = rel(got_c, ref), eg = rel(got_g, ref), ecg = rel(got_c, got_g);
     const double ec0 = rel(got_c, ref0), eg0 = rel(got_g, ref0);
@@ -576,7 +576,7 @@ bool read_pack_expert(const std::string& path, int layer, int e, const cpu::Nati
 // (`ds.y`, what llama.cpp CUDA multiplies the min by) exceeds d * sum(q) by 0.45 * 32 * d.  The GPU dot must take
 // the quantized sum, as ggml-cpu's vec_dot does: equal to ggml-cpu on the same blocks with s = d * sum(q), and far
 // from the ds.y variant.  Weights with large mins make the difference visible.
-int check_q5_1_min(cudaStream_t s) {
+int check_q5_1_min(hipStream_t s) {
     constexpr int n = 640, rows = 64;
     std::mt19937 rng(5);
     std::uniform_int_distribution<int> qd(-100, 100);
@@ -591,20 +591,20 @@ int check_q5_1_min(cudaStream_t s) {
     // the GPU: its own q8_1 quantizer, then iq_mmvq on Q5_1
     void *dw, *dx, *dxq;
     float* dy;
-    cudaMalloc(&dw, wq.size());
-    cudaMalloc(&dx, n * 4);
-    cudaMalloc(&dxq, (size_t) n / 32 * 36);
-    cudaMalloc((void**) &dy, rows * 4);
-    cudaMemcpy(dw, wq.data(), wq.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dx, x.data(), n * 4, cudaMemcpyHostToDevice);
+    hipMalloc(&dw, wq.size());
+    hipMalloc(&dx, n * 4);
+    hipMalloc(&dxq, (size_t) n / 32 * 36);
+    hipMalloc((void**) &dy, rows * 4);
+    hipMemcpy(dw, wq.data(), wq.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dx, x.data(), n * 4, hipMemcpyHostToDevice);
     basalt::kernels::quantize_q8_1_rows((const float*) dx, 1, n, dxq, s);
     basalt::kernels::iq_mmvq(GGML_TYPE_Q5_1, dw, dxq, dy, n, rows, 1, s);
-    cudaStreamSynchronize(s);
+    hipStreamSynchronize(s);
     std::vector<float> gpu(rows);
     std::vector<uint8_t> xq((size_t) n / 32 * 36);
-    cudaMemcpy(gpu.data(), dy, rows * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(xq.data(), dxq, xq.size(), cudaMemcpyDeviceToHost);
-    cudaFree(dw); cudaFree(dx); cudaFree(dxq); cudaFree(dy);
+    hipMemcpy(gpu.data(), dy, rows * 4, hipMemcpyDeviceToHost);
+    hipMemcpy(xq.data(), dxq, xq.size(), hipMemcpyDeviceToHost);
+    hipFree(dw); hipFree(dx); hipFree(dxq); hipFree(dy);
     // ggml-cpu on the GPU's own blocks: once with s = d * sum(q) (the quantized sum), once with s = ds.y as stored
     struct Q81 { ggml_fp16_t d, s; int8_t qs[32]; };   // ggml's block_q8_1: {d, s} halves, 32 codes
     static_assert(sizeof(Q81) == 36, "block_q8_1 layout");
@@ -636,7 +636,7 @@ int check_q5_1_min(cudaStream_t s) {
 }
 // the BF16 token embedding - iq_embed_rows and iq_dequant_f32 on a random BF16 table against
 // the exact widening (bits << 16), every bit; rows gathered out of order, with repeats
-int check_bf16_embd(cudaStream_t s) {
+int check_bf16_embd(hipStream_t s) {
     constexpr int kBf16 = 30;
     const int64_t H = 2560, V = 61, NT = 97;
     int failures = 0;
@@ -655,17 +655,17 @@ int check_bf16_embd(cudaStream_t s) {
     void* dt = nullptr;
     int32_t* dtok = nullptr;
     float* dout = nullptr;
-    cudaMalloc(&dt, table.size() * 2);
-    cudaMalloc((void**) &dtok, tok.size() * 4);
+    hipMalloc(&dt, table.size() * 2);
+    hipMalloc((void**) &dtok, tok.size() * 4);
     const int64_t out_rows = NT > V ? NT : V;   // the gathered rows (NT) and the whole table (V) share the buffer
-    cudaMalloc((void**) &dout, (size_t) (out_rows * H) * 4);
-    cudaMemcpy(dt, table.data(), table.size() * 2, cudaMemcpyHostToDevice);
-    cudaMemcpy(dtok, tok.data(), tok.size() * 4, cudaMemcpyHostToDevice);
+    hipMalloc((void**) &dout, (size_t) (out_rows * H) * 4);
+    hipMemcpy(dt, table.data(), table.size() * 2, hipMemcpyHostToDevice);
+    hipMemcpy(dtok, tok.data(), tok.size() * 4, hipMemcpyHostToDevice);
     auto widen = [](uint16_t b) { const uint32_t u = (uint32_t) b << 16; float f; std::memcpy(&f, &u, 4); return f; };
     std::vector<float> got((size_t) (out_rows * H));
     basalt::kernels::iq_embed_rows(kBf16, dt, (size_t) H * 2, dtok, NT, H, dout, s);
-    cudaStreamSynchronize(s);
-    cudaMemcpy(got.data(), dout, (size_t) (NT * H) * 4, cudaMemcpyDeviceToHost);
+    hipStreamSynchronize(s);
+    hipMemcpy(got.data(), dout, (size_t) (NT * H) * 4, hipMemcpyDeviceToHost);
     size_t rows_differ = 0;
     for (int64_t r = 0; r < NT; ++r)
         for (int64_t d = 0; d < H; ++d) {
@@ -673,14 +673,14 @@ int check_bf16_embd(cudaStream_t s) {
             if (std::memcmp(&got[(size_t) (r * H + d)], &want, 4) != 0) { ++rows_differ; break; }
         }
     basalt::kernels::iq_dequant_f32(kBf16, dt, V * H, dout, s);
-    cudaStreamSynchronize(s);
-    cudaMemcpy(got.data(), dout, table.size() * 4, cudaMemcpyDeviceToHost);
+    hipStreamSynchronize(s);
+    hipMemcpy(got.data(), dout, table.size() * 4, hipMemcpyDeviceToHost);
     size_t values_differ = 0;
     for (size_t i = 0; i < table.size(); ++i) {
         const float want = widen(table[i]);
         values_differ += std::memcmp(&got[i], &want, 4) != 0;
     }
-    cudaFree(dt); cudaFree(dtok); cudaFree(dout);
+    hipFree(dt); hipFree(dtok); hipFree(dout);
     std::printf("bf16 embedding: %lld gathered rows, %zu differ; dequant of %lld values, %zu differ in any bit\n",
                 (long long) NT, rows_differ, (long long) (V * H), values_differ);
     if (rows_differ || values_differ) ++failures;
@@ -688,7 +688,7 @@ int check_bf16_embd(cudaStream_t s) {
 }
 
 // the Q6_K token embedding - iq_embed_rows and iq_dequant_f32 on random blocks against ggml's dequantize_row_q6_K
-int check_q6k_embd(cudaStream_t s) {
+int check_q6k_embd(hipStream_t s) {
     constexpr int kQ6K = 14;
     const int64_t H = 2560, V = 61, NT = 97;
     if (!basalt::kernels::embed_type_supported(kQ6K) ||
@@ -712,15 +712,15 @@ int check_q6k_embd(cudaStream_t s) {
     void* dt = nullptr;
     int32_t* dtok = nullptr;
     float* dout = nullptr;
-    cudaMalloc(&dt, table.size());
-    cudaMalloc((void**) &dtok, tok.size() * 4);
-    cudaMalloc((void**) &dout, (size_t) ((NT > V ? NT : V) * H) * 4);
-    cudaMemcpy(dt, table.data(), table.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dtok, tok.data(), tok.size() * 4, cudaMemcpyHostToDevice);
+    hipMalloc(&dt, table.size());
+    hipMalloc((void**) &dtok, tok.size() * 4);
+    hipMalloc((void**) &dout, (size_t) ((NT > V ? NT : V) * H) * 4);
+    hipMemcpy(dt, table.data(), table.size(), hipMemcpyHostToDevice);
+    hipMemcpy(dtok, tok.data(), tok.size() * 4, hipMemcpyHostToDevice);
     std::vector<float> got((size_t) ((NT > V ? NT : V) * H));
     basalt::kernels::iq_embed_rows(kQ6K, dt, rb, dtok, NT, H, dout, s);
-    cudaStreamSynchronize(s);
-    cudaMemcpy(got.data(), dout, (size_t) (NT * H) * 4, cudaMemcpyDeviceToHost);
+    hipStreamSynchronize(s);
+    hipMemcpy(got.data(), dout, (size_t) (NT * H) * 4, hipMemcpyDeviceToHost);
     size_t gather_differ = 0;
     double max_diff = 0.0;
     for (int64_t r = 0; r < NT; ++r)
@@ -730,14 +730,14 @@ int check_q6k_embd(cudaStream_t s) {
             max_diff = (std::max)(max_diff, (double) std::fabs(a - b));
         }
     basalt::kernels::iq_dequant_f32(kQ6K, dt, V * H, dout, s);
-    cudaStreamSynchronize(s);
-    cudaMemcpy(got.data(), dout, ref.size() * 4, cudaMemcpyDeviceToHost);
+    hipStreamSynchronize(s);
+    hipMemcpy(got.data(), dout, ref.size() * 4, hipMemcpyDeviceToHost);
     size_t flat_differ = 0;
     for (size_t i = 0; i < ref.size(); ++i) {
         flat_differ += std::memcmp(&got[i], &ref[i], 4) != 0;
         max_diff = (std::max)(max_diff, (double) std::fabs(got[i] - ref[i]));
     }
-    cudaFree(dt); cudaFree(dtok); cudaFree(dout);
+    hipFree(dt); hipFree(dtok); hipFree(dout);
     std::printf("q6_K embedding: %lld gathered rows, %zu values differ; dequant of %lld values, %zu differ; max abs diff %.3g\n",
                 (long long) NT, gather_differ, (long long) (V * H), flat_differ, max_diff);
     return gather_differ || flat_differ ? 1 : 0;

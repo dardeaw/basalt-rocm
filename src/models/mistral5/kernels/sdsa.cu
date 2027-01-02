@@ -184,6 +184,45 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
 #endif
 }
 
+#if defined(BASALT_GFX11)
+// RDNA3's matrix units: whole rows of 16 values a lane, the right side's row l & 15 from lane l, the left side's row
+// 8 (l >> 4) + e from lane 2 e + (l >> 4) + 16 (l >> 4); the sums land as RDNA4's do (lane l: column l & 15, rows 8 (l >> 4) ..).
+using V4 = uint32_t __attribute__((ext_vector_type(4)));
+using V8 = uint32_t __attribute__((ext_vector_type(8)));
+using H16 = _Float16 __attribute__((ext_vector_type(16)));
+using B16 = __bf16 __attribute__((ext_vector_type(16)));
+__device__ __forceinline__ uint32_t other16(uint32_t x) {   // the lane 16 away
+#if defined(__HIP_DEVICE_COMPILE__)
+    return __builtin_amdgcn_permlanex16(0u, x, 0x76543210u, 0xfedcba98u, false, false);
+#else
+    return x;
+#endif
+}
+// A row of 16 whose first half lane l holds and whose second half lane l + 16 holds, whole in both.
+__device__ __forceinline__ V8 both_halves(V4 own, int hi) {
+    V8 r;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t o = other16(own[i]);
+        r[i] = hi ? o : own[i], r[4 + i] = hi ? own[i] : o;
+    }
+    return r;
+}
+// Two E4M3 codes (bytes 0, 1 or 2, 3 of w) as FP16s of 2^-8 times their values, exact (prefill/moe_mxfp8.cu).
+__device__ __forceinline__ uint32_t e4m3_f16x2(uint32_t w, uint32_t sel) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    typedef short S2 __attribute__((ext_vector_type(2)));
+    const S2 y = __builtin_bit_cast(S2, __builtin_amdgcn_perm(w, w, sel)) >> (short) 1;
+    return __builtin_bit_cast(uint32_t, y) & 0xBF80BF80u;
+#else
+    return w + sel;
+#endif
+}
+__device__ __forceinline__ uint4 e4m3_f16x8(uint32_t w0, uint32_t w1) {
+    return make_uint4(e4m3_f16x2(w0, 0x010C000Cu), e4m3_f16x2(w0, 0x030C020Cu), e4m3_f16x2(w1, 0x010C000Cu), e4m3_f16x2(w1, 0x030C020Cu));
+}
+#endif
+
 // grid (key tiles, row groups): kScoreRows rows (kIdxHeads A rows each, row-major (row, head)) against kScoreKeys keys,
 // a warp kScoreRows / kScoreWarps rows. Every (row, head, key) dot is one row of A against one column of B over the same
 // four k steps, so a row's scores do not depend on the rows beside it.
@@ -207,7 +246,11 @@ __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const floa
         s_n = n;
     }
     __shared__ __align__(16) uint8_t sa[kScoreRows * kIdxHeads][kScoreLd];
+#if defined(BASALT_GFX11)
+    __shared__ __align__(16) uint4 sh[kIdxDim / 8][kScoreKeys];   // the keys as FP16, 8 values of 16 neighbouring keys side by side
+#else
     __shared__ __align__(16) uint8_t sb[kScoreKeys][kScoreLd];
+#endif
     __shared__ float sks[kScoreKeys];
     __syncthreads();
     if (key0 >= s_n) return;
@@ -221,6 +264,15 @@ __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const floa
         }
         *reinterpret_cast<uint32_t*>(&sa[ar][4 * c]) = w;
     }
+#if defined(BASALT_GFX11)
+    for (int i = threadIdx.x; i < kScoreKeys * kIdxDim / 8; i += kScoreWarps * 32) {
+        const int kk = i / (kIdxDim / 8), c = i % (kIdxDim / 8);
+        const uint2 w = key0 + kk < s_n ? *reinterpret_cast<const uint2*>(idx + (size_t) (key0 + kk) * cs + 8 * c) : make_uint2(0u, 0u);
+        sh[c][kk] = e4m3_f16x8(w.x, w.y);
+    }
+    if (threadIdx.x < kScoreKeys)
+        sks[threadIdx.x] = key0 + threadIdx.x < s_n ? *reinterpret_cast<const float*>(idx + (size_t) (key0 + threadIdx.x) * cs + kIdxDim) * 65536.f : 0.f;
+#else
     for (int i = threadIdx.x; i < kScoreKeys * (kIdxDim / 4 + 1); i += kScoreWarps * 32) {
         const int kk = i / (kIdxDim / 4 + 1), c = i % (kIdxDim / 4 + 1);
         const int64_t key = key0 + kk;
@@ -228,8 +280,9 @@ __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const floa
         if (c < kIdxDim / 4) *reinterpret_cast<uint32_t*>(&sb[kk][4 * c]) = w;
         else sks[kk] = __uint_as_float(w);
     }
+#endif
     __syncthreads();
-#if defined(BASALT_ROCM) && (defined(__gfx1200__) || defined(__gfx1201__))
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(BASALT_GFX12) || defined(BASALT_GFX11))
     // RDNA4: the E4M3 products on the WMMA units, 16 A rows (four query rows' heads) x 16 keys a tile. Lane l holds row
     // (key) l & 15's bytes 8 (l >> 4) .. + 7 of each 16, and gets key l & 15's sums with A rows 8 (l >> 4) .. + 7.
     if (r0 + warp * (16 / kIdxHeads) >= rows) return;
@@ -241,11 +294,23 @@ __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const floa
     for (int j = 0; j < kScoreKeys / 16; ++j) sum[j] = v8f_t{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int k16 = 0; k16 < kIdxDim / 16; ++k16) {
+#if defined(BASALT_GFX11)
+        const auto row16 = [](uint4 lo, uint4 up) {
+            struct P { uint4 lo, up; } v = {lo, up};
+            return __builtin_bit_cast(H16, v);
+        };
+        const uint32_t* ar = reinterpret_cast<const uint32_t*>(&sa[warp * 16 + 8 * hi + (id16 >> 1)][k16 * 16]);
+        const H16 af = row16(e4m3_f16x8(ar[0], ar[1]), e4m3_f16x8(ar[2], ar[3]));
+#pragma unroll
+        for (int j = 0; j < kScoreKeys / 16; ++j)
+            sum[j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, row16(sh[2 * k16][j * 16 + id16], sh[2 * k16 + 1][j * 16 + id16]), sum[j]);
+#else
         const v2i_t af = *reinterpret_cast<const v2i_t*>(&sa[warp * 16 + id16][k16 * 16 + hi * 8]);
 #pragma unroll
         for (int j = 0; j < kScoreKeys / 16; ++j)
             sum[j] = __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(
                 af, *reinterpret_cast<const v2i_t*>(&sb[j * 16 + id16][k16 * 16 + hi * 8]), sum[j]);
+#endif
     }
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
@@ -262,7 +327,7 @@ __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const floa
             if (key0 + kk < n) scores[(size_t) r * ld + key0 + kk] = v * sks[kk];
         }
     }
-#else
+#elif !defined(BASALT_GFX11)   // (RDNA3's host pass has no body)
     const int g = lane >> 2, t = lane & 3;
     float acc[kScoreKeys / 8][4] = {};
 #pragma unroll
@@ -918,7 +983,7 @@ __global__ void __launch_bounds__(kAttnThreads) attend_rows_kernel(const float* 
 }
 
 #if defined(BASALT_ROCM)
-// attend_rows_kernel on RDNA4's BF16 matrix units: a row is a block of two waves, wave g the dims of scale group g. Tiles of
+// attend_rows_kernel on RDNA4's (and RDNA3's) BF16 matrix units: a row is a block of two waves, wave g the dims of scale group g. Tiles of
 // 16 keys: each wave its group's dots, the two parts summed through shared memory, then both take the same online softmax
 // and each its group's output. A lane of the dots' product holds one key's dims; the output's sums run over keys, so the
 // values turn over in shared memory (rows 8 bytes past 128: the 16 lanes' writes fall on different banks).
@@ -928,10 +993,15 @@ __global__ void __launch_bounds__(64) attend_rows_wmma_kernel(const float* __res
                                                               int heads, int top_k, float scale,
                                                               const uint8_t* __restrict__ cache, int64_t cs,
                                                               float* __restrict__ out) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(BASALT_GFX12) || defined(BASALT_GFX11))
     using F8 = float __attribute__((ext_vector_type(8)));
     using B8 = __bf16 __attribute__((ext_vector_type(8)));
     using U4 = uint32_t __attribute__((ext_vector_type(4)));
+#if defined(BASALT_GFX11)
+    using Side = B16;
+#else
+    using Side = B8;
+#endif
     constexpr int kChunks = kSdsaHeadDim / 2 / 16;   // a group's dims in products of 16
     const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31, id = lane & 15, hi = lane >> 4;
     const int64_t n = (int64_t) pos[r] + 1;
@@ -942,9 +1012,22 @@ __global__ void __launch_bounds__(64) attend_rows_wmma_kernel(const float* __res
     __shared__ __align__(16) uint8_t sv[2][16][kSdsaHeadDim / 2 + 8];
     const F8 zero{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     // the query: head `id`, 8 dims a chunk
-    B8 qa[kChunks];
+    Side qa[kChunks];
 #pragma unroll
     for (int c = 0; c < kChunks; ++c) {
+#if defined(BASALT_GFX11)
+        const int h = 8 * hi + (id >> 1);
+        V8 w{0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        if (h < heads) {
+            const float4* p = reinterpret_cast<const float4*>(q + (size_t) r * ld_q + (size_t) h * kSdsaHeadDim + g * (kSdsaHeadDim / 2) + c * 16);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float4 a = p[i];
+                w[2 * i] = pack_bf16(a.x, a.y), w[2 * i + 1] = pack_bf16(a.z, a.w);
+            }
+        }
+        qa[c] = __builtin_bit_cast(B16, w);
+#else
         const float* p = q + (size_t) r * ld_q + (size_t) id * kSdsaHeadDim + g * (kSdsaHeadDim / 2) + c * 16 + hi * 8;
         U4 w{0u, 0u, 0u, 0u};
         if (id < heads) {
@@ -952,6 +1035,7 @@ __global__ void __launch_bounds__(64) attend_rows_wmma_kernel(const float* __res
             w = U4{pack_bf16(a.x, a.y), pack_bf16(a.z, a.w), pack_bf16(b.x, b.y), pack_bf16(b.z, b.w)};
         }
         qa[c] = __builtin_bit_cast(B8, w);
+#endif
     }
     struct Raw {
         uint2 k[kChunks], v[kChunks];
@@ -1005,7 +1089,11 @@ __global__ void __launch_bounds__(64) attend_rows_wmma_kernel(const float* __res
             const uint2 k = cur.k[c];
             const U4 w{pack_bf16(widen(k.x & 0xffu), widen((k.x >> 8) & 0xffu)), pack_bf16(widen((k.x >> 16) & 0xffu), widen(k.x >> 24)),
                        pack_bf16(widen(k.y & 0xffu), widen((k.y >> 8) & 0xffu)), pack_bf16(widen((k.y >> 16) & 0xffu), widen(k.y >> 24))};
+#if defined(BASALT_GFX11)
+            dot = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(qa[c], __builtin_bit_cast(B16, both_halves(w, hi)), dot);
+#else
             dot = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(qa[c], __builtin_bit_cast(B8, w), dot);
+#endif
         }
 #pragma unroll
         for (int i = 0; i < 8; ++i) ss[g][i][lane] = dot[i] *= cur.ks;
@@ -1033,15 +1121,24 @@ __global__ void __launch_bounds__(64) attend_rows_wmma_kernel(const float* __res
 #pragma unroll
                 for (int i = 0; i < 8; ++i) o[c][i] *= a[i];
         }
+#if defined(BASALT_GFX11)
+        struct P { uint4 lo, up; } p01 = {*reinterpret_cast<const uint4*>(&sp[g][8 * hi + (id >> 1)][0]), *reinterpret_cast<const uint4*>(&sp[g][8 * hi + (id >> 1)][8])};
+        const B16 pa = __builtin_bit_cast(B16, p01);
+#else
         const uint2 p0 = *reinterpret_cast<const uint2*>(&sp[g][id][8 * hi]), p1 = *reinterpret_cast<const uint2*>(&sp[g][id][8 * hi + 4]);
         const B8 pa = __builtin_bit_cast(B8, (U4{p0.x, p0.y, p1.x, p1.y}));
+#endif
 #pragma unroll
         for (int c = 0; c < kChunks; ++c) {
             float v[8];
 #pragma unroll
             for (int k = 0; k < 8; ++k) v[k] = widen(sv[g][8 * hi + k][16 * c + id]);
             const U4 w{pack_bf16(v[0], v[1]), pack_bf16(v[2], v[3]), pack_bf16(v[4], v[5]), pack_bf16(v[6], v[7])};
+#if defined(BASALT_GFX11)
+            o[c] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(pa, __builtin_bit_cast(B16, both_halves(w, hi)), o[c]);
+#else
             o[c] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(pa, __builtin_bit_cast(B8, w), o[c]);
+#endif
         }
         cur = next;
         __syncthreads();
@@ -1167,9 +1264,9 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
     if (rows <= 0) return;
     if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend_rows: too many heads");
 #if defined(BASALT_ROCM)
-    // attend_rows_wmma_kernel's whole body sits inside __gfx1200__ / __gfx1201__: on RDNA3 the launch succeeds and
-    // writes nothing. attend_rows_kernel takes the cache format itself, so RDNA3 keeps it for the FP8 / INT8 caches.
-    if (::volta::is_gfx12() && c.fmt != KvFmt::Bf16) {
+    // attend_rows_wmma_kernel needs RDNA4's or RDNA3's matrix units: elsewhere a launch writes nothing and attend_rows_kernel,
+    // which takes the cache format itself, does the FP8 / INT8 caches too.
+    if ((::volta::is_gfx12() || ::volta::is_gfx11()) && c.fmt != KvFmt::Bf16) {
         const hipStream_t st = (hipStream_t) stream;
         if (c.fmt == KvFmt::Fp8)
             attend_rows_wmma_kernel<KvFmt::Fp8><<<(unsigned) rows, 64, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv, kv_stride(c), out);

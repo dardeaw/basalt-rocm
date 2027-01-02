@@ -6,7 +6,7 @@
 
 namespace native_expert_parity_test {
 
-int check_gateless(cudaStream_t s) {
+int check_gateless(hipStream_t s) {
     constexpr int64_t GH = 768, GF = 4096;
     constexpr float cap = 16.f;
     const int t39 = GGML_TYPE_MXFP4;
@@ -102,54 +102,54 @@ int check_gateless(cudaStream_t s) {
         float* dout;
         unsigned long long* dptr;
         int32_t *dstart, *dn, *ddst, *dtok;
-        cudaMalloc(&dblob, blob.size());
-        cudaMalloc(&dx, x.size() * 4);
-        cudaMalloc(&dxq, (size_t) NT * GH / 32 * 36);
-        cudaMalloc(&dscr, basalt::kernels::native_expert_scratch_bytes(NT, GF));
-        cudaMalloc((void**) &dout, (size_t) NT * GH * 4);
-        cudaMalloc((void**) &dptr, 8);
-        cudaMalloc((void**) &dstart, 8);
-        cudaMalloc((void**) &dn, 4);
-        cudaMalloc((void**) &ddst, NT * 4);
-        cudaMalloc((void**) &dtok, NT * 4);
-        cudaMemcpy(dblob, blob.data(), blob.size(), cudaMemcpyHostToDevice);
-        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+        hipMalloc(&dblob, blob.size());
+        hipMalloc(&dx, x.size() * 4);
+        hipMalloc(&dxq, (size_t) NT * GH / 32 * 36);
+        hipMalloc(&dscr, basalt::kernels::native_expert_scratch_bytes(NT, GF));
+        hipMalloc((void**) &dout, (size_t) NT * GH * 4);
+        hipMalloc((void**) &dptr, 8);
+        hipMalloc((void**) &dstart, 8);
+        hipMalloc((void**) &dn, 4);
+        hipMalloc((void**) &ddst, NT * 4);
+        hipMalloc((void**) &dtok, NT * 4);
+        hipMemcpy(dblob, blob.data(), blob.size(), hipMemcpyHostToDevice);
+        hipMemcpy(dx, x.data(), x.size() * 4, hipMemcpyHostToDevice);
         const unsigned long long p = (unsigned long long) dblob;
         const int32_t st[2] = {0, NT}, one = 1, idx[NT] = {0, 1, 2};
-        cudaMemcpy(dptr, &p, 8, cudaMemcpyHostToDevice);
-        cudaMemcpy(dstart, st, 8, cudaMemcpyHostToDevice);
-        cudaMemcpy(dn, &one, 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(ddst, idx, NT * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(dtok, idx, NT * 4, cudaMemcpyHostToDevice);
+        hipMemcpy(dptr, &p, 8, hipMemcpyHostToDevice);
+        hipMemcpy(dstart, st, 8, hipMemcpyHostToDevice);
+        hipMemcpy(dn, &one, 4, hipMemcpyHostToDevice);
+        hipMemcpy(ddst, idx, NT * 4, hipMemcpyHostToDevice);
+        hipMemcpy(dtok, idx, NT * 4, hipMemcpyHostToDevice);
         basalt::kernels::quantize_q8_1_rows((const float*) dx, NT, GH, dxq, s);
         basalt::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, NT, dxq, dscr, dout, s);
-        cudaStreamSynchronize(s);
-        cudaMemcpy(got_g.data(), dout, got_g.size() * 4, cudaMemcpyDeviceToHost);
+        hipStreamSynchronize(s);
+        hipMemcpy(got_g.data(), dout, got_g.size() * 4, hipMemcpyDeviceToHost);
         bool same = true;
         std::vector<float> alone((size_t) GH);
         for (int k = 0; k < NT; ++k) {
             const int32_t w1[2] = {0, 1};
-            cudaMemcpy(dstart, w1, 8, cudaMemcpyHostToDevice);
-            cudaMemcpy(dtok, idx + k, 4, cudaMemcpyHostToDevice);
-            cudaMemcpy(ddst, idx, 4, cudaMemcpyHostToDevice);
+            hipMemcpy(dstart, w1, 8, hipMemcpyHostToDevice);
+            hipMemcpy(dtok, idx + k, 4, hipMemcpyHostToDevice);
+            hipMemcpy(ddst, idx, 4, hipMemcpyHostToDevice);
             basalt::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, 1, dxq, dscr, dout, s);
-            cudaStreamSynchronize(s);
-            cudaMemcpy(alone.data(), dout, GH * 4, cudaMemcpyDeviceToHost);
+            hipStreamSynchronize(s);
+            hipMemcpy(alone.data(), dout, GH * 4, hipMemcpyDeviceToHost);
             same = same && std::memcmp(alone.data(), got_g.data() + k * GH, GH * 4) == 0;
         }
         const double r = rel(got_g, ref);
         std::printf("gateless mxfp4 gpu: rel %.2e vs float, %.2e vs the CPU; a token alone: %s\n", r, rel(got_g, got_c),
                     same ? "bitwise equal" : "MISMATCH");
-        if (r > 2e-2 || !same || cudaGetLastError() != cudaSuccess) ++failures;
+        if (r > 2e-2 || !same || hipGetLastError() != hipSuccess) ++failures;
         // microbench: one window token through the expert
         const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < 100; ++i)
             basalt::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, 1, dxq, dscr, dout, s);
-        cudaStreamSynchronize(s);
+        hipStreamSynchronize(s);
         const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 100;
         std::printf("bench gateless mxfp4 expert 768x4096, one token: %.1f us (%.0f GB/s)\n", us, blob.size() / us / 1e3);
         for (void* q : {dblob, dx, dxq, dscr, (void*) dout, (void*) dptr, (void*) dstart, (void*) dn, (void*) ddst, (void*) dtok})
-            cudaFree(q);
+            hipFree(q);
     }
     return failures;
 }

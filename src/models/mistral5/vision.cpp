@@ -5,6 +5,7 @@
 #include "models/mistral5/vision.hpp"
 
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/mistral5/pack.hpp"
@@ -23,6 +24,12 @@ namespace {
 constexpr int kTypeF32 = 0, kTypeBF16 = 30;
 constexpr int kCell = 28;                 // pixels a merged cell spans (14-pixel patches, 2x2)
 constexpr int kQueryBlock = 256;          // the attention's query rows a pass
+#if defined(BASALT_GFX11)
+constexpr bool kOwnAttention = true;      // on bf16_gemm_batch: hipBLAS's BF16 products are several times slower there
+#else
+constexpr bool kOwnAttention = false;
+#endif
+constexpr int pad64(int n) { return (n + 63) / 64 * 64; }
 constexpr uint64_t kCublasWorkspace = 32ull << 20;
 // mistral_common's DATASET_MEAN and DATASET_STD
 constexpr float kMean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
@@ -146,7 +153,7 @@ struct ImageEncoder::Impl {
     // the work buffers of n patches, carved in order
     struct Region {
         float* x;
-        uint16_t *h, *q, *k, *v;
+        uint16_t *h, *q, *k, *v, *vt;   // vt: the values by column (kOwnAttention)
         uint8_t* big;
         uint64_t big_bytes;
         uint8_t* globals;
@@ -167,7 +174,8 @@ struct ImageEncoder::Impl {
         r.q = (uint16_t*) take((uint64_t) n * W * 2);
         r.k = (uint16_t*) take((uint64_t) n * W * 2);
         r.v = (uint16_t*) take((uint64_t) n * W * 2);
-        r.big_bytes = std::max<uint64_t>((uint64_t) n * 3 * W * 4, (uint64_t) heads * std::min(n, kQueryBlock) * n * 6);
+        r.vt = kOwnAttention ? (uint16_t*) take((uint64_t) pad64(n) * W * 2) : nullptr;
+        r.big_bytes = std::max<uint64_t>((uint64_t) n * 3 * W * 4, (uint64_t) heads * std::min(n, kQueryBlock) * pad64(n) * 6);
         r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * 3 * patch * patch * 4 * 2);
         r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * (E + 1024) * 4);
         r.big = take(r.big_bytes);
@@ -348,6 +356,11 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     // Y[rows][out] (+)= X[rows][in] . Wt[out][in]^T; X, Wt of type `in_t`, Y of type `out_t`
     auto linear = [&](const void* X, const void* Wt, void* Y, int rows_, int in, int outn, hipDataType in_t,
                       hipDataType out_t, bool accumulate) {
+#if defined(BASALT_GFX11)   // hipBLAS's BF16 products are several times slower there than the prompt path's own
+        if (ok && in_t == HIP_R_16BF && out_t == HIP_R_32F &&
+            bf16_gemm((const uint16_t*) Wt, outn, in, (const uint16_t*) X, rows_, (float*) Y, outn, accumulate, s))
+            return true;
+#endif
         return ok && blas_ok(hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, outn, rows_, in, &one, Wt, in_t, in, X, in_t, in,
                                           accumulate ? &one : &zero, Y, out_t, outn, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT),
                              "an encoder product", err);
@@ -385,6 +398,22 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
             v_rms_bf16(r.x, (const float*) (L + m.ls.attn_norm), n, W, m.eps, r.h, s);
             if (!linear(r.h, qkv_w, qkv, n, W, 3 * W, HIP_R_16BF, HIP_R_32F, false)) break;
             v_qkv_rope(qkv, n, gx, H, hd, m.theta, r.q, r.k, r.v, s);
+#if defined(BASALT_GFX11)
+            if (ok && hd % 64 == 0) {
+                const int np = pad64(n);
+                v_turn_values(r.v, n, H, hd, np, r.vt, s);
+                for (int q0 = 0; q0 < n; q0 += kQueryBlock) {
+                    const int qb = std::min(kQueryBlock, n - q0);
+                    float* sc = (float*) r.big;   // the scores [H][qb][n], then the results [qb][H * hd]
+                    uint16_t* pr = (uint16_t*) (r.big + (uint64_t) H * qb * n * 4);
+                    bf16_gemm_batch(r.k, n, hd, r.q + (size_t) q0 * W, qb, sc, n, false,
+                                    {H, W, W, hd, hd, (int64_t) qb * n, 1.f / std::sqrt((float) hd)}, s);
+                    v_softmax_bf16(sc, (int64_t) H * qb, n, pr, s, np);
+                    bf16_gemm_batch(r.vt, hd, np, pr, qb, sc, W, false, {H, np, np, (int64_t) hd * np, (int64_t) qb * np, hd, 1.f}, s);
+                    kernels::f32_to_bf16_bulk(sc, r.h + (size_t) q0 * W, (int64_t) qb * W, s);
+                }
+            } else
+#endif
             // attention a block of queries at a time: scores [H][qb][n] fp32, then probabilities BF16 after them
             for (int q0 = 0; ok && q0 < n; q0 += kQueryBlock) {
                 const int qb = std::min(kQueryBlock, n - q0);

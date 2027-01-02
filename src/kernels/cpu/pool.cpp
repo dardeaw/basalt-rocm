@@ -592,7 +592,10 @@ void ExpertPool::native_gu_range(int e, int r0, int r1) {
     for (int t = 0; have_act && t < j.nt; ++t) have_act = j.act[t] != nullptr;
     if (have_act) {
         // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then the layer's SwiGLU
-        thread_local float gbuf[MAXT][kNativeMaxFF], ubuf[MAXT][kNativeMaxFF];
+        // on the heap: every thread of the process pays for static thread storage out of its stack, and the GPU runtime's own
+        // threads have small ones and then fail to start
+        using Rows = float[kNativeMaxFF];
+        thread_local const std::unique_ptr<Rows[]> gbuf(new Rows[MAXT]), ubuf(new Rows[MAXT]);
         float* gp[MAXT];
         float* up[MAXT];
         for (int t = 0; t < j.nt; ++t) { gp[t] = gbuf[t]; up[t] = ubuf[t]; }

@@ -94,7 +94,7 @@ __global__ void qkv_rope_kernel(const float* qkv, int gx, int heads, int hd, flo
     }
 }
 
-__global__ void softmax_kernel(const float* s, int n, uint16_t* p) {
+__global__ void softmax_kernel(const float* s, int n, uint16_t* p, int ld_p) {
     __shared__ float red[32];
     const float* row = s + (size_t) blockIdx.x * n;
     float m = -INFINITY;
@@ -103,8 +103,16 @@ __global__ void softmax_kernel(const float* s, int n, uint16_t* p) {
     float sum = 0.f;
     for (int i = threadIdx.x; i < n; i += blockDim.x) sum += __expf(row[i] - m);
     const float inv = 1.f / block_sum(sum, red);
-    for (int i = threadIdx.x; i < n; i += blockDim.x) p[(size_t) blockIdx.x * n + i] = to_bf16(__expf(row[i] - m) * inv);
+    for (int i = threadIdx.x; i < n; i += blockDim.x) p[(size_t) blockIdx.x * ld_p + i] = to_bf16(__expf(row[i] - m) * inv);
+    for (int i = n + threadIdx.x; i < ld_p; i += blockDim.x) p[(size_t) blockIdx.x * ld_p + i] = 0;
 }
+
+#if defined(BASALT_ROCM)
+__global__ void turn_values_kernel(const uint16_t* v, int rows, int W, int ld, uint16_t* out) {   // a block: 32 rows x 8 columns
+    const int c = blockIdx.x * 8 + (threadIdx.x & 7), r = blockIdx.y * 32 + (threadIdx.x >> 3);
+    if (r < ld) out[(size_t) c * ld + r] = r < rows ? v[(size_t) r * W + c] : (uint16_t) 0;
+}
+#endif
 
 __global__ void swiglu_kernel(const float* gu, int f, uint16_t* out) {
     const float* row = gu + (size_t) blockIdx.x * 2 * f;
@@ -148,10 +156,18 @@ void v_qkv_rope(const float* qkv, int rows, int gx, int heads, int hd, float the
     check("v_qkv_rope");
 }
 
-void v_softmax_bf16(const float* s, int64_t rows, int n, uint16_t* p, void* stream) {
-    softmax_kernel<<<(unsigned) rows, kThreads, 0, (hipStream_t) stream>>>(s, n, p);
+void v_softmax_bf16(const float* s, int64_t rows, int n, uint16_t* p, void* stream, int ld_p) {
+    softmax_kernel<<<(unsigned) rows, kThreads, 0, (hipStream_t) stream>>>(s, n, p, ld_p ? ld_p : n);
     check("v_softmax_bf16");
 }
+
+#if defined(BASALT_ROCM)
+void v_turn_values(const uint16_t* v, int rows, int heads, int hd, int ld, uint16_t* out, void* stream) {
+    const int W = heads * hd;
+    turn_values_kernel<<<dim3((unsigned) W / 8, (unsigned) (ld + 31) / 32), kThreads, 0, (hipStream_t) stream>>>(v, rows, W, ld, out);
+    check("v_turn_values");
+}
+#endif
 
 void v_swiglu(const float* gu, int rows, int f, uint16_t* out, void* stream) {
     swiglu_kernel<<<rows, kThreads, 0, (hipStream_t) stream>>>(gu, f, out);

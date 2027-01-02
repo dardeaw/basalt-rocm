@@ -15,7 +15,7 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/platform/compiler.hpp"
 
-#include <cuda_runtime.h>
+#include <hip/hip_runtime.h>
 
 #include <algorithm>
 #include <cctype>
@@ -76,22 +76,22 @@ struct PackExpertLayout {   // `# experts v5: layer gu_type d_type offset blob_b
 };
 
 int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
-               cudaStream_t s);
+               hipStream_t s);
 int type_of(std::string name);
 std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed);
 std::vector<uint8_t> synthetic_nvfp4_blob(const cpu::NativeFmt& f, int seed);
 int check_nvfp4_cpu(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
-                    cudaStream_t s);
+                    hipStream_t s);
 bool read_pack_expert_layout(const std::string& path, PackExpertLayout& L);
 bool read_pack_expert(const std::string& path, int layer, int e, const cpu::NativeFmt& f, std::vector<uint8_t>& out);
-int check_q5_1_min(cudaStream_t s);
-int check_bf16_embd(cudaStream_t s);
+int check_q5_1_min(hipStream_t s);
+int check_bf16_embd(hipStream_t s);
 int check_cpu_pair(int gu, int dn, int seed);
-int check_q6k_embd(cudaStream_t s);
-int check_q8_embd_hot(cudaStream_t s);
+int check_q6k_embd(hipStream_t s);
+int check_q8_embd_hot(hipStream_t s);
 int check_q8k_quant();
 int check_mxfp4(int gu, int seed);
-int check_gemma4(cudaStream_t s);
-int check_gateless(cudaStream_t s);
+int check_gemma4(hipStream_t s);
+int check_gateless(hipStream_t s);
 
 }  // namespace native_expert_parity_test

@@ -214,6 +214,10 @@ uint64_t available_memory();
 /// The same reading for page-locked memory: HostMemory::pinnable, or the OS reading less the CMA pageblocks where that
 /// fails.
 uint64_t pinnable_memory();
+
+/// The VRAM of the GPU at a PCI address ("0000:0b:00.0") as the system's own driver counts it, every process's use in it:
+/// amdgpu's figures in sysfs. False where the system has none.
+bool driver_vram(const char* pci_bus, uint64_t& free_bytes, uint64_t& total_bytes);
 /// What the OS could still commit, as a note for a failed allocation's message: "; <free> of commit charge free out of
 /// <limit> (RAM plus page file), <ram> of RAM".  Windows charges GPU allocations and page-locked RAM to that limit, so
 /// the note tells a full commit charge from a lack of RAM.  Empty where allocations are not charged to a commit limit.

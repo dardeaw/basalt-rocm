@@ -8,6 +8,7 @@
 #define GGML_COMMON_IMPL_CPP
 #include "basalt/ggml/ggml_common.h"
 
+#include <memory>
 #include <immintrin.h>
 
 #include <bit>

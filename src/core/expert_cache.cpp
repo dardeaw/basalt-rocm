@@ -240,9 +240,12 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
 
 void ExpertCache::release_segmented() {
     if (base_ != nullptr) hipDeviceSynchronize();
+    const VramRelease released;
+    const uint64_t bytes = (uint64_t) mapped_bytes();
     for (size_t i = 0; i < segs_.size(); ++i)
         if (segs_[i] != 0) vmm::unmap(base_ + layout_.off[i], (uint64_t) layout_.size[i], segs_[i]);
     if (base_ != nullptr && reserved_ > 0) vmm::release_range(base_, reserved_);
+    released.wait(bytes);
     segs_.clear();
     layout_ = Segments{};
     mapped_segs_ = 0;
@@ -315,6 +318,8 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
                 if (admitted_ > 0) --admitted_;
             }
     };
+    const VramRelease released;
+    const int64_t before = mapped_bytes();
     for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
         if (!vmm::unmap(base_ + layout_.off[(size_t) i], (uint64_t) layout_.size[(size_t) i], segs_[(size_t) i])) {
             err = "the driver refused to release an expert-cache segment";
@@ -324,6 +329,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         segs_[(size_t) i] = 0;
         mapped_segs_ = i;
     }
+    released.wait((uint64_t) (before - mapped_bytes()));   // what is allocated next must not find the card full
     retire();
     // attribution: what latched since the last checkpoint belongs to the interval ending here
     cuda_checkpoint("the expert cache shrank");

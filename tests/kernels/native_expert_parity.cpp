@@ -37,9 +37,9 @@ int main(int argc, char** argv) {
         return 2;
     }
     int failures = 0;
-    cudaStream_t s = nullptr;   // created on first use
+    hipStream_t s = nullptr;   // created on first use
     auto gpu = [&]() {
-        if (s == nullptr) cudaStreamCreate(&s);
+        if (s == nullptr) hipStreamCreate(&s);
         return s;
     };
     const std::string mode = argv[1];

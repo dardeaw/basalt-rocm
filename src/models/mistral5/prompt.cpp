@@ -5,6 +5,7 @@
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -181,6 +182,15 @@ hipError_t PromptPath::alloc_all() {
 }
 
 void PromptPath::free_all() {
+    const core::VramRelease released;
+    uint64_t bytes = 0;
+    const auto size_of = [](void* p) {
+        hipDeviceptr_t base = 0;
+        size_t n = 0;
+        return p && hipMemGetAddressRange(&base, &n, (hipDeviceptr_t) p) == hipSuccess ? (uint64_t) n : 0;
+    };
+    for (void* p : bufs_) bytes += size_of(p);
+    bytes += size_of(staging_);
     for (void* p : bufs_) hipFree(p);
     bufs_.clear();
     if (staging_) hipFree(staging_);
@@ -188,6 +198,7 @@ void PromptPath::free_all() {
     stage_n_ = 0;
     *w_ = Work{};
     eb_ = ExpertBufs{};
+    released.wait(bytes);   // the expert copies take this room back next
 }
 
 bool PromptPath::begin(hipStream_t st, int rows, bool& windows, std::string& err) {
@@ -232,7 +243,7 @@ bool PromptPath::begin(hipStream_t st, int rows, bool& windows, std::string& err
     for (int round = 0;; ++round) {
         const uint64_t need = own + 2 * (uint64_t) most * slot;   // above the tier's floor
         size_t free_b = 0, total_b = 0;
-        if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) {
+        if (core::gpu_mem_info(&free_b, &total_b) != hipSuccess) {
             err = "cannot query free memory for the prompt path";
             return false;
         }

@@ -494,6 +494,24 @@ void test_gdp() {
             expect(eo < 1e-3 && es < 1e-3, "gdp_scan_prompt of 2048 rows");
             for (float* p : {l_S, l_S2, l_o}) hipFree(p);
         }
+        {   // the same chunk again and again: the same bits every time, or a wave read what another had already overwritten
+            const size_t ns = (size_t) full.heads * kGdpV * kGdpK, no = (size_t) RB * full.heads * kGdpV;
+            const int reps = 200;
+            const std::vector<float> zero(ns, 0.f);
+            float *l_S = dev(zero), *l_z = dev(zero), *l_o = zeros<float>(no);
+            std::vector<float> o0, s0;
+            int differ = 0;
+            gdp_gram(b_conv, b_abw, LW, RB, full, nullptr);
+            for (int i = 0; i < reps; ++i) {
+                gdp_scan_prompt(b_conv, b_abw, LW, l_z, l_S, RB, full, l_o, nullptr);
+                auto o = host(l_o, no), e = host(l_S, ns);
+                if (i == 0) o0 = std::move(o), s0 = std::move(e);
+                else differ += std::memcmp(o.data(), o0.data(), no * 4) != 0 || std::memcmp(e.data(), s0.data(), ns * 4) != 0;
+            }
+            std::printf("gdp_scan_prompt repeated: %d of %d runs differ\n", differ, reps);
+            expect(differ == 0, "gdp_scan_prompt repeats its bits");
+            for (float* p : {l_S, l_z, l_o}) hipFree(p);
+        }
         gdp_gram(b_conv, b_abw, LW, RB, full, nullptr);
         std::printf("bench gdp_gram 2048 rows x 24 heads: %.0f us\n", time_us([&] { gdp_gram(b_conv, b_abw, LW, RB, full, nullptr); }, 5));
         std::printf("bench gdp_scan_prompt 2048 rows x 24 heads: %.0f us\n",
