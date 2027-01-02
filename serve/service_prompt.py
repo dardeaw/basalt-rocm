@@ -68,7 +68,7 @@ class ServicePrompt:
         for tier in EFFORT_TIERS:
             kwargs, rendered = request(tier)
             if rendered is not None and kwargs.get("enable_thinking") is not False:
-                levels.setdefault(rendered, tier)
+                levels.setdefault(rendered, self.dialect.tier_name(tier))
         kwargs, rendered = request(None)
         default = "none" if kwargs.get("enable_thinking") is False else levels.get(rendered)
         # a template whose `none` still thinks (`none_effort`) and renders what a listed tier renders, as Mistral 5's does (it has no

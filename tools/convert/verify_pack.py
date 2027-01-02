@@ -205,7 +205,7 @@ def parse_index(text: bytes) -> dict:
     return out
 
 
-def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None) -> bool:
+def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None, hf_dir=None) -> bool:
     """`max_ram` (bytes): budget the standard verifier's worker buffers, besides interpreter and metadata overhead.
     With this option, ordinary reads replace file mappings, dense conversions run in chunks, and worker count is
     lowered to fit (RAM_PER_WORKER each). On Windows the process working set also gets that hard maximum."""
@@ -217,7 +217,7 @@ def verify(pack: str, first_gguf, workers: int = 16, max_ram: int | None = None)
         if max_ram is not None:
             raise S.ConvertError("--max-ram is not supported by the BF16-source quantized-pack verifier; omit it to verify this pack")
         import hy4flash_bf16
-        return hy4flash_bf16.verify(pack, first_gguf, workers)
+        return hy4flash_bf16.verify(pack, first_gguf, workers, hf_dir)
     with _working_set_cap(max_ram):
         return _verify(pack, first_gguf, workers, max_ram, m, meta)
 
@@ -580,6 +580,8 @@ def _main(argv=None) -> int:
     ap.add_argument("pack", help="the .basalt file")
     ap.add_argument("--gguf", action="append", metavar="FILE", required=True,
                     help="the source GGUF file(s), in shard order (repeat per shard)")
+    ap.add_argument("--hf-dir", metavar="DIR",
+                    help="the BF16 checkpoint a Hy4 pack took its routed experts or Engram table from, when the GGUF has none")
     ap.add_argument("--workers", type=int, default=16,
                     help="threads that checksum the sections and compare the tensors (default 16; each compares one "
                          "tensor at a time). Without --max-ram the pack and the source GGUFs are mapped whole, and on "
@@ -590,7 +592,7 @@ def _main(argv=None) -> int:
                          "also cap the process working set. Not supported for BF16-source quantized packs")
     a = ap.parse_args(argv)
     try:
-        ok = verify(a.pack, a.gguf, a.workers, a.max_ram)
+        ok = verify(a.pack, a.gguf, a.workers, a.max_ram, a.hf_dir)
     except S.ConvertError as e:                     # a broken source is an error of the command, not a traceback
         print(f"verify_pack: {e}", file=sys.stderr)
         return 1

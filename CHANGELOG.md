@@ -12,6 +12,7 @@ All notable ROCm/HIP (`gfx1200`/`gfx1201`) port milestones, performance optimiza
 ### Experimental (built, not yet run on a GPU)
 
 - Hy4.1: the attention and the indexer scores have RDNA3/RDNA4 matrix kernels that stay within a work group's 64 KiB of shared memory.
+- Hy4.1-flash and its DFly2.1 drafter are supported, up to eight drafts a step.
 - The 35B: a layer's recurrence and its projections can run as one kernel instead of four, sized from what the card reports. Off by default; `--exp mid_chain=1` turns it on.
 
 ### RDNA3 support

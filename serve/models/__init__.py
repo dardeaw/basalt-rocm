@@ -54,6 +54,10 @@ class Dialect:
         out["preserve_thinking"] = out.pop("preserve_reasoning")
         return out
 
+    def tier_name(self, tier: str) -> str:
+        """The name a client tier is listed under: its own, unless the template has no such level."""
+        return tier
+
     def effort_level(self, level):
         """The frontend's reasoning level (low, medium, high, max or a number) as this model's template takes it."""
         if isinstance(level, int):

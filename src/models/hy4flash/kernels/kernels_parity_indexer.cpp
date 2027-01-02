@@ -14,11 +14,65 @@
 #include <cstdio>
 #include <cstring>
 #include <random>
+#include <iterator>
 #include <vector>
 
 using namespace basalt::models::hy4flash;
 
 namespace hy4flash_kernels_parity_detail {
+
+// A tiny score change at the cutoff can swap four attention cells. Compare the actual
+// selected cells as well as scores when the same queries run alone and in a verify window.
+static void test_indexer_windows(const IndexerArgs& a, const uint16_t* keys) {
+    constexpr int N = 256, K = 511, longest = 14163;
+    const int stride = ((longest + N - 1) / a.pool + 3) & ~3;
+    const int cols = a.heads * a.dim, cells = (K + 1) * a.pool;
+    const auto saved = rng;
+    for (int start : {4108, longest}) {
+        // Seeds whose scores have a close pair at the last selected pool.
+        rng.seed(start == longest ? 23 : 9);
+        float *q = dev(randn(N * cols)), *w = dev(randn(N * a.heads, 0.05f)), *scores = devf(N * stride);
+        rng = saved;
+        int32_t* picks = dev(std::vector<int32_t>(N * cells));
+        std::vector<int32_t> meta;
+        for (int pos = start; pos < start + N; ++pos)
+            meta.insert(meta.end(), {pos / a.pool, pos - pos % a.pool, pos % a.pool + 1});
+        int32_t* dm = dev(meta);
+        std::vector<float> single;
+        std::vector<int32_t> selected;
+        for (int width = 1; width <= kMaxWindow; ++width) {
+            // A skipped row must not inherit a previous window's correct result.
+            hipMemset(scores, 0xff, N * stride * sizeof(float));
+            hipMemset(picks, 0xff, N * cells * sizeof(int32_t));
+            for (int i = 0; i < N; i += width) {
+                const int n = std::min(width, N - i), pools = meta[3 * (i + n - 1)];
+                idx_scores_rows(q + i * cols, w + i * a.heads, keys, dm + i * 3, pools, n, a,
+                                scores + i * stride, stride, nullptr);
+                idx_select_rows(scores + i * stride, stride, dm + i * 3, n, K, a.pool, picks + i * cells, cells, nullptr);
+            }
+            if (width == 1) {
+                single = host(scores, N * stride);
+                selected = host(picks, N * cells);
+                continue;
+            }
+            const auto batch = host(scores, N * stride);
+            const auto actual = host(picks, N * cells);
+            int drift = 0, swaps = 0;
+            for (int i = 0; i < N; ++i) {
+                drift += std::memcmp(&single[i * stride], &batch[i * stride], meta[3 * i] * sizeof(float)) != 0;
+                const int count = K * a.pool + meta[3 * i + 2];
+                swaps += std::memcmp(&selected[i * cells], &actual[i * cells], count * sizeof(int32_t)) != 0;
+            }
+            std::printf("idx window pos=%d width=%d rows=%d score drift=%d cell changes=%d\n", start, width, N, drift, swaps);
+            failures += drift || swaps;
+        }
+        hipFree(dm);
+        hipFree(q);
+        hipFree(w);
+        hipFree(scores);
+        hipFree(picks);
+    }
+}
 
 void test_indexer() {
     IndexerArgs a;
@@ -83,6 +137,7 @@ void test_indexer() {
     }
     float *dq = dev(q), *dw = dev(w), *dsc = devf(NP);
     uint16_t* dpool = dev(ph);
+    test_indexer_windows(a, dpool);
     idx_scores(dq, dw, dpool, NP, a, dsc, nullptr);
     std::vector<float> sc = host(dsc, NP);
     std::vector<double> rsc(NP);
@@ -96,8 +151,14 @@ void test_indexer() {
         rsc[p] = t;
     }
     report("idx_scores", sc, rsc, 1e-5);
-    for (const int rows : {3, 11}) {   // the tensor-core scores of a window's and a chunk's rows (different pool counts) against the same reference
-        const int pc[11] = {NP, NP / 2 + 3, 100, 1, 15, 16, 17, 64, 65, NP - 1, 129};
+    // Every decode window, then the tiled prompt kernel beyond them. The last of several rows ends in a partial tile.
+    for (int rows = 1; rows <= kMaxWindow + 3; ++rows) {
+        int pc[kMaxWindow + 3];
+        for (int r = 0; r < rows; ++r) pc[r] = r > 0 && r == rows - 1 ? 100 : NP - r * 17;
+        if (rows == kMaxWindow + 3) {   // pool counts on both sides of a tile's and a block's edge
+            const int edge[kMaxWindow + 3] = {NP, NP / 2 + 3, 100, 1, 15, 16, 17, 64, 65, NP - 1, 129};
+            std::copy(std::begin(edge), std::end(edge), pc);
+        }
         std::vector<float> q3, w3;
         std::vector<int32_t> meta3;
         for (int r = 0; r < rows; ++r) {
@@ -116,7 +177,13 @@ void test_indexer() {
                 g3.push_back(s3[(size_t) r * NP + p]);
                 r3.push_back(rsc[p]);
             }
-        report("idx_scores_rows (tensor cores)", g3, r3, 1e-5);
+        char label[64];
+        std::snprintf(label, sizeof label, "idx_scores_rows, %s of %d", rows > kMaxWindow ? "tiles" : "window", rows);
+        report(label, g3, r3, 1e-5);
+        hipFree(dq3);
+        hipFree(dw3);
+        hipFree(dsc3);
+        hipFree(dm3);
     }
     for (int ties = 0; ties < 2; ++ties) {
         std::vector<float> s2 = sc;
