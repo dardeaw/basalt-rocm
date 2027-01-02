@@ -60,9 +60,9 @@ template <int KV_MODE> struct ChunkSmem {
     static constexpr int Q4_ROW = (HD / QK4_0) * sizeof(block_q4_0);
     static constexpr int ROW = KV_MODE == 0 ? HD * 2 : (KV_MODE == 6) ? Q4_ROW : HD;
     static constexpr int NS = (KV_MODE == 6) ? 1 : NSC;
-    // RDNA3: the FP16 pool's staged V rows would put the block past the 64 KiB an RDNA3 block may have, and the
-    // value loop reads each V row once anyway: read it from the pool there (L1/L2-fed).  Other devices stage it.
-#ifdef BASALT_GFX11
+    // ROCm: the FP16 pool's staged V rows would put the block past the 64 KiB a block may have there, and the
+    // value loop reads each V row once anyway: read it from the pool (L1/L2-fed).  CUDA stages it.
+#if defined(BASALT_ROCM)
     static constexpr bool VPOOL = (KV_MODE == 0);
 #else
     static constexpr bool VPOOL = false;
@@ -76,6 +76,9 @@ template <int KV_MODE> struct ChunkSmem {
     alignas(16) float spt[CHUNK][G];   // probabilities, cell-major
     long long row[CHUNK];      // pool row of each cell, -1 masked or past the width
 };
+#if defined(BASALT_ROCM)
+static_assert(sizeof(ChunkSmem<0>) <= 65536 && sizeof(ChunkSmem<1>) <= 65536 && sizeof(ChunkSmem<6>) <= 65536);
+#endif
 
 struct AttnArgs {
     const float* q;
@@ -282,7 +285,7 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
     for (int c = 0; c < CHUNK; ++c) {
         float v0, v1;
         if constexpr (KV_MODE == 0) {
-            if constexpr (VPOOL) {   // RDNA3: the row once, from the pool
+            if constexpr (VPOOL) {   // the row once, from the pool
                 const long long r = sm.row[c];
                 if (r < 0) { v0 = 0.0f; v1 = 0.0f; }
                 else {
