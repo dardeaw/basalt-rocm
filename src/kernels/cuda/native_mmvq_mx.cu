@@ -533,8 +533,12 @@ void native_mxfp8_mmvq_rows(const void* weights, const void* x_q8_1, int n_in, c
     if (n_in <= 0 || n_in % 128 != 0 || cap <= 0 || cap % 16 != 0 || ncols <= 0)
         throw std::invalid_argument("native_mxfp8_mmvq_rows: n_in a multiple of 128, cap a multiple of 16");
 #if defined(BASALT_ROCM)
-    launch_pdl(g12_mxfp8_mmvq_rows_kernel, dim3((unsigned) (cap / 8), (unsigned) ncols), dim3(32), 0, (hipStream_t) stream,
-               (const uint8_t*) weights, (const uint32_t*) x_q8_1, n_in, list, count, cap, y);
+    if (n_in % 512 == 0)
+        launch_pdl(g12_mxfp8_mmvq_rows_kernel<true>, dim3((unsigned) (cap / 8), (unsigned) ncols), dim3(32), 0, (hipStream_t) stream,
+                   (const uint8_t*) weights, (const uint32_t*) x_q8_1, n_in, list, count, cap, y);
+    else
+        launch_pdl(g12_mxfp8_mmvq_rows_kernel<false>, dim3((unsigned) (cap / 8), (unsigned) ncols), dim3(32), 0, (hipStream_t) stream,
+                   (const uint8_t*) weights, (const uint32_t*) x_q8_1, n_in, list, count, cap, y);
 #else
     launch_pdl(mx_mmvq_rows_kernel, dim3((unsigned) (cap / 16), (unsigned) ncols), dim3(512), 0, (hipStream_t) stream,
                (const uint8_t*) weights, (const uint32_t*) x_q8_1, n_in, list, count, cap, y);

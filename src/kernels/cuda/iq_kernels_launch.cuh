@@ -8,6 +8,7 @@
 #include "iq_kernels_quant.cuh"
 
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/sparse_down.hpp"
 
 #include <hip/hip_runtime.h>
 
@@ -333,6 +334,10 @@ void launch_down(dim3 grid, hipStream_t s, const unsigned long long* grp_ptr, co
             return;
         }
 #if defined(BASALT_ROCM)
+        if (L.down_cols) {
+            sparse_expert_down(L, grp_start, n_groups, ent_dst, grid.y, hq, out, s);
+            return;
+        }
         if (mxfp4_down_staged_usable(L) && L.n_embd % 16 == 0) {
             g12_mxfp4_expert_kernel<kStNff / 32, true><<<dim3((unsigned) (L.n_embd / 16), grid.y), 32, 0, s>>>(
                 grp_ptr, grp_start, n_groups, ent_dst, reinterpret_cast<const uint8_t*>(hq), L, nullptr, out);

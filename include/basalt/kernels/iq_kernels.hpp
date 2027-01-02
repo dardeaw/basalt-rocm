@@ -73,6 +73,10 @@ struct NativeExpertLayout {
     /// > 0: no gate rows (native_expert_gateless): the blob is [up rows | down rows] and h = relu(c tanh(u / c))^2 with
     /// c = relu2_cap (not with the other activations).
     float relu2_cap = 0.0f;
+    /// Not null: the layer's down rows by columns (sparse_down.hpp), which the down products read instead of the blobs', and
+    /// each pair's expert.
+    const void* down_cols = nullptr;
+    const int32_t* pair_ids = nullptr;
 };
 /// `L` (from native_expert_layout) as a gateless expert: n_ff up rows at the blob's start, then the down rows; h =
 /// relu(cap tanh(u / cap))^2.

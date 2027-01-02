@@ -492,6 +492,19 @@ __device__ __forceinline__ void __stcs(T* p, T v) { *p = v; }
 #endif  // BASALT_ROCM && __HIPCC__
 
 
+// GCC 16's library spells [[__gnu__::__noinline__]]; HIP's host headers make that word an empty macro. Clang has it as a keyword.
+#if defined(BASALT_ROCM) && defined(__cplusplus)
+#include <hip/hip_runtime.h>
+#undef __noinline__
+#if !defined(__clang__)
+#include <chrono>
+#include <format>
+#include <memory>
+#include <string>
+#define __noinline__
+#endif
+#endif
+
 // ---- Host + Device CUDA compat shims for BASALT_ROCM -------------------------------------------------------------
 #if defined(BASALT_ROCM) && defined(__cplusplus)
 #include <cstdint>

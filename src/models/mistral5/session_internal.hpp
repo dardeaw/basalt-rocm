@@ -80,7 +80,7 @@ struct Drafts {
     float* lp_h = nullptr;      // pinned
     std::map<int, core::CapturedGraph> graphs;
     std::set<int> direct;
-    int pending = 0;
+    int pending = 0, most = 0;    // the drafts launched; the chain's at most (draft_end goes on while they are likely kept)
 };
 
 /// What every session's work shares (they run on one stream, one call at a time): a session window's scratch (kRows rows),
@@ -130,7 +130,7 @@ public:
     std::string info_words() const override;
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
-    int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
+    int max_window() const override { return m_.drafted_rows(); }
     int max_verify_window() const override { return kRows; }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
@@ -232,13 +232,14 @@ private:
     int chunk_from() const;
     /// Up to `rows` rows through the prompt path; `rows` comes back as those taken (the path's buffers may hold fewer).
     bool prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err);
-    bool prompt_end(std::string& err);
+    bool prompt_end(std::string& err, bool release = true);
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq = false);
     void glu(Work& w, float* h, int64_t n);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, hipStream_t st, std::string& err);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
-    void draft_chain(int n);
+    void draft_chain(int first, int n);
+    model::Result draft_launch(int first, int n);
     /// The checks before a chain of `n` drafts at `pos` (its state settled to pos): the drafts it can make (0: none).
     model::Result draft_ready(int64_t pos, int& n);
     void draft_rows(int rows, int n);
@@ -288,6 +289,12 @@ private:
     int history_len_ = 0;
     kernels::SamplerParams sampling_;
     int head_rows_ = 0;
+    int head_row0_ = 0;                      // the window's row of head row 0
+    bool head_full_ = true;                  // logits_ holds the head rows' logits; else the picks came from the head's copy
+    /// Whether the window's picks are plain argmaxes of at most head_bound's rows that nothing else of the logits is asked with.
+    bool bound_head(const model::DecodeRequest& r, int head) const;
+    const int32_t* draw_bound(int head, std::string& err);
+    void full_head();
     int64_t lookups_ = 0;
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run

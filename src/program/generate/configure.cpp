@@ -28,6 +28,9 @@ int run(int argc, char** argv) {
 #if defined(BASALT_ROCM)
     // read by the HIP runtime at the first HIP call, which the GPU choice below makes; a value the user set stays
     if (adapter != nullptr && adapter->one_hw_queue()) setenv("GPU_MAX_HW_QUEUES", "1", 0);
+    // launches the runtime takes without a wait before it asks for a completion signal of its own: a long read passes its default
+    // every few blocks, and the thread that waits for that signal spins, on an integrated GPU out of the GPU's own power
+    setenv("DEBUG_CLR_MAX_BATCH_SIZE", "1000000", 0);
     // the runtime's host allocations as driver memory: by default they are ordinary pages, and swapping or moving one stops
     // the GPU queues until it is back
     setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0);

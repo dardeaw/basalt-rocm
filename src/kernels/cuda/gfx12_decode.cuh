@@ -16,9 +16,10 @@
 #include <cstdint>
 #include <type_traits>
 
-// RDNA3 has the same byte permute, signed dot product and lane exchange; only the E4M3 conversion is RDNA4's own.
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(BASALT_GFX12) || defined(BASALT_GFX11))
-#define BASALT_G12_OPS 1
+// the INT8 dot product, byte permute and lane exchanges below are RDNA3's too
+#if defined(__gfx1200__) || defined(__gfx1201__) || defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
+    defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#define G12_DOT 1
 #endif
 
 namespace basalt::kernels {
@@ -30,7 +31,7 @@ __device__ __forceinline__ G12U4 g12_load16(const void* p) { return *(const __at
 
 // The sum over the 8 lanes of a lane's group.
 __device__ __forceinline__ float g12_sum8(float x) {
-#if defined(BASALT_G12_OPS)
+#if defined(G12_DOT)
     const auto swap = [](float v, auto m) {
         return __uint_as_float((uint32_t) __builtin_amdgcn_update_dpp((int) __float_as_uint(v), (int) __float_as_uint(v),
                                                                       0x160 + decltype(m)::value, 0xf, 0xf, true));
@@ -58,7 +59,7 @@ __device__ __forceinline__ void g12_e4m3x4(uint32_t w, float* v) {
 // Four E2M1 codes (the bytes' low nibbles) as int8 at twice their value: 0 1 2 3 4 6 8 12, and their negatives.
 __device__ __forceinline__ uint32_t g12_e2m1x2(uint32_t x) {
     const uint32_t i = x & 0x07070707u, n = x >> 3 & 0x01010101u, neg = (n << 8) - n;
-#if defined(BASALT_G12_OPS)
+#if defined(G12_DOT)
     const uint32_t p = __builtin_amdgcn_perm(0x0C080604u, 0x03020100u, i), m = __builtin_amdgcn_perm(0xF4F8FAFCu, 0xFDFEFF00u, i);
 #else
     uint32_t p = 0, m = 0;
@@ -71,7 +72,7 @@ __device__ __forceinline__ uint32_t g12_e2m1x2(uint32_t x) {
 }
 
 __device__ __forceinline__ int g12_dot4(uint32_t a, uint32_t b, int c) {
-#if defined(BASALT_G12_OPS)
+#if defined(G12_DOT)
     return (int) __builtin_amdgcn_sudot4(true, a, true, b, (uint32_t) c, false);
 #else
     for (int s = 0; s < 32; s += 8) c += (int) (int8_t) (a >> s) * (int) (int8_t) (b >> s);
@@ -79,66 +80,41 @@ __device__ __forceinline__ int g12_dot4(uint32_t a, uint32_t b, int c) {
 #endif
 }
 
-// A lane's 16 activations, prepared once for all its rows, and the dot with 16 E4M3 codes times the activation scale.
-struct G12X {
-#if defined(BASALT_G12_OPS) && defined(BASALT_GFX11)
-    _Float16 x[16];
-#else
-    float x[16];
-#endif
-};
-__device__ __forceinline__ void g12_prepare(const G12U4& xi, float d, G12X& r) {
-#if defined(BASALT_G12_OPS) && defined(BASALT_GFX11)
-    typedef _Float16 H2 __attribute__((ext_vector_type(2)));
-    (void) d;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {   // the code + 128 as the low mantissa bits of 1024, less 1152: exact
-        const uint32_t w = xi[i >> 1] ^ 0x80808080u;
-        const H2 h = __builtin_bit_cast(H2, (uint32_t) __builtin_amdgcn_perm(0x64646464u, w, i & 1 ? 0x04030402u : 0x04010400u)) -
-                     (_Float16) 1152.0f;
-        r.x[2 * i] = h[0], r.x[2 * i + 1] = h[1];
-    }
-#else
-#pragma unroll
-    for (int i = 0; i < 16; ++i) r.x[i] = (float) (int8_t) (xi[i >> 2] >> (8 * (i & 3))) * d;
-#endif
-}
-__device__ __forceinline__ float g12_dot16(const G12U4& w, const G12X& x, float d) {
-#if defined(BASALT_G12_OPS) && defined(BASALT_GFX11)
-    typedef _Float16 H2 __attribute__((ext_vector_type(2)));
-    typedef short S2 __attribute__((ext_vector_type(2)));
-    float t = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {   // the codes as FP16 x 2^-8, exact: the exponent and mantissa one bit down, the sign in place
-        const uint32_t v = w[i >> 1];
-        const S2 b = __builtin_bit_cast(S2, (uint32_t) __builtin_amdgcn_perm(v, v, i & 1 ? 0x030C020Cu : 0x010C000Cu)) >> (short) 1;
-        const H2 c = __builtin_bit_cast(H2, __builtin_bit_cast(uint32_t, b) & 0xBF80BF80u);
-#if G12_DOT2
-        const H2 y = {x.x[2 * i], x.x[2 * i + 1]};
-        t = __builtin_amdgcn_fdot2(c, y, t, false);
-#else
-        t = i == 0 ? (float) c[0] * (float) x.x[0] : fmaf((float) c[0], (float) x.x[2 * i], t);
-        t = fmaf((float) c[1], (float) x.x[2 * i + 1], t);
-#endif
-    }
-    return t * (d * 256.0f);
-#else
-    (void) d;
-    float v[16];
-#pragma unroll
-    for (int i = 0; i < 4; ++i) g12_e4m3x4(w[i], v + 4 * i);
-    float t = v[0] * x.x[0];
-#pragma unroll
-    for (int i = 1; i < 16; ++i) t = fmaf(v[i], x.x[i], t);
-    return t;
-#endif
-}
-
 __device__ __forceinline__ float g12_scale(uint32_t s) { return __uint_as_float(s << 23); }   // UE8M0
 
+// The sum over a wave: each group of 8 lanes', then the groups'.
+__device__ __forceinline__ float g12_sum32(float x) {
+    x = g12_sum8(x);
+    x += __shfl_xor_sync(0xffffffffffffffffULL, x, 8);
+    return x + __shfl_xor_sync(0xffffffffffffffffULL, x, 16);
+}
+
+#if defined(BASALT_GFX11)
+// RDNA3: E4M3 codes as FP16 pairs of 2^-8 their value (every code exact, the subnormals as FP16's own) and int8 activations as
+// FP16 pairs, for the FP32 dot product of two: a third of the operations of a product at a time.
+typedef _Float16 G11H2 __attribute__((ext_vector_type(2)));
+typedef short G11S2 __attribute__((ext_vector_type(2)));
+constexpr float kG11Codes = 256.0f;
+__device__ __forceinline__ G11H2 g11_code_pair(uint32_t t) {   // the codes in the halves' high bytes
+    const G11S2 h = __builtin_bit_cast(G11S2, t) >> (short) 1;
+    return __builtin_bit_cast(G11H2, __builtin_bit_cast(uint32_t, h) & 0xBF80BF80u);
+}
+__device__ __forceinline__ void g11_codes(uint32_t w, G11H2* v) {   // 4 codes
+    v[0] = g11_code_pair(__builtin_amdgcn_perm(0u, w, 0x010C000Cu)), v[1] = g11_code_pair(__builtin_amdgcn_perm(0u, w, 0x030C020Cu));
+}
+__device__ __forceinline__ void g11_acts(uint32_t x, G11H2* v) {   // 4 int8: 1024 + (x + 128) in the code bits, less 1152
+    const uint32_t u = x ^ 0x80808080u;
+    const G11H2 off = {(_Float16) -1152.0f, (_Float16) -1152.0f};
+    v[0] = __builtin_bit_cast(G11H2, __builtin_amdgcn_perm(0x64u, u, 0x04010400u)) + off;
+    v[1] = __builtin_bit_cast(G11H2, __builtin_amdgcn_perm(0x64u, u, 0x04030402u)) + off;
+}
+#endif
+
 // y[c][r] = MXFP8 row r . Q8_1 column c, for 4 J rows a block and NC columns. AHEAD: a 128-K block's reads go out before the
-// block before it is computed, which three columns and more need: their arithmetic outlasts a read.
-template <int NC, int J, bool AHEAD>
+// block before it is computed, which three columns and more need: their arithmetic outlasts a read. WIDE (n_in a multiple of
+// 512): a wave takes J rows, its 4 lane groups a row's 4 consecutive blocks, so a row streams in order and the cache lines two
+// blocks share are read once.
+template <int NC, int J, bool AHEAD, bool WIDE>
 __global__ void __launch_bounds__(32) g12_mxfp8_mmvq_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
                                                             float* __restrict__ Y, int n_in, int n_out, int ncols) {
     struct Read {
@@ -146,18 +122,20 @@ __global__ void __launch_bounds__(32) g12_mxfp8_mmvq_kernel(const uint8_t* __res
         uint32_t sw[J], d[NC];
     };
     const int lane = threadIdx.x & 31, q = lane & 7, rl = lane >> 3;
-    const int row0 = (int) blockIdx.x * 4 * J + rl, col0 = (int) blockIdx.y * NC;
-    const int nb = n_in / 128;
-    const size_t rb = (size_t) nb * 132, xw = (size_t) nb * 36;
+    constexpr int RS = WIDE ? 1 : 4;   // rows a step of j
+    const int row0 = (int) blockIdx.x * RS * J + (WIDE ? 0 : rl), col0 = (int) blockIdx.y * NC;
+    const int nb = n_in / (WIDE ? 512 : 128);
+    const size_t rb = (size_t) (n_in / 128) * 132, xw = (size_t) (n_in / 128) * 36;
     float acc[J][NC];
 #pragma unroll
     for (int j = 0; j < J; ++j)
 #pragma unroll
         for (int c = 0; c < NC; ++c) acc[j][c] = 0.0f;
-    const auto read = [&](Read& k, int b) {
+    const auto read = [&](Read& k, int step) {
+        const int b = WIDE ? 4 * step + rl : step;
 #pragma unroll
         for (int j = 0; j < J; ++j) {
-            const uint8_t* p = W + (size_t) (row0 + 4 * j) * rb + (size_t) b * 132;
+            const uint8_t* p = W + (size_t) (row0 + RS * j) * rb + (size_t) b * 132;
             k.w[j] = g12_load16(p + 4 + 16 * q);
             k.sw[j] = p[q >> 1];
         }
@@ -168,21 +146,56 @@ __global__ void __launch_bounds__(32) g12_mxfp8_mmvq_kernel(const uint8_t* __res
             k.d[c] = *reinterpret_cast<const uint16_t*>(p);
         }
     };
+#if defined(BASALT_GFX11)
     const auto add = [&](const Read& k) {
-        G12X x[NC];
+        G11H2 x[NC][8];
         float d[NC];
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            d[c] = __half2float(__ushort_as_half((uint16_t) k.d[c]));
-            g12_prepare(k.xi[c], d[c], x[c]);
+            d[c] = kG11Codes * __half2float(__ushort_as_half((uint16_t) k.d[c]));
+#pragma unroll
+            for (int i = 0; i < 4; ++i) g11_acts(k.xi[c][i], x[c] + 2 * i);
         }
 #pragma unroll
         for (int j = 0; j < J; ++j) {
+            G11H2 v[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) g11_codes(k.w[j][i], v + 2 * i);
             const float s = g12_scale(k.sw[j]);
 #pragma unroll
-            for (int c = 0; c < NC; ++c) acc[j][c] = fmaf(s, g12_dot16(k.w[j], x[c], d[c]), acc[j][c]);
+            for (int c = 0; c < NC; ++c) {
+                float t = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) t = __builtin_amdgcn_fdot2(v[i], x[c][i], t, false);
+                acc[j][c] = fmaf(s * d[c], t, acc[j][c]);
+            }
         }
     };
+#else
+    const auto add = [&](const Read& k) {
+        float x[NC][16];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float d = __half2float(__ushort_as_half((uint16_t) k.d[c]));
+#pragma unroll
+            for (int i = 0; i < 16; ++i) x[c][i] = (float) (int8_t) (k.xi[c][i >> 2] >> (8 * (i & 3))) * d;
+        }
+#pragma unroll
+        for (int j = 0; j < J; ++j) {
+            float v[16];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) g12_e4m3x4(k.w[j][i], v + 4 * i);
+            const float s = g12_scale(k.sw[j]);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                float t = v[0] * x[c][0];
+#pragma unroll
+                for (int i = 1; i < 16; ++i) t = fmaf(v[i], x[c][i], t);
+                acc[j][c] = fmaf(s, t, acc[j][c]);
+            }
+        }
+    };
+#endif
     if constexpr (AHEAD) {
         Read k0, k1;
         read(k0, 0);
@@ -211,49 +224,75 @@ __global__ void __launch_bounds__(32) g12_mxfp8_mmvq_kernel(const uint8_t* __res
     for (int j = 0; j < J; ++j)
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
-            const float v = g12_sum8(acc[j][c]);
-            if (q == 0 && col0 + c < ncols) Y[(size_t) (col0 + c) * n_out + row0 + 4 * j] = v;
+            const float v = WIDE ? g12_sum32(acc[j][c]) : g12_sum8(acc[j][c]);
+            if ((WIDE ? lane : q) == 0 && col0 + c < ncols) Y[(size_t) (col0 + c) * n_out + row0 + RS * j] = v;
         }
 }
 
 // Listed rows, 8 a block: column c's rows list[c * cap + i], i < count[c], into Y[c * cap + i], the bits of
 // g12_mxfp8_mmvq_kernel (the same sums in the same order).
+template <bool WIDE>
 __global__ void __launch_bounds__(32) g12_mxfp8_mmvq_rows_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X, int n_in,
                                                                  const int* __restrict__ list, const int* __restrict__ count, int cap,
                                                                  float* __restrict__ Y) {
-    const int lane = threadIdx.x & 31, q = lane & 7, rl = lane >> 3, col = blockIdx.y, i0 = (int) blockIdx.x * 8;
-    if (i0 >= count[col]) return;
+    constexpr int J = WIDE ? 8 : 2, RS = WIDE ? 1 : 4;
+    const int lane = threadIdx.x & 31, q = lane & 7, rl = lane >> 3, col = blockIdx.y, i0 = (int) blockIdx.x * 8 + (WIDE ? 0 : rl);
+    if ((int) blockIdx.x * 8 >= count[col]) return;
     const int nb = n_in / 128;
     const size_t rb = (size_t) nb * 132;
-    const uint8_t* w[2];
-    float acc[2] = {0.0f, 0.0f};
+    const uint8_t* w[J];
+    float acc[J];
 #pragma unroll
-    for (int j = 0; j < 2; ++j) w[j] = W + (size_t) list[(size_t) col * cap + i0 + 4 * j + rl] * rb;
+    for (int j = 0; j < J; ++j) {
+        w[j] = W + (size_t) list[(size_t) col * cap + i0 + RS * j] * rb;
+        acc[j] = 0.0f;
+    }
     const uint32_t* x0 = X + (size_t) col * nb * 36;
-    for (int b = 0; b < nb; ++b) {
+    for (int b = WIDE ? rl : 0; b < nb; b += WIDE ? 4 : 1) {
         const uint32_t* xp = x0 + 9 * (4 * b + (q >> 1));
         const G12U4 xi = g12_load16(xp + 1 + 4 * (q & 1));
         const float d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(xp)));
-        G12X x;
-        g12_prepare(xi, d, x);
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
+        for (int j = 0; j < J; ++j) {
             const uint8_t* p = w[j] + (size_t) b * 132;
             const G12U4 c = g12_load16(p + 4 + 16 * q);
-            acc[j] = fmaf(g12_scale(p[q >> 1]), g12_dot16(c, x, d), acc[j]);
+#if defined(BASALT_GFX11)
+            G11H2 v[8], x[8];
+            float t = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) g11_codes(c[i], v + 2 * i), g11_acts(xi[i], x + 2 * i);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) t = __builtin_amdgcn_fdot2(v[i], x[i], t, false);
+            acc[j] = fmaf(g12_scale(p[q >> 1]) * (kG11Codes * d), t, acc[j]);
+#else
+            float v[16], t = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) g12_e4m3x4(c[i], v + 4 * i);
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const float x = (float) (int8_t) (xi[i >> 2] >> (8 * (i & 3))) * d;
+                t = i == 0 ? v[0] * x : fmaf(v[i], x, t);
+            }
+            acc[j] = fmaf(g12_scale(p[q >> 1]), t, acc[j]);
+#endif
         }
     }
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const float v = g12_sum8(acc[j]);
-        if (q == 0) Y[(size_t) col * cap + i0 + 4 * j + rl] = v;
+    for (int j = 0; j < J; ++j) {
+        const float v = WIDE ? g12_sum32(acc[j]) : g12_sum8(acc[j]);
+        if ((WIDE ? lane : q) == 0) Y[(size_t) col * cap + i0 + RS * j] = v;
     }
 }
 
 inline void g12_mxfp8_mmvq(const uint8_t* w, const uint32_t* x, float* y, int n_in, int n_out, int ncols, hipStream_t s) {
     const auto go = [&](auto nc, auto j, auto ahead) {
         constexpr int NC = decltype(nc)::value, J = decltype(j)::value;
-        g12_mxfp8_mmvq_kernel<NC, J, decltype(ahead)::value><<<dim3((unsigned) (n_out / (4 * J)), (unsigned) ((ncols + NC - 1) / NC)), 32, 0,
+        if (n_in % 512 == 0) {
+            g12_mxfp8_mmvq_kernel<NC, 2, decltype(ahead)::value, true><<<dim3((unsigned) (n_out / 2), (unsigned) ((ncols + NC - 1) / NC)),
+                                                                          32, 0, s>>>(w, x, y, n_in, n_out, ncols);
+            return;
+        }
+        g12_mxfp8_mmvq_kernel<NC, J, decltype(ahead)::value, false><<<dim3((unsigned) (n_out / (4 * J)), (unsigned) ((ncols + NC - 1) / NC)), 32, 0,
                                                               s>>>(w, x, y, n_in, n_out, ncols);
     };
     constexpr std::integral_constant<int, 2> j2{};

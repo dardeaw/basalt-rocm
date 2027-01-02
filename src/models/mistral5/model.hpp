@@ -24,7 +24,9 @@ namespace basalt::models::mistral5 {
 constexpr int64_t kDefaultContext = 32768;
 constexpr int kMaxSecondCards = 3;   // --gpu-mode peer: the experts' blocks of layers on up to three cards beside the main one
 /// MTP drafts after an anchor at most (the pack's depth caps it).
-constexpr int kMaxDrafts = 3;
+constexpr int kMaxDrafts = 7;
+/// Rows of a window whose drafts repeat the context (prompt lookup), the anchor's included.
+constexpr int kLookupRows = 8;
 // a subset draft head's spare rows (spec::DraftCtx), of which a prompt may take kDraftCtxPromptRows; the target's picks
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
@@ -33,6 +35,7 @@ constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin =
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    const uint8_t* cols = nullptr;   // a down matrix by columns (sparse_down.hpp): windows read only its nonzero inputs'
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
@@ -85,6 +88,11 @@ struct BatchScratch;
 
 class Mistral5Model final : public model::LoadedModel {
 public:
+    /// The head's 4-bit copy for plain argmaxes (head_bound.hpp) and its scratch, or null.
+    const uint8_t* head_bound() const { return head_bound_; }
+    void* head_bound_scratch() const { return head_bound_scr_; }
+    /// Layer l's experts' down rows by columns, or null.
+    const uint8_t* expert_cols(int l) const { return expert_cols_.empty() ? nullptr : expert_cols_[(size_t) l]; }
     Mistral5Model();
     ~Mistral5Model() override;
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads,
@@ -116,6 +124,7 @@ public:
     KvFmt kv_fmt() const { return kv_; }
     int device() const { return device_; }
     const model::LoadRequest& flags() const { return flags_; }
+    int drafted_rows() const { return drafted_rows_; }   ///< a drafted window's rows at most
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
     core::ExpertTier* tier() const { return tier_.get(); }
     TierExperts* experts() const { return experts_.get(); }
@@ -163,13 +172,18 @@ private:
     std::vector<BlockWeights> blocks_;
     MtpWeights mtp_w_;
     bool mtp_ = false;
-    int drafts_ = 0;
+    int drafts_ = 0, drafted_rows_ = 1;
     std::vector<void*> dev_;
     uint16_t* embd_host_ = nullptr;
     uint16_t* embd_dev_ = nullptr;
     Mx8 head_;
     Mx8 dhead_;
     int32_t* dmap_ = nullptr;
+    void sparse_downs();
+    void* head_bound_scr_ = nullptr;
+    uint8_t* head_bound_ = nullptr;   // the head's 4-bit copy (head_bound.hpp), or null
+    std::vector<const uint8_t*> expert_cols_;   // each layer's experts' down rows by columns (empty: none)
+    uint64_t need_ = 0;                // what the context needs beside the weights
     uint8_t* head_screen_ = nullptr;   // the draft head's 2-bit copy (mx_screen)
     spec::DraftCtx dctx_;              // the subset head's spare rows: after its dbase_ own
     int64_t dbase_ = 0;

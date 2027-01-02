@@ -6,7 +6,10 @@
 // blocks' through each other's shared memory): a row's bits do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
 
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
+#include "../../../prefill/mxfp8_put.cuh"
 #include "q8_1_put.cuh"
 
 #include <hip/hip_cooperative_groups.h>
@@ -233,6 +236,85 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
     }
 }
 
+struct PromptStepArgs {
+    float* streams;
+    const float *update, *update2, *write, *retain;
+    float max_forget, eps;
+    int width, rows, reads;
+    PromptRead read[2];
+};
+
+// A row a block, a thread four neighbouring values: a warp holds a group of the MXFP8 planes.
+__global__ void step_prompt_kernel(const PromptStepArgs a) {
+    __shared__ float2 part[32];
+    const int r = blockIdx.x, W = a.width, tid = threadIdx.x, lane = tid & 31, g = tid >> 5;
+    const size_t at = (size_t) r * W + 4 * tid;
+    float4 v[kStreams], u = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) v[s] = *reinterpret_cast<const float4*>(a.streams + ((size_t) r * kStreams + s) * W + 4 * tid);
+    if (a.write) {
+        u = *reinterpret_cast<const float4*>(a.update + at);
+        if (a.update2) {
+            const float4 b = *reinterpret_cast<const float4*>(a.update2 + at);
+            u.x += b.x, u.y += b.y, u.z += b.z, u.w += b.w;
+        }
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            const float wr = 2.0f * sigmoidf(a.write[s]), ret = 1.0f - a.max_forget * sigmoidf(-a.retain[s]);
+            v[s] = make_float4(v[s].x * ret + u.x * wr, v[s].y * ret + u.y * wr, v[s].z * ret + u.z * wr, v[s].w * ret + u.w * wr);
+            *reinterpret_cast<float4*>(a.streams + ((size_t) r * kStreams + s) * W + 4 * tid) = v[s];
+        }
+    }
+    if (a.reads == 0) return;
+    float4 o[2];
+    float ss[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        float4 t = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (j < a.reads)
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) {
+                const float f = sigmoidf(a.read[j].logit[s]);
+                t.x += f * v[s].x, t.y += f * v[s].y, t.z += f * v[s].z, t.w += f * v[s].w;
+            }
+        o[j] = t;
+        ss[j] = t.x * t.x + t.y * t.y + (t.z * t.z + t.w * t.w);
+#pragma unroll
+        for (int d = 16; d; d >>= 1) ss[j] += __shfl_xor_sync(kShflFullMask, ss[j], d);
+    }
+    if (lane == 0) part[g] = make_float2(ss[0], ss[1]);
+    __syncthreads();
+    const float2 mine = lane < (int) (blockDim.x >> 5) ? part[lane] : make_float2(0.f, 0.f);
+    ss[0] = mine.x, ss[1] = mine.y;
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (j >= a.reads) break;
+#pragma unroll
+        for (int d = 16; d; d >>= 1) ss[j] += __shfl_xor_sync(kShflFullMask, ss[j], d);
+        const PromptRead& rd = a.read[j];
+        const float inv = 1.0f / sqrtf(ss[j] / (float) W + a.eps);
+        const float4 nm = *reinterpret_cast<const float4*>(rd.norm + 4 * tid);
+        const float y[4] = {o[j].x * inv * nm.x, o[j].y * inv * nm.y, o[j].z * inv * nm.z, o[j].w * inv * nm.w};
+        if (rd.out) *reinterpret_cast<float4*>(rd.out + at) = make_float4(y[0], y[1], y[2], y[3]);
+        if (rd.planes) {
+            uint8_t* codes = static_cast<uint8_t*>(rd.planes);
+            prefill::mxfp8::store_mxfp8_4(make_float4(y[0], y[1], y[2], y[3]), r, W, g, lane, codes,
+                                          codes + (((size_t) a.rows * W + 15) & ~(size_t) 15));
+        }
+        if (rd.bf16) {
+            uint32_t hi[2] = {0u, 0u}, lo[2] = {0u, 0u};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t h = bk::bf16_from_f32(y[i]);
+                hi[i >> 1] |= h << (16 * (i & 1));
+                lo[i >> 1] |= (uint32_t) bk::bf16_from_f32(y[i] - __uint_as_float(h << 16)) << (16 * (i & 1));
+            }
+            *reinterpret_cast<uint2*>(rd.bf16 + at) = make_uint2(hi[0], hi[1]);
+            if (rd.bf16_lo) *reinterpret_cast<uint2*>(rd.bf16_lo + at) = make_uint2(lo[0], lo[1]);
+        }
+    }
+}
+
 // y = relu(cap tanh(x / cap))^2 and its q8_1 codes: a warp a block of 32 values
 __global__ void relu2_q8_1_kernel(const float* __restrict__ x, float* __restrict__ y, Q81* __restrict__ yq, int64_t n,
                                   float cap) {
@@ -253,6 +335,18 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* 
                    static_cast<Q81*>(yq), n, cap);
     if (const hipError_t e = hipGetLastError(); e != hipSuccess)
         throw std::runtime_error(std::string("mistral5 relu2_q8_1: ") + hipGetErrorString(e));
+}
+
+void stream_step_prompt(float* streams, const float* update, const float* update2, const float* write, const float* retain,
+                        float max_forget, const PromptRead* reads, int n_reads, float eps, int rows, int width, void* stream) {
+    if (rows <= 0) return;
+    if (width % 128 != 0 || width > 4096 || n_reads < 0 || n_reads > 2 || (write && !update))
+        throw std::runtime_error("mistral5 stream_step_prompt: width, reads or update");
+    PromptStepArgs a{streams, update, update2, write, retain, max_forget, eps, width, rows, n_reads, {}};
+    for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
+    step_prompt_kernel<<<rows, width / 4, 0, (hipStream_t) stream>>>(a);
+    if (const hipError_t e = hipGetLastError(); e != hipSuccess)
+        throw std::runtime_error(std::string("mistral5 stream_step_prompt: ") + hipGetErrorString(e));
 }
 
 void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,

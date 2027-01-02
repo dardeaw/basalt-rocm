@@ -11,6 +11,7 @@
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/host_wait.hpp"
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
@@ -101,7 +102,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
         if (model::Result r = s->draft_ready(pos[i], k); !r.ok()) return r;
         if (k == 0) continue;
         m_.draft_ctx(nullptr, 0, anchors[i], stream_);
-        s->ds_.pending = k;
+        s->ds_.pending = k, s->ds_.most = 0;
         on.push_back(s), at.push_back(i);
         most = std::max(most, k);
     }
@@ -154,15 +155,15 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     return {};
 }
 
-// `n` drafts in a chain (launches only): step j at position io[j] embeds token io[kMaxDrafts + j] beside the state (the
+// Drafts [first, n) of a chain (launches only): step j at position io[j] embeds token io[kMaxDrafts + j] beside the state (the
 // model's at the anchor's row before for the first step, the block's own after), runs the block and draws its pick
 // greedily with its log probability.
-void Session::draft_chain(int n) {
+void Session::draft_chain(int first, int n) {
     const MtpWeights& mt = *m_.mtp();
     Work& w = ds_.w;
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
-    for (int j = 0; j < n; ++j) {
+    for (int j = first; j < n; ++j) {
         const int32_t* pos = ds_.io + j;
         const int32_t* tok = ds_.io + kMaxDrafts + j;
         embed_rows(m_.embedding(), tok, 1, E, w.xa, stream_);
@@ -206,12 +207,46 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
         return {};
     }
     std::string err;
-    if (!prompt_end(err)) return {model::Status::Error, "mistral5: " + err};
+    if (!prompt_end(err, false)) return {model::Status::Error, "mistral5: " + err};
     if (stale_ || !settle(pos, err) || mtp_next_ != pos - 1) n = 0;   // the next window reports what is wrong; no state for
     return {};                                                        // the row before the anchor
 }
 
+// The chain of drafts [first, n) launched and their picks and chances on the way to the host.
+model::Result Session::draft_launch(int first, int n) {
+    std::string err;
+    const int key = (first * (kMaxDrafts + 1) + n) * 2 + (m_.experts()->off_card() ? 1 : 0);
+    try {
+        const bk::PdlScope pdl(true, true);
+        auto it = ds_.graphs.find(key);
+        if (it != ds_.graphs.end()) {
+            if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+        } else if (!replays() || ds_.direct.insert(key).second) {
+            draft_chain(first, n);
+        } else {
+            core::CapturedGraph gr;
+            if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+            draft_chain(first, n);
+            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+            ds_.graphs.emplace(key, std::move(gr));
+        }
+    } catch (const std::exception& e) {
+        return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};
+    }
+    const size_t at = kMaxDrafts + 1 + first, lp = (size_t) first * bk::kLogprobStride;
+    ds_.io_h[kMaxDrafts + n] = kNotYet;
+    hipMemcpyAsync(ds_.lp_h + lp, ds_.lp + lp, (size_t) (n - first) * bk::kLogprobStride * 4, hipMemcpyDeviceToHost, stream_);
+    hipMemcpyAsync(ds_.io_h + at, ds_.io + at, (size_t) (n - first) * 4, hipMemcpyDeviceToHost, stream_);
+    ds_.pending = n;
+    return {};
+}
+
+// One draft fewer than asked for (the last window's length says how far the text goes along), all of them after a full window;
+// draft_end makes the next ones while those before are likely kept.
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
+    constexpr int kFirst = 3;   // launched together
+    const int first = std::clamp(n - 1, 1, kFirst);
+    n = (int) std::min<int64_t>(kMaxDrafts, m_.context() - pos);
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) return r;
     std::string err;
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
@@ -220,43 +255,33 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     hipMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, hipMemcpyHostToDevice, stream_);
     hipMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, hipMemcpyDeviceToDevice, stream_);
     if (!m_.experts()->begin_window(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-    try {
-        const bk::PdlScope pdl(true, true);
-        auto it = ds_.graphs.find(n);
-        if (it != ds_.graphs.end()) {
-            if (!it->second.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-        } else if (ds_.direct.insert(n).second) {
-            draft_chain(n);
-        } else {
-            core::CapturedGraph gr;
-            if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            draft_chain(n);
-            if (!gr.end(stream_, err) || !gr.launch(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-            ds_.graphs.emplace(n, std::move(gr));
-        }
-    } catch (const std::exception& e) {
-        return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};
-    }
-    hipMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) n * 4, hipMemcpyDeviceToHost, stream_);
-    hipMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, hipMemcpyDeviceToHost, stream_);
-    ds_.pending = n;
-    return {};
+    ds_.most = n;
+    return draft_launch(0, std::min(first, n));
 }
 
 model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
+    constexpr float kGoOn = 0.5f, kSure = 0.9f;   // the chance that every draft so far is kept: to draft on, by more than one
+    constexpr float kWorth = 0.2f;                // and for a draft to be worth its row of the window
     n = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     if (ds_.pending == 0) return {};
-    if (hipStreamSynchronize(stream_) != hipSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
     std::string err;
-    if (m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
-    n = std::min(ds_.pending, max_n);
-    for (int i = 0; i < n; ++i) {
-        ids[i] = ds_.io_h[kMaxDrafts + 1 + i];
-        const float v = ds_.lp_h[(size_t) i * bk::kLogprobStride];
-        conf[i] = m_.draft_map() ? v : std::exp(v);   // a subset's probability, else a log probability
+    float joint = 1.0f;
+    for (;;) {
+        if (host_wait(stream_, ds_.io_h + kMaxDrafts + ds_.pending) != hipSuccess) return {model::Status::Error, "mistral5: the drafter failed"};
+        if (m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+        for (; n < std::min(ds_.pending, max_n); ++n) {
+            ids[n] = ds_.io_h[kMaxDrafts + 1 + n];
+            const float v = ds_.lp_h[(size_t) n * bk::kLogprobStride];
+            conf[n] = m_.draft_map() ? v : std::exp(v);   // a subset's probability, else a log probability
+            joint *= conf[n];
+        }
+        const int most = std::min(ds_.most, max_n);
+        if (n >= most || !(joint >= kGoOn)) break;
+        if (model::Result r = draft_launch(n, std::min(most, n + (joint >= kSure ? 2 : 1))); !r.ok()) return r;
     }
-    ds_.pending = 0;
+    for (joint = 1.0f, max_n = n, n = 0; n < max_n && (joint *= conf[n]) >= kWorth;) ++n;
+    ds_.pending = ds_.most = 0;
     return {};
 }
 

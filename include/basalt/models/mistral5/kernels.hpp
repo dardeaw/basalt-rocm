@@ -42,6 +42,19 @@ struct StreamRead {
     float* out = nullptr;
     void* out_q = nullptr;
 };
+/// A prompt chunk's read, in the formats its products take (each may be null): FP32 rows, MXFP8 planes
+/// (prefill::mxfp8::act_bytes(rows, width)), BF16 rows, and with bf16_lo what bf16 leaves of the value, rounded to BF16.
+struct PromptRead {
+    const float* logit = nullptr;
+    const float* norm = nullptr;
+    float* out = nullptr;
+    void* planes = nullptr;
+    uint16_t* bf16 = nullptr;
+    uint16_t* bf16_lo = nullptr;
+};
+/// stream_step for a prompt chunk: the same write and reads, one pass over memory. Width a multiple of 128, 4,096 at most.
+void stream_step_prompt(float* streams, const float* update, const float* update2, const float* write, const float* retain,
+                        float max_forget, const PromptRead* reads, int n_reads, float eps, int rows, int width, void* stream);
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
 /// of the streams as written. Rows of up to 4,096 values, a multiple of 32.
@@ -172,6 +185,10 @@ struct GdpSeg {
 struct GdpOff {
     int64_t conv_state = 0, rec = 0, ab = 0, state = 0;
 };
+/// gdp_conv_prep for a prompt chunk whose projection ran with its convolution fused (prefill::mxfp8::ConvOut): `out` lacks only the
+/// first conv - 1 rows of every `tile`; those, from the raw rows kept in proj, and the decays and betas in `ab`.
+void gdp_conv_prep_edges(const float* proj, int64_t ld, const float* w, const float* state, int rows, int tile, const GdpShape& s,
+                         float* out, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, void* stream);
 /// gdp_conv_prep of a batch window's `rows` rows (proj and ab_in the window's rows), each segment's on its session's
 /// history into its records (the prepared decays and betas into rec_ab): each row the bits of its own window's.
 void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows, const GdpShape& s, const float* ab_in,
@@ -211,6 +228,12 @@ constexpr int64_t idx_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t
 
 /// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
+
+// idx_scores and idx_topk in one for a prompt chunk's rows, the same picks without storing every score: a sample of a row's keys gives it
+// a bar, the keys over it are listed, and the top_k come from the list. scratch: rows * idx_short_list_bytes(max_keys); 0: not served.
+size_t idx_short_list_bytes(int64_t max_keys);
+void idx_short_list(const float* qf, const float* qw, const int32_t* pos, int rows, int top_k, const SdsaCache& c, int64_t max_keys, void* scratch,
+                    int32_t* sel, void* stream);
 
 /// The indexer's inputs of the rows: k = layernorm(kw[r][0..128)) (weights, biases, eps) to the positions' indexer rows;
 /// q (rows of `heads` x kIdxDim, from the q product) rounded per (row, head) to E4M3 with a power-of-two scale into qf

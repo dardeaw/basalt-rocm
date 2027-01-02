@@ -2,6 +2,7 @@
 // src/models/mistral5/prompt.cpp - the prompt path's buffers, its borrowing from the tier, its products and the staging
 // of the experts off the card (prompt.hpp).
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/host_wait.hpp"
 
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -108,7 +109,7 @@ bool PromptPath::init(std::string& err) {
             err = "cannot create the prompt's events";
             return false;
         }
-    if (hipHostAlloc((void**) &io_h_, (size_t) 2 * kMaxChunk * 4, hipHostMallocDefault) != hipSuccess) {
+    if (hipHostAlloc((void**) &io_h_, ((size_t) 2 * kMaxChunk + 1) * 4, hipHostMallocDefault) != hipSuccess) {
         io_h_ = nullptr;
         err = "cannot pin the prompt's staging";
         return false;
@@ -161,6 +162,7 @@ hipError_t PromptPath::alloc_all() {
     eb_.tok = (int32_t*) a((size_t) PH * 4), eb_.dst = (int32_t*) a((size_t) PH * 4), eb_.exp = (int32_t*) a((size_t) PH * 4);
     eb_.xq_h = a(mx::act_bytes(PH, F));
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
+    eb_.blk_at = a((size_t) mx::max_blocks(PH, g.n_expert) * 16);
     xq_lat_ = a(mx::act_bytes(R, LT));
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
@@ -201,13 +203,27 @@ void PromptPath::free_all() {
     released.wait(bytes);   // the expert copies take this room back next
 }
 
+// Whether the card holds every expert and the widest buffers twice over: then they stay after a read (see spare_), since taking them
+// from the driver costs a short read a quarter of its time.
+bool PromptPath::roomy() const {
+    const core::ExpertTier* tier = m_.tier();
+    const int NE = m_.geo().n_expert, NL = m_.geo().n_moe;
+    for (int l = 0; l < NL; ++l)
+        for (int e = 0; e < NE; ++e)
+            if (!tier->locate(l, e).dev) return false;
+    size_t free_b = 0, total_b = 0;
+    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) return false;
+    return free_b > tier->free_floor() + 2 * (work_bytes(kMaxChunk, kMaxSpan / kMaxChunk) + kMargin);
+}
+
 bool PromptPath::begin(hipStream_t st, int rows, bool& windows, std::string& err) {
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
-    const int span = std::min(std::max(rows, 1), kMaxSpan);
+    int span = std::min(std::max(rows, 1), kMaxSpan);
+    if (!began_ && roomy()) span = kMaxSpan;   // buffers that stay serve every later read: the widest from the start
     const int want = std::min(fit_, (span + kMinChunk - 1) / kMinChunk * kMinChunk);
     const auto parts = [&](int r) { return (size_t) std::min(kMaxParts, (span + r - 1) / r); };
-    if (began_ && rows_ >= want && parts_.size() >= parts(rows_)) return true;
+    if (began_ && rows_ >= want && parts_.size() >= parts(rows_)) return !spare_ || m_.experts()->prompt_begin(st, err);
     if (began_ && !end(st, err)) return false;
     rows_ = want;
     const Geometry& g = m_.geo();
@@ -248,7 +264,10 @@ bool PromptPath::begin(hipStream_t st, int rows, bool& windows, std::string& err
             return false;
         }
         const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
-        if (avail >= need) break;
+        if (avail >= need) {
+            spare_ = round == 0 && most == 0 && rows_ == want && avail - need >= need;
+            break;
+        }
         // lending takes the deepest slots first, so the staging grows only once the layers with the fewest copies give
         // some up: each round asks for what the experts off the card need by then
         const uint64_t short_b = need - avail;
@@ -318,12 +337,19 @@ bool PromptPath::begin(hipStream_t st, int rows, bool& windows, std::string& err
         err = "cannot write the prompt's expert tables";
         return false;
     }
+    homes_ = std::move(up);
     began_ = true;
     return true;
 }
 
-bool PromptPath::end(hipStream_t st, std::string& err) {
+bool PromptPath::end(hipStream_t st, std::string& err, bool release) {
     if (!began_) return true;
+    if (spare_ && !release) {   // the experts have not moved: nothing was lent, and a tier that holds them all keeps them
+        const int NE = m_.geo().n_expert;
+        bool same = true;
+        for (size_t i = 0; i < homes_.size() && same; ++i) same = m_.tier()->locate((int) i / NE, (int) i % NE).dev == homes_[i];
+        if (same) return hipStreamSynchronize(st) == hipSuccess;
+    }
     began_ = false;
     hipStreamSynchronize(st);
     hipStreamSynchronize(copy_);
@@ -343,6 +369,7 @@ bool PromptPath::restore_tier(hipStream_t st, std::string& err) {
 }
 
 void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, hipStream_t st) {
+    await_word(io_h_ + 2 * kMaxChunk, 200);
     hipEventSynchronize(staged_);
     for (int i = 0; i < rows; ++i) {
         io_h_[i] = tokens ? tokens[i] : 0;
@@ -351,6 +378,8 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, hipStream_
     Work& w = *w_;
     hipMemcpyAsync(w.io, io_h_, (size_t) rows * 4, hipMemcpyHostToDevice, st);
     hipMemcpyAsync(w.io + w.R, io_h_ + kMaxChunk, (size_t) rows * 4, hipMemcpyHostToDevice, st);
+    io_h_[2 * kMaxChunk] = kNotYet;
+    hipMemcpyAsync(io_h_ + 2 * kMaxChunk, w.io + w.R, 4, hipMemcpyDeviceToHost, st);   // a position: what await_word sees
     hipEventRecord(staged_, st);
 }
 
@@ -415,18 +444,41 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     return p;
 }
 
-void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, hipStream_t st) {
+void PromptPath::step(const StepWrite& wr, const StepIn* in, int n, int rows, hipStream_t st) {
+    const int E = m_.geo().n_embd;
+    PromptRead rd[2];
+    xq_of_ = xb_of_ = split_of_ = nullptr;
+    for (int j = 0; j < n; ++j) {
+        rd[j].logit = in[j].logit, rd[j].norm = in[j].norm;
+        if (in[j].split) {   // both halves in the FP32 rows' room
+            rd[j].bf16 = reinterpret_cast<uint16_t*>(in[j].x), rd[j].bf16_lo = rd[j].bf16 + (size_t) rows * E;
+            split_of_ = in[j].x;
+            continue;
+        }
+        if (in[j].f32) rd[j].out = in[j].x;
+        rd[j].planes = xq_, xq_of_ = in[j].x;
+        if (in[j].bf16) rd[j].bf16 = xb_, xb_of_ = in[j].x;
+    }
+    stream_step_prompt(w_->streams, wr.u, wr.u2, wr.write, wr.retain, m_.geo().max_forget, rd, n, m_.geo().rms_eps, rows, E, st);
+}
+
+void PromptPath::planes(const float* x, int rows, int64_t K, hipStream_t st) {
+    if (xq_of_ != x) mx::quantize_tokens(x, rows, K, K, xq_, st);
+    xq_of_ = nullptr;
+}
+
+void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, hipStream_t st, const mx::ConvOut* conv) {
     plan_rows(rows, st);
-    mx::quantize_tokens(x, rows, m.K, m.K, xq_, st);
+    planes(x, rows, m.K, st);
     mx::Product p = one(m, xq_, rows);
     p.dst = y;
     p.ld_dst = m.rows;
-    mx::run(p, st);
+    mx::run(p, st, conv);
 }
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, hipStream_t st) {
     plan_rows(rows, st);
-    mx::quantize_tokens(x, rows, up.K, up.K, xq_, st);
+    planes(x, rows, up.K, st);
     mx::Product u = one(up, xq_, rows);
     u.relu2_act = eb_.xq_h;   // H [rows][up.rows] in MXFP8 planes straight from the product
     u.relu2_rows = rows;
@@ -441,22 +493,23 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, f
 void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,
                       hipStream_t st) {
     if (K > m_.geo().n_embd) throw std::runtime_error("mistral5 prompt bf16: K past the model width");
-    bk::f32_to_bf16_bulk(x, xb_, (int64_t) rows * K, st);
-    gemm_xb(w, n_out, K, rows, y, ld_y, false, st);
+    if (xb_of_ != x) bk::f32_to_bf16_bulk(x, xb_, (int64_t) rows * K, st);
+    xb_of_ = nullptr;
+    gemm_xb(w, n_out, K, xb_, rows, y, ld_y, false, st);
 }
 
-// y [rows][ld_y] (+)= xb_ [rows][K] . w^T on the BF16 tensor cores, FP32 accumulation.
-void PromptPath::gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
+// y [rows][ld_y] (+)= xb [rows][K] . w^T on the BF16 tensor cores, FP32 accumulation.
+void PromptPath::gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* xb, int rows, float* y, int64_t ld_y, bool accumulate,
                          hipStream_t st) {
 #if defined(BASALT_ROCM)
-    if (bf16_gemm(w, (int) n_out, (int) K, xb_, rows, y, ld_y, accumulate, st)) return;
+    if (bf16_gemm(w, (int) n_out, (int) K, xb, rows, y, ld_y, accumulate, st)) return;
 #endif
     const hipblasHandle_t h = (hipblasHandle_t) blas_;
     hipblasSetStream(h, st);
     hipblasSetWorkspace(h, blas_ws_, kBlasWorkspace);
     const float one = 1.0f, beta = accumulate ? 1.0f : 0.0f;
     const hipblasStatus_t e = hipblasGemmEx(h, HIPBLAS_OP_T, HIPBLAS_OP_N, (int) n_out, rows, (int) K, &one, w, HIP_R_16BF, (int) K,
-                                          xb_, HIP_R_16BF, (int) K, &beta, y, HIP_R_32F, (int) ld_y, HIPBLAS_COMPUTE_32F,
+                                          xb, HIP_R_16BF, (int) K, &beta, y, HIP_R_32F, (int) ld_y, HIPBLAS_COMPUTE_32F,
                                           HIPBLAS_GEMM_DEFAULT);
     if (e != HIPBLAS_STATUS_SUCCESS) throw std::runtime_error("mistral5 prompt bf16: cuBLAS status " + std::to_string((int) e));
 }
@@ -465,18 +518,21 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
                        const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, hipStream_t st) {
     const Geometry& g = m_.geo();
     const int64_t E = g.n_embd, n = (int64_t) rows * E;
-    bk::f32_to_bf16_bulk(x, xb_, n, st);
-    gemm_xb(lat_down, g.n_latent, E, rows, lat, g.n_latent, false, st);
-    gemm_xb(router, g.n_expert, E, rows, rlog, g.n_expert, false, st);
-    bf16_lo(x, xb_, n, st);
-    gemm_xb(router, g.n_expert, E, rows, rlog, g.n_expert, true, st);
+    const bool split = split_of_ == x;   // step() wrote both halves; xb_ may hold the mixer's rows
+    split_of_ = nullptr;
+    const uint16_t* hi = split ? reinterpret_cast<const uint16_t*>(x) : xb_;
+    if (!split) bk::f32_to_bf16_bulk(x, xb_, n, st);
+    gemm_xb(lat_down, g.n_latent, E, hi, rows, lat, g.n_latent, false, st);
+    gemm_xb(router, g.n_expert, E, hi, rows, rlog, g.n_expert, false, st);
+    if (!split) bf16_lo(x, xb_, n, st);
+    gemm_xb(router, g.n_expert, E, split ? hi + n : xb_, rows, rlog, g.n_expert, true, st);
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
 }
 
 uint64_t ExpertBufs::bytes(const Geometry& g, int64_t max_pairs, int64_t choices) {
     const int64_t P = max_pairs;
     return bk::moe_sort_scratch((int) std::max(P, choices), g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 +
-           mx::act_bytes(P, g.n_ff_exp) + 6 * 256;   // and the allocations' alignment
+           mx::act_bytes(P, g.n_ff_exp) + 16 * (uint64_t) mx::max_blocks(P, g.n_expert) + 7 * 256;   // and the allocations' alignment
 }
 
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
@@ -484,7 +540,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
                      int64_t max_pairs, float* out, hipStream_t st) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, b.exp, st);
-    mx::plan_blocks(b.bounds, NE, b.blk, st);
+    mx::plan_blocks(b.bounds, NE, b.blk, st, b.blk_at, mx::max_blocks(max_pairs, NE));
     mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
     up.blobs = up_blobs;
     up.w_rows = F;
@@ -494,6 +550,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     up.act_rows = lat_rows;
     up.bounds = b.bounds;
     up.blk_off = b.blk;
+    up.blk_at = b.blk_at;
     up.blocks = mx::max_blocks(max_pairs, NE);
     up.ids = b.tok;
     up.w_mxfp4 = true;

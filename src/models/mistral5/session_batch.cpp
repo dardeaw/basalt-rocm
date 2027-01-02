@@ -24,7 +24,7 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
     }
     bool refused = false;
     if (!ensure(r.pos + r.n_tokens, refused, err)) return false;   // a refusal leaves the state as it was
-    if (!prompt_end(err)) return false;
+    if (!prompt_end(err, false)) return false;
     stale_ = true;   // until the window is in (batch_end)
     if (!settle(r.pos, err)) return false;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
@@ -120,6 +120,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     lookups_ += (int64_t) sg.rows * g_.n_used * g_.n_moe;
     const int h = v.head[i];
     head_rows_ = h;
+    head_full_ = true;
     if (h == 0) return;
     const size_t V = (size_t) g_.n_vocab;
     hipMemcpyAsync(logits_, m_.batch().logits + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4,

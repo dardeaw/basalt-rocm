@@ -39,7 +39,7 @@ struct TierExperts::Impl {
     core::ExpertTier* tier = nullptr;
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
     int rows_cap = 0, pairs = 0;         // a window's rows and (row, slot) pairs at most: the model's batch rows
-    bool off = false;
+    bool off = true;   // some expert is off the card (place): the windows hold the hand-off
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
@@ -215,7 +215,7 @@ struct TierExperts::Impl {
 
     // The tier's placement into the tables; false when an expert has no place at all.
     bool place(hipStream_t stream, std::string& err) {
-        bool changed = !tables;
+        bool changed = !tables, whole = true;
         for (int l = 0; l < n_layers; ++l) {
             const size_t base = (size_t) l * n_expert;
             for (int e = 0; e < n_expert; ++e) {
@@ -230,6 +230,7 @@ struct TierExperts::Impl {
                 changed = changed || h_tab[base + e] != t;
                 h_tab[base + e] = t;
                 on_card[base + e] = t != 0;
+                whole = whole && t != 0;
                 on_peer[base + e] = !s.dev && s.peer;
                 const unsigned long long r = on_peer[base + e] ? 0 : 1;
                 changed = changed || h_tab[tab_n() + base + e] != r;
@@ -238,6 +239,7 @@ struct TierExperts::Impl {
             }
         }
         tables = true;
+        off = !whole;
         if (!changed) return true;
         if (const hipError_t ce = hipMemcpyAsync(d_tab, h_tab, 2 * tab_n() * sizeof(unsigned long long),
                                                    hipMemcpyHostToDevice, stream);
@@ -356,14 +358,12 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         if (err.empty()) err = "mistral5: cannot write the expert tables";
         return nullptr;
     }
-    // the hand-off stays up even with every expert on the card: SLEEP gives the card's copies back
-    p.off = true;
     p.learn_layers = g.n_moe;
-    if (p.off) {
-        p.server = std::thread([&p] { p.serve(); });
+    // the doorbell's thread stays up with every expert on the card too: SLEEP gives the card's copies back
+    p.server = std::thread([&p] { p.serve(); });
+    if (p.off)
         basalt::log::info("basalt mistral5", "experts: the card's from its tables, the others through the doorbell (%d pool workers%s)",
                           tier.pool()->workers(), tier.peer() ? ", beside the second card's" : "");
-    }
     return out;
 }
 
@@ -372,10 +372,9 @@ const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + 
 
 bool TierExperts::begin_window(hipStream_t stream, std::string& err) {
     Impl& p = *impl_;
-    if (!p.off) return true;
-    if (failed(err)) return false;
-    p.wake();
-    return p.ready(stream, err);
+    if (failed(err) || !p.ready(stream, err)) return false;
+    if (p.off) p.wake();
+    return true;
 }
 
 void TierExperts::ring(int l, int rows, const float* x, const int32_t* ids, hipStream_t stream) {
@@ -454,7 +453,6 @@ void TierExperts::settle_rows(int row0, int kept) {
 
 bool TierExperts::prompt_begin(hipStream_t stream, std::string& err) {
     Impl& p = *impl_;
-    if (!p.off) return true;
     if (failed(err)) return false;
     return p.ready(stream, err) && p.learn(err);
 }

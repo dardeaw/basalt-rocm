@@ -1,6 +1,7 @@
 #include "hip/hip_runtime.h"
 // src/models/mistral5/session_prompt.cpp - a Mistral 5 session's prompt: its chunks, a picture's encoding and its rows.
 #include "models/mistral5/session_internal.hpp"
+#include "models/mistral5/host_wait.hpp"
 
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -77,7 +78,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 }
 
 // The prompt path's room back to the tier, before windows decode.
-bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
+bool Session::prompt_end(std::string& err, bool release) { return prompt_->end(stream_, err, release); }
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
@@ -109,12 +110,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         t0 += n;
         done = t0;
         if (r.progress && (n > kRows || t0 % (64 * kRows) == 0 || t0 == r.n_tokens)) {
-            hipStreamSynchronize(stream_);
+            host_wait(stream_, pick_h_ + 31, w_.io);
             r.progress(t0);
         }
     }
     head_rows_ = 0;
-    if (hipStreamSynchronize(stream_) != hipSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
+    if (host_wait(stream_, pick_h_ + 31, w_.io) != hipSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
     if (done == r.n_tokens) stale_ = false;
     return {};
 }

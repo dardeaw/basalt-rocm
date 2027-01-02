@@ -10,6 +10,7 @@
 #include <cuda_pipeline.h>
 #endif
 #include "q8_1_put.cuh"
+#include "wmma.cuh"
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_runtime.h>
@@ -359,6 +360,60 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows_kernel(const float* 
     }
 }
 
+// What a product with its convolution fused leaves of gdp_conv_prep: each tile's first taps - 1 rows, from the raw rows it kept.
+template <int TAPS>
+__global__ void __launch_bounds__(kGdpK) gdp_conv_prep_edges_kernel(const float* __restrict__ proj, int64_t ld, const float* __restrict__ w,
+                                                                   const float* __restrict__ state, int cols, float* __restrict__ out,
+                                                                   int heads, int n, int rows, int tile) {
+    bk::pdl_wait();
+    __shared__ float v[kGdpK];
+    __shared__ float inv_s;
+    const int t = threadIdx.x, vec = blockIdx.x;
+    const int r0 = blockIdx.y * tile, r1 = min(r0 + TAPS - 1, rows);
+    const int c = vec * kGdpK + t;
+    float wt[TAPS], xs[TAPS];
+#pragma unroll
+    for (int j = 0; j < TAPS; ++j) wt[j] = w[(size_t) c * TAPS + j];
+#pragma unroll
+    for (int j = 0; j < TAPS - 1; ++j) {
+        const int tt = r0 - (TAPS - 1) + j;
+        xs[j] = tt >= 0 ? proj[(size_t) tt * ld + c] : state[(size_t) (TAPS - 1 + tt) * cols + c];
+    }
+    const bool norm = vec < heads * (1 + n);   // q of each head, then k of each (head, step): L2-normed
+    for (int r = r0; r < r1; ++r) {
+        xs[TAPS - 1] = proj[(size_t) r * ld + c];
+        float acc = 0.f;
+#pragma unroll
+        for (int j = 0; j < TAPS; ++j) acc += wt[j] * xs[j];
+#pragma unroll
+        for (int j = 0; j < TAPS - 1; ++j) xs[j] = xs[j + 1];
+        float y = acc / (1.0f + expf(-acc));
+        if (norm) {
+            v[t] = y;
+            __syncthreads();
+            if (t < 32) {
+                float ss = 0.f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) ss += v[t + 32 * i] * v[t + 32 * i];
+                ss = warp_sum(ss);
+                if (t == 0) inv_s = 1.0f / sqrtf(ss + 1e-6f);
+            }
+            __syncthreads();
+            y = y * inv_s;
+        }
+        out[(size_t) r * cols + c] = y;
+    }
+}
+
+// .. and the decays and the betas of every row.
+__global__ void __launch_bounds__(256) gdp_decays_kernel(float* __restrict__ ab, int64_t ld_ab, const float* __restrict__ a_log,
+                                                         const float* __restrict__ dt_bias, int heads, int n, int rows) {
+    const int w = heads * (1 + n), at = blockIdx.x * 256 + threadIdx.x, r = at / w, i = at % w;
+    if (r >= rows) return;
+    float& x = ab[(size_t) r * ld_ab + i];
+    x = i < heads ? expf(-expf(a_log[i]) * softplusf(x + dt_bias[i])) : 1.0f / (1.0f + expf(-x));
+}
+
 // A batch window's rows, each segment's on its own session's state and records (layer offsets `off`): a block resolves
 // its row's segment, then runs the row as its own window's.
 __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_segs_kernel(const float* __restrict__ proj, int64_t ld,
@@ -691,14 +746,14 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
 }
 
 #if defined(BASALT_ROCM)
-// ROCm (RDNA4, RDNA3): the same recurrence, a lane a value row: a lane holds its state row whole (kGdpK registers), so no dot is
+// ROCm (RDNA3, RDNA4): the same recurrence, a lane a value row: a lane holds its state row whole (kGdpK registers), so no dot is
 // summed over lanes and nothing is staged. The head's q and k's lie 16 values across a lane row, and each multiply-add
 // broadcasts one of them itself (DPP row_share). Scalar loads would share them too, but the scalar registers hold so few
 // that a row's loads go one after another, each waited on.
 // a += x[lane L of the lane row] * s
 template <int L>
 __device__ __forceinline__ void fmac_share(float& a, float x, float s) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(BASALT_GFX12) || defined(BASALT_GFX11))
+#if defined(M5_WMMA)
     // as an instruction: from builtins the broadcasts come out as moves of their own, and spill
     asm("v_fmac_f32_dpp %0, %1, %2 row_share:%3 row_mask:0xf bank_mask:0xf" : "+v"(a) : "v"(x), "v"(s), "n"(L));
 #endif
@@ -838,72 +893,21 @@ __global__ void __launch_bounds__(kGdpV) gdp_scan_lanes_kernel(const float* __re
 // their coupling makes, 16 a tile, each tile solved in FP32 and taken off the ones below; S gains D^T K in one product. S stays FP32
 // between chunks. A block a head: wave w holds row tile w & 7 of X and of S (16 k's, q's or key columns) for 32 value rows.
 constexpr int kWyRows = 32, kWyK = 3 * kWyRows, kWyThreads = 512, kWyLd = kGdpK + 8;   // kWyLd: no two rows on one LDS bank
-// The matrix step is RDNA4's or RDNA3's WMMA (wy_mm below).
+// The WY kernel's matrix step takes the matrix units (wmma.cuh), which RDNA3 and RDNA4 have.
 inline bool gdp_wy_fits(int rows, const GdpShape& s) { return (::volta::is_gfx12() || ::volta::is_gfx11()) && s.n == 3 && kGdpK == 128 && kGdpV == 64 && rows >= kWyRows; }
 
 typedef _Float16 WyH8 __attribute__((ext_vector_type(8)));
 typedef float WyF8 __attribute__((ext_vector_type(8)));
 typedef float WyF8u __attribute__((ext_vector_type(8), aligned(16)));
-#if defined(BASALT_GFX11)
-// RDNA3's unit takes whole rows of 16 values: the right side's row l & 15 from lane l, the left side's row 8 (l >> 4) + e from lane
-// 2 e + (l >> 4) + 16 (l >> 4). Its sums land as RDNA4's do.
-typedef _Float16 WySide __attribute__((ext_vector_type(16)));
-#else
-typedef WyH8 WySide;
-#endif
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(BASALT_GFX12) || defined(BASALT_GFX11))
-#define BASALT_WY_UNITS 1
-#endif
-__device__ __forceinline__ WyF8 wy_mm(WySide a, WySide b, WyF8 c) {
-#if defined(BASALT_WY_UNITS) && defined(BASALT_GFX12)
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
-#elif defined(BASALT_WY_UNITS)
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+__device__ __forceinline__ WyF8 wy_mm(WyH8 a, WyH8 b, WyF8 c) {
+#if defined(M5_WMMA)
+    return wm_mul(wm_a(a), wm_b(b), c);
 #else
     return c;
 #endif
 }
-// A side's row in shared memory, 16 values at p: the lane's share of it.
-__device__ __forceinline__ WySide wy_row(const _Float16* p, int hh) {
-#if defined(BASALT_GFX11)
-    struct P { uint4 lo, up; } v = {*reinterpret_cast<const uint4*>(p), *reinterpret_cast<const uint4*>(p + 8)};
-    return __builtin_bit_cast(WySide, v);
-#else
-    return *reinterpret_cast<const WyH8*>(p + 8 * hh);
-#endif
-}
-// The row of a tile whose values a lane brings to the left side.
-__device__ __forceinline__ int wy_left_row(int ln, int hh) {
-#if defined(BASALT_GFX11)
-    return 8 * hh + (ln >> 1);
-#else
-    return ln;
-#endif
-}
-// The left side of a tile held in registers: lane (hh, ln) has row ln's values 8 hh .. + 7.
-__device__ __forceinline__ WySide wy_left(WyH8 x, int hh) {
-#if defined(BASALT_GFX11)
-    WySide r{};
-#if defined(BASALT_WY_UNITS)
-    typedef uint32_t W4 __attribute__((ext_vector_type(4)));
-    typedef uint32_t W8 __attribute__((ext_vector_type(8)));
-    const W4 w = __builtin_bit_cast(W4, x);
-    W8 o;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {   // rows 0 .. 7 to the even lanes, 8 .. 15 to the odd ones: both halves of the values
-        const uint32_t own = __builtin_amdgcn_permlane16(0u, w[i], 0xB3A29180u, 0xF7E6D5C4u, false, false);
-        const uint32_t far = __builtin_amdgcn_permlanex16(0u, w[i], 0xB3A29180u, 0xF7E6D5C4u, false, false);
-        o[i] = hh ? far : own, o[4 + i] = hh ? own : far;
-    }
-    r = __builtin_bit_cast(WySide, o);
-#endif
-    return r;
-#else
-    return x;
-#endif
-}
 __device__ __forceinline__ float wy_other_half(float x) {   // the lane 16 away
-#if defined(BASALT_WY_UNITS)
+#if defined(M5_WMMA)
     return __uint_as_float(__builtin_amdgcn_permlanex16(0u, __float_as_uint(x), 0x76543210u, 0xfedcba98u, false, false));
 #else
     return x;
@@ -911,10 +915,22 @@ __device__ __forceinline__ float wy_other_half(float x) {   // the lane 16 away
 }
 // x, as a value the compiler does not know: what is computed from it stays in the loop it is in, not in registers around it
 __device__ __forceinline__ int wy_opaque(int x) {
-#if defined(BASALT_WY_UNITS)
+#if defined(M5_WMMA)
     asm volatile("" : "+v"(x));
 #endif
     return x;
+}
+// x in its 4 registers now: left to itself the compiler keeps the 8 FP32 values it came from until x is read. RDNA3 needs them:
+// 24 heads on 20 WGPs are two rounds unless two blocks fit a WGP, at most 192 registers a wave.
+__device__ __forceinline__ WyH8 wy_packed(WyH8 x) {
+#if defined(M5_WMMA_RDNA3)
+    typedef int I4 __attribute__((ext_vector_type(4)));
+    I4 v = __builtin_bit_cast(I4, x);
+    asm volatile("" : "+v"(v));
+    return __builtin_bit_cast(WyH8, v);
+#else
+    return x;
+#endif
 }
 // Rows O .. O + 7 of a tile's unit triangular system, L's row a in lane a of the lane row: r becomes d.
 template <int O>
@@ -980,7 +996,7 @@ __global__ void __launch_bounds__(kWyThreads) gdp_scan_wy_kernel(const float* __
     };
     // the running product of x over the lanes
     const auto scan = [&](float x) {
-#if defined(BASALT_WY_UNITS)
+#if defined(M5_WMMA)
         const uint32_t one = __float_as_uint(1.f);
         x *= __uint_as_float(__builtin_amdgcn_update_dpp(one, __float_as_uint(x), 0x111, 0xf, 0xf, false));   // row_shr
         x *= __uint_as_float(__builtin_amdgcn_update_dpp(one, __float_as_uint(x), 0x112, 0xf, 0xf, false));
@@ -1027,9 +1043,9 @@ __global__ void __launch_bounds__(kWyThreads) gdp_scan_wy_kernel(const float* __
             WyF8 x[2] = {};
 #pragma unroll 1
             for (int kb = 0; kb < kGdpK; kb += 16) {
-                const WySide mine = wy_row(&kq[rt * 16 + wy_left_row(ln, hh)][kb], hh);
+                const WyH8 mine = *reinterpret_cast<const WyH8*>(&kq[rt * 16 + ln][kb + 8 * hh]);
 #pragma unroll
-                for (int k = 0; k < 2; ++k) x[k] = wy_mm(mine, wy_row(&sd[v0 + 16 * k][kb], hh), x[k]);
+                for (int k = 0; k < 2; ++k) x[k] = wy_mm(mine, *reinterpret_cast<const WyH8*>(&sd[v0 + 16 * k][kb + 8 * hh]), x[k]);
             }
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -1040,7 +1056,12 @@ __global__ void __launch_bounds__(kWyThreads) gdp_scan_wy_kernel(const float* __
                 nl[i] = 0.f;
             }
         }
-        __syncthreads();   // every wave has read S: the tiles solved below land on its place
+        // every wave has read S: the tiles solved below land on its place
+#if defined(M5_WMMA_RDNA3)
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");   // shared memory only: the next values stay on their way
+#else
+        __syncthreads();
+#endif
         // the coupling, this tile's rows of the Gram matrix by the decays between, laid out as the left side of the products below
         WyH8 g[6];
 #pragma unroll
@@ -1049,7 +1070,7 @@ __global__ void __launch_bounds__(kWyThreads) gdp_scan_wy_kernel(const float* __
             if (p <= rt)
 #pragma unroll 1
                 for (int kb = 0; kb < kGdpK; kb += 16)
-                    gr = wy_mm(wy_row(&kq[p * 16 + wy_left_row(ln, hh)][kb], hh), wy_row(&kq[rt * 16 + ln][kb], hh), gr);
+                    gr = wy_mm(*reinterpret_cast<const WyH8*>(&kq[p * 16 + ln][kb + 8 * hh]), *reinterpret_cast<const WyH8*>(&kq[rt * 16 + ln][kb + 8 * hh]), gr);
             const WyF8 dec = *reinterpret_cast<const WyF8u*>(&gsel[ta][p * 16 + 8 * hh]);
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -1057,6 +1078,11 @@ __global__ void __launch_bounds__(kWyThreads) gdp_scan_wy_kernel(const float* __
                 g[p][i] = (_Float16) w;
                 nl[i] = p == rt ? w : nl[i];
             }
+            g[p] = wy_packed(g[p]);
+#if defined(M5_WMMA_RDNA3)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) asm volatile("" : "+v"(nl[i]));
+#endif
         }
         if (c + 1 < chunks) load(c + 1);   // only now: the products above need the registers
 #pragma unroll 1
@@ -1087,13 +1113,12 @@ __global__ void __launch_bounds__(kWyThreads) gdp_scan_wy_kernel(const float* __
                 WyH8 l = g[0];
 #pragma unroll
                 for (int i = 1; i < 6; ++i) l = p == i ? g[i] : l;
-                const WySide left = wy_left(l, hh);
 #pragma unroll
                 for (int k = 0; k < 2; ++k) {
                     WyF8 y;
 #pragma unroll
                     for (int i = 0; i < 8; ++i) y[i] = r[k][i];
-                    y = wy_mm(left, wy_row(&sd[v0 + 16 * k][p * 16], hh), y);
+                    y = wy_mm(l, *reinterpret_cast<const WyH8*>(&sd[v0 + 16 * k][p * 16 + 8 * hh]), y);
 #pragma unroll
                     for (int i = 0; i < 8; ++i) r[k][i] = y[i];
                 }
@@ -1119,9 +1144,8 @@ __global__ void __launch_bounds__(kWyThreads) gdp_scan_wy_kernel(const float* __
             for (int i = 0; i < 8; ++i) {
                 kt[i] = (_Float16) ((float) kq[p * 16 + 8 * hh + i][rt * 16 + ln] * dec[i]);
             }
-            const WySide left = wy_left(kt, hh);
 #pragma unroll
-            for (int k = 0; k < 2; ++k) s[k] = wy_mm(left, wy_row(&sd[v0 + 16 * k][p * 16], hh), s[k]);
+            for (int k = 0; k < 2; ++k) s[k] = wy_mm(kt, *reinterpret_cast<const WyH8*>(&sd[v0 + 16 * k][p * 16 + 8 * hh]), s[k]);
         }
         __syncthreads();
     }
@@ -1168,19 +1192,17 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
 unsigned elems_grid(int64_t n) { return (unsigned) std::min<int64_t>((n + 255) / 256, 65535); }
 
 #if defined(BASALT_ROCM)
-// y = x . w^T on RDNA4's and RDNA3's BF16 matrix units, FP32 sums: a block 128 rows x 128 outputs, 64 K a stage through shared memory (8
+// y = x . w^T on the BF16 matrix units (wmma.cuh), FP32 sums: a block 128 rows x 128 outputs, 64 K a stage through shared memory (8
 // values of 16 neighbouring rows side by side, a lane its own row's: no two lanes of a read on one bank), the next
 // stage's reads in flight while a stage computes. Waves: 2 (64 rows) x 4 (32 outputs). Product z of a batch starts b.sw, b.sx and
 // b.sy values on.
 constexpr int kGemmBlock = 128, kGemmStage = 64, kGemmChunks = kGemmStage / 8;
 __global__ void __launch_bounds__(256) bf16_gemm_kernel(const uint16_t* __restrict__ w, const uint16_t* __restrict__ x, int n_out,
                                                         int K, int rows, float* __restrict__ y, int64_t ld_y, bool accumulate, Bf16Batch b) {
-#if defined(__HIP_DEVICE_COMPILE__) && (defined(BASALT_GFX12) || defined(BASALT_GFX11))
+#if defined(M5_WMMA)
     using F8 = float __attribute__((ext_vector_type(8)));
-#if defined(BASALT_GFX12)
     using B8 = __bf16 __attribute__((ext_vector_type(8)));
     typedef __bf16 B8L __attribute__((ext_vector_type(8), aligned(16)));
-#endif
     w += blockIdx.z * b.sw, x += blockIdx.z * b.sx, y += blockIdx.z * b.sy;
     constexpr int kReads = kGemmBlock * kGemmChunks / 256;
     __shared__ __align__(16) uint4 xs[kGemmChunks * kGemmBlock];
@@ -1219,33 +1241,15 @@ __global__ void __launch_bounds__(256) bf16_gemm_kernel(const uint16_t* __restri
 #pragma unroll
         for (int ks = 0; ks < kGemmStage / 16; ++ks) {
             asm volatile("" ::: "memory");   // every step's loads ahead of the first product do not fit the registers
-#if defined(BASALT_GFX11)
-            // RDNA3's unit takes whole rows of 16 K: the right side's row `id`, the left side's 8 hi + (id >> 1) (its sums then
-            // land as RDNA4's do)
-            using B16 = __bf16 __attribute__((ext_vector_type(16)));
-            const auto row16 = [&](const uint4* p, int base, int r) {
-                struct P { uint4 lo, up; } v = {p[2 * ks * kGemmBlock + base + ((r + 8 * ks) & 15)], p[(2 * ks + 1) * kGemmBlock + base + ((r + 8 * ks + 4) & 15)]};
-                return __builtin_bit_cast(B16, v);
-            };
-            const B16 b0 = row16(ws, wn, id), b1 = row16(ws, wn + 16, id);
-#pragma unroll
-            for (int m = 0; m < 4; ++m) {
-                if (m >= mts) break;
-                const B16 a = row16(xs, wm + 16 * m, 8 * hi + (id >> 1));
-                acc[m][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b0, acc[m][0]);
-                acc[m][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b1, acc[m][1]);
-            }
-#else
             const int c = 2 * ks + hi, t = c * kGemmBlock + ((id + 4 * c) & 15);
-            const B8 b0 = *reinterpret_cast<const B8L*>(&ws[wn + t]), b1 = *reinterpret_cast<const B8L*>(&ws[wn + 16 + t]);
+            const auto b0 = wm_b((B8) *reinterpret_cast<const B8L*>(&ws[wn + t])), b1 = wm_b((B8) *reinterpret_cast<const B8L*>(&ws[wn + 16 + t]));
 #pragma unroll
             for (int m = 0; m < 4; ++m) {
                 if (m >= mts) break;
-                const B8 a = *reinterpret_cast<const B8L*>(&xs[wm + 16 * m + t]);
-                acc[m][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b0, acc[m][0]);
-                acc[m][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b1, acc[m][1]);
+                const auto a = wm_a((B8) *reinterpret_cast<const B8L*>(&xs[wm + 16 * m + t]));
+                acc[m][0] = wm_mul(a, b0, acc[m][0]);
+                acc[m][1] = wm_mul(a, b1, acc[m][1]);
             }
-#endif
         }
         __syncthreads();
     }
@@ -1265,6 +1269,98 @@ __global__ void __launch_bounds__(256) bf16_gemm_kernel(const uint16_t* __restri
         }
 #endif
 }
+
+// bf16_gemm_kernel for RDNA3 (the plan of prefill/moe_mxfp8.cu's gemm_r3_kernel): 16 waves of 16 outputs by 128 rows. A wave reads its
+// own 16 weight rows straight from memory, 32 K ahead, and keeps them in registers for all 8 row tiles; only x goes through shared
+// memory, 64 K a stage in two buffers, one barrier a stage.
+// BT: a block's rows, 128, or 64 where the blocks would be too few to fill the card.
+template <int BT>
+__global__ void __launch_bounds__(512) bf16_gemm_r3_kernel(const uint16_t* __restrict__ w, const uint16_t* __restrict__ x, int n_out,
+                                                           int K, int rows, float* __restrict__ y, int64_t ld_y, bool accumulate) {
+#if defined(M5_WMMA_RDNA3)
+    using F8 = float __attribute__((ext_vector_type(8)));
+    using B16 = __bf16 __attribute__((ext_vector_type(16)));
+    typedef __bf16 B16L __attribute__((ext_vector_type(16), aligned(16)));
+    constexpr int kLd = kGemmStage + 8, kReads = BT * kGemmChunks / 512, kPanel = 8;   // kLd: neighbouring rows' banks apart
+    __shared__ __align__(16) uint16_t xs[2][BT * kLd];
+    const int tid = threadIdx.x, lane = tid & 31, ln = lane & 15, hi = lane >> 4, wave = tid >> 5;
+    // kPanel blocks of rows go through the same weights side by side, then through the next (moe_mxfp8.cu's GemmArgs::panel)
+    const int cols = gridDim.x, in0 = blockIdx.y * cols + blockIdx.x, p0 = in0 / (kPanel * cols) * kPanel, wide = min(kPanel, (int) gridDim.y - p0);
+    const int in = in0 - p0 * cols;
+    const int row0 = (p0 + in % wide) * BT, col = in / wide * 256 + wave * 16 + ln, nr = min(BT, rows - row0), nc = K / kGemmStage;
+    const auto fence = [] { asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory"); };   // shared memory only
+    const auto global16 = [](const uint16_t* p) { return *(const __attribute__((address_space(1))) uint4*) p; };
+    const uint16_t* wr = w + (size_t) min(col, n_out - 1) * K;
+    const uint16_t* px[kReads];
+    int at[kReads];
+#pragma unroll
+    for (int j = 0; j < kReads; ++j) {
+        const int i = tid + 512 * j, r = i / kGemmChunks, c = i % kGemmChunks;
+        px[j] = x + (size_t) (row0 + min(r, nr - 1)) * K + 8 * c, at[j] = r * kLd + 8 * c;
+    }
+    struct W2 { struct P { uint4 a, b; } q[2]; };
+    uint4 xv[kReads];
+    const auto load_x = [&](int c) {
+        c = min(c, nc - 1);
+#pragma unroll
+        for (int j = 0; j < kReads; ++j) xv[j] = global16(px[j] + c * kGemmStage);
+    };
+    const auto put_x = [&](int buf) {
+#pragma unroll
+        for (int j = 0; j < kReads; ++j) *reinterpret_cast<uint4*>(&xs[buf][at[j]]) = xv[j];
+    };
+    const auto load_w = [&](int b, W2& o) {
+        const uint16_t* p = wr + min(b, 2 * nc - 1) * 32;
+        o.q[0].a = global16(p), o.q[0].b = global16(p + 8), o.q[1].a = global16(p + 16), o.q[1].b = global16(p + 24);
+    };
+    constexpr int T = BT / 16;
+    F8 acc[T];
+#pragma unroll
+    for (int m = 0; m < T; ++m) acc[m] = F8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    const auto block = [&](int buf, int k, const W2& o) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const B16 b = __builtin_bit_cast(B16, o.q[h]);
+#pragma unroll
+            for (int m0 = 0; m0 < T; m0 += 2) {   // two tiles at a time: one's read hides behind the other's product
+                struct Frag { B16 v; } a[2];
+#pragma unroll
+                for (int u = 0; u < 2; ++u) a[u].v = *reinterpret_cast<const B16L*>(&xs[buf][((m0 + u) * 16 + ln) * kLd + k + 16 * h]);
+#pragma unroll
+                for (int u = 0; u < 2; ++u) {
+                    acc[m0 + u] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a[u].v, b, acc[m0 + u]);
+                    asm volatile("" : "+v"(acc[m0 + u]));   // in place: left alone the compiler takes new registers
+                }
+            }
+        }
+    };
+    W2 w0, w1;
+    load_w(0, w0), load_w(1, w1), load_x(0);
+    put_x(0);
+    fence();
+    for (int c = 0; c < nc; ++c) {
+        load_x(c + 1);
+        block(c & 1, 0, w0);
+        load_w(2 * c + 2, w0);
+        block(c & 1, 32, w1);
+        load_w(2 * c + 3, w1);
+        put_x((c + 1) & 1);
+        fence();
+    }
+    if (col >= n_out) return;
+#pragma unroll
+    for (int m = 0; m < T; ++m) {
+        if (m * 16 >= nr) break;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int r = m * 16 + 2 * i + hi;
+            if (r >= nr) continue;
+            float* d = y + (size_t) (row0 + r) * ld_y + col;
+            *d = accumulate ? *d + acc[m][i] : acc[m][i];
+        }
+    }
+#endif
+}
 #endif
 
 }  // namespace
@@ -1279,11 +1375,15 @@ bool bf16_gemm_batch(const uint16_t* w, int n_out, int K, const uint16_t* x, int
                      const Bf16Batch& b, void* stream) {
     if (K <= 0 || K % kGemmStage != 0) return false;
     if (rows <= 0 || n_out <= 0) return true;
-    // bf16_gemm_kernel's body needs RDNA4's or RDNA3's matrix units: elsewhere a launch writes nothing. Say no and let the
-    // caller use hipBLAS.
-    if (!::volta::is_gfx12() && !::volta::is_gfx11()) return false;
+    // without matrix units bf16_gemm_kernel has no body: say no and let the caller use hipBLAS
+    if (!(::volta::is_gfx12() || ::volta::is_gfx11())) return false;
     const dim3 grid((unsigned) (n_out + kGemmBlock - 1) / kGemmBlock, (unsigned) (rows + kGemmBlock - 1) / kGemmBlock, (unsigned) b.count);
-    bf16_gemm_kernel<<<grid, 256, 0, (hipStream_t) stream>>>(w, x, n_out, K, rows, y, ld_y, accumulate, b);
+    if (::volta::is_gfx11() && b.count == 1 && b.ld_w == K && b.ld_x == K && b.scale == 1.f) {
+        const unsigned wide = (unsigned) (n_out + 255) / 256;
+        if (wide * grid.y >= 160) bf16_gemm_r3_kernel<128><<<dim3(wide, grid.y), 512, 0, (hipStream_t) stream>>>(w, x, n_out, K, rows, y, ld_y, accumulate);
+        else bf16_gemm_r3_kernel<64><<<dim3(wide, (unsigned) (rows + 63) / 64), 512, 0, (hipStream_t) stream>>>(w, x, n_out, K, rows, y, ld_y, accumulate);
+    }
+    else bf16_gemm_kernel<<<grid, 256, 0, (hipStream_t) stream>>>(w, x, n_out, K, rows, y, ld_y, accumulate, b);
     check("bf16_gemm");
     return true;
 }
@@ -1390,6 +1490,17 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
     check("gdp_conv_prep");
 }
 
+void gdp_conv_prep_edges(const float* proj, int64_t ld, const float* w, const float* state, int rows, int tile, const GdpShape& s,
+                         float* out, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, void* stream) {
+    if (rows <= 0) return;
+    if (s.conv != 4) throw std::runtime_error("mistral5 gdp_conv_prep_edges: 4 taps");
+    const hipStream_t st = (hipStream_t) stream;
+    gdp_conv_prep_edges_kernel<4><<<dim3((unsigned) (s.conv_cols() / kGdpK), (unsigned) ((rows + tile - 1) / tile)), kGdpK, 0, st>>>(
+        proj, ld, w, state, s.conv_cols(), out, s.heads, s.n, rows, tile);
+    gdp_decays_kernel<<<(unsigned) (((int64_t) rows * s.heads * (1 + s.n) + 255) / 256), 256, 0, st>>>(ab, ld_ab, a_log, dt_bias, s.heads, s.n, rows);
+    check("gdp_conv_prep_edges");
+}
+
 void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows, const GdpShape& s, const float* ab_in,
                         int64_t ld_ab, const float* a_log, const float* dt_bias, const GdpSeg* segs, int nseg, const GdpOff& off,
                         void* stream) {
@@ -1489,7 +1600,7 @@ void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const fl
     if (rows <= 0) return;
     const hipStream_t st = (hipStream_t) stream;
 #if defined(BASALT_ROCM)
-    if (::volta::is_gfx12() || ::volta::is_gfx11()) {
+    if ((::volta::is_gfx12() || ::volta::is_gfx11())) {
         if (gdp_wy_fits(rows, s)) {
             bk::launch_pdl(gdp_scan_wy_kernel, dim3((unsigned) s.heads), dim3(kWyThreads), 0, st, conv, ab, ld_ab, state, state_out, rows,
                            s.heads, out);
@@ -1510,8 +1621,8 @@ void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const fl
         check("gdp_scan_prompt");
         return;
     }
-    // other targets: gdp_scan_prompt_kernel, the portable one the CUDA build uses. Its shared memory is 9-23 KiB (8 stages
-    // of kGdpK * (1 + n) + kScanRec + n * kScanBlkRows floats), well inside the 64 KiB of a workgroup.
+    // Other cards: gdp_scan_prompt_kernel, the portable one the CUDA build uses. Its shared memory is 9-23 KiB (8 stages of
+    // kGdpK * (1 + n) + kScanRec + n * kScanBlkRows floats), well inside the 64 KiB a block may take.
 #endif
     const dim3 grid((unsigned) (s.heads * (kGdpV / kScanBlkRows)));
     const auto go = [&](auto kernel, int n) {

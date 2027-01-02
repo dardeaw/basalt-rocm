@@ -12,6 +12,7 @@
 #include <cstdlib>
 
 #include "basalt/log.hpp"
+#include "mxfp8_put.cuh"
 
 namespace basalt::prefill::mxfp8 {
 namespace {
@@ -126,41 +127,6 @@ __device__ __forceinline__ float gelu_tanh(float g) {
     return 0.5f * g * (1.0f + tanhf(0.7978845608028654f * (g + 0.044715f * g * g * g)));
 }
 
-// One warp's 128 contiguous elements of row r (4 MXFP8 32-element blocks, 4 elements a lane) as E4M3 codes and UE8M0
-// block scales: packed uint32_t (4x E4M3) stores and one coalesced uint32_t (4x UE8M0) scale store a warp.
-__device__ __forceinline__ void store_mxfp8_4(float4 v, int64_t r, int64_t cols, int g, int lane, uint8_t* __restrict__ codes,
-                                              uint8_t* __restrict__ scales) {
-    const int col = (g << 7) + (lane << 2);
-    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-#pragma unroll
-    for (int m = 4; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffffffffffULL, amax, m));
-
-    uint8_t sb = 0u;
-    float inv = 0.0f;
-    if (amax > 0.0f) {
-        const float ratio = amax * (1.0f / 448.0f);
-        const uint32_t bits = __float_as_uint(ratio);
-        int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
-        if (e < -127) e = -127;
-        if (e > 127) e = 127;
-        sb = (uint8_t) (e + 127);
-        inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
-    }
-
-    const uint16_t p0 = (uint16_t) __hip_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv), __HIP_SATFINITE, __HIP_E4M3);
-    const uint16_t p1 = (uint16_t) __hip_cvt_float2_to_fp8x2(make_float2(v.z * inv, v.w * inv), __HIP_SATFINITE, __HIP_E4M3);
-    *reinterpret_cast<uint32_t*>(codes + r * cols + col) = (uint32_t) p0 | ((uint32_t) p1 << 16);
-
-    const uint32_t s0 = __shfl_sync(0xffffffffffffffffULL, (uint32_t) sb, 0);
-    const uint32_t s1 = __shfl_sync(0xffffffffffffffffULL, (uint32_t) sb, 8);
-    const uint32_t s2 = __shfl_sync(0xffffffffffffffffULL, (uint32_t) sb, 16);
-    const uint32_t s3 = __shfl_sync(0xffffffffffffffffULL, (uint32_t) sb, 24);
-    if (lane == 0) {
-        *reinterpret_cast<uint32_t*>(scales + r * (cols >> 5) + (g << 2)) =
-            s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
-    }
-}
-
 // One warp processes 128 contiguous elements of a row via vectorized float4 / uint2 loads.
 // `first` / `end` (device): only rows [*first, *end), block x being row *first + x; null: rows [0, rows).
 // `ids` (device, optional): row r reads row ids[r] of x.
@@ -214,6 +180,18 @@ __global__ void swiglu_clamped_mxfp8_kernel(const float* __restrict__ gate, cons
 
 // ---------------------------------------------------------------------------------------- GEMM
 
+// Each block's expert, first row, row count (0: no such block) and place among the expert's rows.
+__global__ void block_table_kernel(const int32_t* __restrict__ bounds, const int32_t* __restrict__ blk_off, int n, int blocks,
+                                   int4* __restrict__ at) {
+    const int y = blockIdx.x * blockDim.x + threadIdx.x;
+    if (y >= blocks) return;
+    int lo = 0;
+    for (int step = 512; step; step >>= 1)   // n <= 1024
+        if (lo + step < n && blk_off[lo + step] <= y) lo += step;
+    const int cnt = bounds[lo + 1] - bounds[lo], first = (y - blk_off[lo]) * kBT;
+    at[y] = make_int4(lo, bounds[lo], first < cnt ? cnt : 0, first);
+}
+
 struct GemmArgs {
     const uint8_t* base;
     const unsigned long long* blobs;
@@ -230,6 +208,12 @@ struct GemmArgs {
     uint8_t* mx_codes;   // the plain product's squared-ReLU rows as MXFP8 planes (codes, then scales), in place of dst
     uint8_t* mx_scales;
     float relu2_cap;
+    // gemm_r3_kernel, one matrix for every row: this many token blocks run next to each other on one weight tile, whose rows they
+    // share in the caches, then on the next tile, and only then come the next token blocks (0: every weight tile, a token block at
+    // a time, which reads the whole matrix again for each). The values do not depend on it.
+    int panel = 0;
+    int w_rows = 0, rows = 0;
+    const int4* blk_at = nullptr;   // block_table_kernel's, for many experts
 };
 
 template <bool SWIGLU>
@@ -242,6 +226,39 @@ __device__ __forceinline__ int b_tile_row(int warp_n, int r) {
 }
 
 #if defined(BASALT_ROCM)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || \
+    defined(__gfx1151__)
+// RDNA3 has no FP8 products, and takes a row's 16 values from one lane. The codes land widened to FP16, which holds both formats
+// exactly by a power of two (an E4M3 value by 2^-8, an E2M1 value by 2^-14: the codes' own bits, moved), 64 K at a time; the
+// products are then as exact as RDNA4's, their sums FP32.
+#define MX_R3 1
+using H16 = _Float16 __attribute__((ext_vector_type(16)));
+constexpr int kR3Chunks = 8;   // a landing's K, in chunks of 8 values
+
+// Codes to FP16, two at a time: each code to the top of a half by a byte permute, then an arithmetic shift of the halves puts the
+// exponent in place and a mask clears the sign's copies.
+__device__ __forceinline__ uint32_t r3_sra(uint32_t x, int n, uint32_t mask) {
+    typedef short S2 __attribute__((ext_vector_type(2)));
+    return __builtin_bit_cast(uint32_t, (S2) (__builtin_bit_cast(S2, x) >> (S2) ((short) n))) & mask;
+}
+__device__ __forceinline__ uint2 r3_e4m3x4(uint32_t w) {
+    return make_uint2(r3_sra(__builtin_amdgcn_perm(w, w, 0x010c000cu), 1, 0xbfffbfffu), r3_sra(__builtin_amdgcn_perm(w, w, 0x030c020cu), 1, 0xbfffbfffu));
+}
+__device__ __forceinline__ uint2 r3_e2m1x4(uint32_t w) {   // the bytes' high nibbles
+    return make_uint2(r3_sra(__builtin_amdgcn_perm(w, w, 0x010c000cu), 3, 0x8e008e00u), r3_sra(__builtin_amdgcn_perm(w, w, 0x030c020cu), 3, 0x8e008e00u));
+}
+__device__ __forceinline__ uint4 r3_cat(uint2 a, uint2 b) { return make_uint4(a.x, a.y, b.x, b.y); }
+__device__ __forceinline__ uint4 r3_e4m3x8(uint32_t a, uint32_t b) { return r3_cat(r3_e4m3x4(a), r3_e4m3x4(b)); }
+__device__ __forceinline__ uint4 r3_e2m1x8(uint32_t a, uint32_t b) { return r3_cat(r3_e2m1x4(a), r3_e2m1x4(b)); }
+// chunk c of row r: a row's chunks on different banks, a chunk's 16 neighbouring rows side by side
+__device__ __forceinline__ int r3_at(int c, int r) { return c * kBT + (r & ~15) + ((r + 4 * c) & 15); }
+// A wave's reads: at[c & 3] is where its lane's row of chunk c lies in the wave's first tile, the rest a constant the instruction
+// holds. Every address on its own would stay in a register through the loop.
+__device__ __forceinline__ H16 r3_row(const uint4* p, const int (&at)[4], int c, int tile) {
+    struct P { uint4 a, b; } v = {p[at[c & 3] + (c * kBT + tile)], p[at[(c + 1) & 3] + ((c + 1) * kBT + tile)]};
+    return __builtin_bit_cast(H16, v);
+}
+#endif
 // ROCm (gfx12): the products on the FP8 WMMA units, 16 tokens x 16 weight rows x 16 K an instruction. A stage of 128 K
 // lands in static shared memory as E4M3 codes (MXFP4 widened as it lands), one buffer, since the loads are synchronous.
 // Lane l gives row l & 15's bytes 8 (l >> 4) .. + 7 of each 16 K and gets tokens 8 (l >> 4) .. + 7 x weight row l & 15.
@@ -252,6 +269,7 @@ using I2 = int __attribute__((vector_size(8)));
 typedef float F8L __attribute__((ext_vector_type(8), aligned(16)));   // F8 in shared memory
 typedef uint32_t U4 __attribute__((ext_vector_type(4), aligned(1)));   // MXFP4's 17-byte blocks: any byte address
 
+template <class T> __device__ __forceinline__ T load_global(const void* p) { return *(const __attribute__((address_space(1))) T*) p; }
 __device__ __forceinline__ U4 load16(const uint8_t* p) { return *(const __attribute__((address_space(1))) U4*) p; }
 
 __device__ __forceinline__ F8 wmma_fp8(I2 a, I2 b, F8 c) {
@@ -279,72 +297,18 @@ __device__ __forceinline__ float ue8m0(uint32_t w, int i) { return __uint_as_flo
 // before, which spreads the writes, a row's chunks at a time, the same way.
 __device__ __forceinline__ int chunk_at(int c, int r) { return c * kBT + (r & ~15) + ((r + 4 * (c >> 1)) & 15); }
 
-#if defined(BASALT_GFX11)
-// RDNA3 has no FP8 products: the codes become FP16 as a stage lands, once each, and run on the FP16 units with FP32 sums.
-// An E4M3 code moved into FP16's fields is its value times 2^-8, below FP16's normal range too (both formats' subnormals step
-// alike); an E2M1 code is exact as it is. FP16 takes twice the room, so a stage is 64 K, two blocks of 32. An activation row's
-// codes land times their block's scale over the row's largest, so the sums need the weights' scales alone and the row's at the
-// end: exact down to FP16's last step, 2^-25 of the row's largest block.
-using H16 = _Float16 __attribute__((ext_vector_type(16)));
-constexpr int kBK3 = 64, kChunks3 = kBK3 / 8;
-constexpr float kE4m3Scale = 256.f;   // 1 / the scale of a code moved into FP16
-
-__device__ __forceinline__ F8 wmma_f16(H16 a, H16 b, F8 c) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
-#else
-    return c;
-#endif
-}
-__device__ __forceinline__ uint32_t perm_bytes(uint32_t hi, uint32_t lo, uint32_t sel) {
-#if defined(__HIP_DEVICE_COMPILE__)
-    return __builtin_amdgcn_perm(hi, lo, sel);
-#else
-    return sel;
-#endif
-}
-// The codes of bytes 0, 1 (2, 3) of w as the high bytes of two FP16s.
-__device__ __forceinline__ uint32_t high_lo(uint32_t w) { return perm_bytes(w, w, 0x010C000Cu); }
-__device__ __forceinline__ uint32_t high_hi(uint32_t w) { return perm_bytes(w, w, 0x030C020Cu); }
-// Two E4M3 codes in the high bytes to FP16 x 2^-8: the exponent and mantissa one bit down, the sign in place.
-__device__ __forceinline__ uint32_t e4m3_f16(uint32_t x) {
-    typedef short S2 __attribute__((ext_vector_type(2)));
-    const S2 y = __builtin_bit_cast(S2, x) >> (short) 1;
-    return __builtin_bit_cast(uint32_t, y) & 0xBF80BF80u;
-}
-// 2^-d twice, as FP16s.
-__device__ __forceinline__ uint32_t pow2_f16x2(int d) { return (d < 15 ? (uint32_t) (15 - d) << 10 : d < 25 ? 1u << (24 - d) : 0u) * 0x00010001u; }
-__device__ __forceinline__ uint4 mul_f16(uint4 x, uint32_t f) {
-    typedef _Float16 H2 __attribute__((ext_vector_type(2)));
-    const H2 g = __builtin_bit_cast(H2, f);
-    const auto m = [&](uint32_t v) { return __builtin_bit_cast(uint32_t, __builtin_bit_cast(H2, v) * g); };
-    return make_uint4(m(x.x), m(x.y), m(x.z), m(x.w));
-}
-__device__ __forceinline__ uint4 e4m3x8_f16(uint32_t w0, uint32_t w1) {
-    return make_uint4(e4m3_f16(high_lo(w0)), e4m3_f16(high_hi(w0)), e4m3_f16(high_lo(w1)), e4m3_f16(high_hi(w1)));
-}
-// Eight E2M1 codes, one in each byte's low nibble, as FP16: the high bytes of 0, .5, 1, 1.5, 2, 3, 4, 6 from a table.
-__device__ __forceinline__ uint4 e2m1x8_f16(uint32_t w0, uint32_t w1) {
-    const auto hb = [](uint32_t w) { return perm_bytes(0x46444240u, 0x3E3C3800u, w & 0x07070707u) | ((w & 0x08080808u) << 4); };
-    const uint32_t h0 = hb(w0), h1 = hb(w1);
-    return make_uint4(high_lo(h0), high_hi(h0), high_lo(h1), high_hi(h1));
-}
-#endif
-
 template <bool GATHER, bool SWIGLU, bool W4>
 __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
     static_assert(kBT == kBR && kBK == 128, "chunk_at's layout");
-#if defined(BASALT_GFX11)
-    __shared__ __align__(16) uint4 ac[kChunks3 * kBT];   // [chunk of 8 K][row]: a tile's 16 rows of one chunk are neighbours
-    __shared__ __align__(16) uint4 bc[kChunks3 * kBR];
-    __shared__ int32_t as[kBT];   // a row's largest block scale
-    __shared__ __align__(16) float bs[2][kBR];
+#if defined(MX_R3)
+    __shared__ __align__(16) uint4 ac[kR3Chunks * kBT];
+    __shared__ __align__(16) uint4 bc[kR3Chunks * kBR];
 #else
     __shared__ __align__(16) uint2 ac[(kBK / 8) * kBT];
     __shared__ __align__(16) uint2 bc[(kBK / 8) * kBR];
+#endif
     __shared__ __align__(16) float as[4][kBT];
     __shared__ __align__(4) uint8_t bs[kBR][4];
-#endif
     __shared__ int32_t tok_s[kBT];
 
     const int y = blockIdx.y;
@@ -368,147 +332,63 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
         __syncthreads();
     }
 
-    constexpr int kPairs = 512 / kThreads, kWarpsN = 4 / kPairs;   // a warp's pairs of weight tiles, the warps side by side
     const int lane = tid & 31, warp = tid >> 5, id16 = lane & 15, hi = lane >> 4;
-    const int warp_m = warp / kWarpsN, base_m = warp_m * 32 + hi * 8, warp_n0 = (warp % kWarpsN) * kPairs;
-    const int mts = min(2, (n_rows - warp_m * 32 + 15) >> 4);   // this warp's token tiles with rows in them
-    F8 accs[kPairs][2][2];
+    const int base_m = (warp >> 2) * 32 + hi * 8, warp_n = warp & 3;
+    const int mts = min(2, (n_rows - (warp >> 2) * 32 + 15) >> 4);   // this warp's token tiles with rows in them
+    const int nr0 = (SWIGLU ? warp_n * 16 : warp_n * 32) + id16, nr1 = nr0 + (SWIGLU ? 64 : 16);
+    F8 acc[2][2];
 #pragma unroll
-    for (int p = 0; p < kPairs; ++p)
-#pragma unroll
-        for (int mt = 0; mt < 2; ++mt) accs[p][mt][0] = accs[p][mt][1] = F8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (int mt = 0; mt < 2; ++mt) acc[mt][0] = acc[mt][1] = F8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-#if defined(BASALT_GFX11)
-    // A stage's reads go out to registers before the stage ahead of it is computed, and land once that is done: a lane
-    // kReads times 16 codes of an activation row and 16 of a weight row.
-    constexpr int kReads = 512 / kThreads;
-    const int q4 = tid & 3;
+#if defined(MX_R3)
+    // A stage is 64 K: a lane's 16 codes of a token row, and 16 of a weight row (MXFP4: 8 bytes of a block, 16 codes). Its reads go out
+    // to registers before the stage ahead of it is computed, and land, widened, once that is done.
     struct Stage {
-        U4 a[kReads], b[kReads];
-        int as[kReads];
-        uint32_t bs[kReads];
+        U4 a, b;
+        uint32_t as, bs;
     };
-    static_assert(kThreads >= kBT, "a lane one row's scales");
-    if (tid < n_rows) {
-        const size_t src = GATHER ? tok_s[tid] : brow0 + tid;
-        const uint32_t* p = reinterpret_cast<const uint32_t*>(a.a_scales + src * (size_t) (a.w_cols >> 5));
-        uint32_t m = 0u;
-        for (int i = 0; i < nkt; ++i) {
-            const uint32_t v = p[i];
-            m = max(m, max(max(v & 0xFFu, (v >> 8) & 0xFFu), max((v >> 16) & 0xFFu, v >> 24)));
+    static_assert(kThreads == kBT * 4);
+    const int lr = tid >> 2, lq = tid & 3;
+    const auto read = [&](Stage& s, int h) {
+        const int kt = h >> 1, half = h & 1;
+        if (lr < n_rows) {
+            const size_t src = GATHER ? tok_s[lr] : brow0 + lr;
+            s.a = load16(a.a_codes + src * (size_t) a.w_cols + (size_t) h * 64 + (lq << 4));
+            if (lq == 0) s.as = load_global<uint16_t>(a.a_scales + src * (size_t) (a.w_cols >> 5) + (size_t) h * 2);
         }
-        as[tid] = (int) m;
-    }
-    __syncthreads();
-    int row_max[kReads];
-#pragma unroll
-    for (int n = 0; n < kReads; ++n) row_max[n] = as[(tid + n * kThreads) >> 2];
-    const auto read = [&](Stage& s, int ks) {   // ks: the stage, 64 K
-#pragma unroll
-        for (int n = 0; n < kReads; ++n) {
-            const int row4 = (tid + n * kThreads) >> 2;
-            s.a[n] = s.b[n] = U4{0u, 0u, 0u, 0u}, s.bs[n] = 0u, s.as[n] = 0;
-            if (row4 < n_rows) {
-                const size_t src = GATHER ? tok_s[row4] : brow0 + row4;
-                s.a[n] = load16(a.a_codes + src * (size_t) a.w_cols + (size_t) ks * kBK3 + (q4 << 4));
-                s.as[n] = a.a_scales[src * (size_t) (a.w_cols >> 5) + (size_t) ks * 2 + (q4 >> 1)];
-            }
-            const uint8_t* row = w_src + (size_t) b_row<SWIGLU>(rb, row4, a.half) * row_bytes;
-            if constexpr (W4) {   // lane q4: bytes 8 (q4 & 1) .. + 7 of block q4 >> 1
-                typedef uint32_t U2 __attribute__((ext_vector_type(2), aligned(1)));
-                const uint8_t* src = row + ((size_t) ks * 2 + (q4 >> 1)) * kB4Block;
-                const U2 x = *(const __attribute__((address_space(1))) U2*) (src + 1 + 8 * (q4 & 1));
-                s.b[n][0] = x[0], s.b[n][1] = x[1];
-                if ((q4 & 1) == 0) s.bs[n] = *src;
-            } else {
-                const uint8_t* src = row + (size_t) (ks >> 1) * kBlockBytes;
-                s.b[n] = load16(src + 4 + (ks & 1) * kBK3 + (q4 << 4));
-                if (q4 == 0) s.bs[n] = *reinterpret_cast<const uint16_t*>(src + 2 * (ks & 1));
-            }
+        const uint8_t* row = w_src + (size_t) b_row<SWIGLU>(rb, lr, a.half) * row_bytes;
+        if constexpr (W4) {
+            const uint8_t* src = row + (size_t) kt * kB4Row + (2 * half + (lq >> 1)) * kB4Block;
+            typedef uint32_t U2 __attribute__((ext_vector_type(2), aligned(1)));
+            const U2 x = load_global<U2>(src + 1 + 8 * (lq & 1));
+            s.b[0] = x[0], s.b[1] = x[1];
+            if ((lq & 1) == 0) s.bs = load_global<uint8_t>(src);
+        } else {
+            const uint8_t* src = row + (size_t) kt * kBlockBytes;
+            s.b = load16(src + 4 + 64 * half + (lq << 4));
+            if (lq == 0) s.bs = load_global<uint16_t>(src + 2 * half);
         }
     };
-    const auto scale = [](uint32_t b, float f) { return b == 0xFFu ? 0.f : ue8m0(b, 0) * f; };
     const auto land = [&](const Stage& s) {
+        if (lr < n_rows) {
+            ac[r3_at(2 * lq, lr)] = r3_e4m3x8(s.a[0], s.a[1]);
+            ac[r3_at(2 * lq + 1, lr)] = r3_e4m3x8(s.a[2], s.a[3]);
+            if (lq == 0)
 #pragma unroll
-        for (int n = 0; n < kReads; ++n) {
-            const int row4 = (tid + n * kThreads) >> 2;
-            const uint32_t f = pow2_f16x2(row_max[n] - s.as[n]);
-            ac[2 * q4 * kBT + row4] = mul_f16(e4m3x8_f16(s.a[n][0], s.a[n][1]), f);
-            ac[(2 * q4 + 1) * kBT + row4] = mul_f16(e4m3x8_f16(s.a[n][2], s.a[n][3]), f);
-            if constexpr (W4) {
-                const int c = 4 * (q4 >> 1) + (q4 & 1);
-                bc[c * kBR + row4] = e2m1x8_f16(s.b[n][0], s.b[n][1]), bc[(c + 2) * kBR + row4] = e2m1x8_f16(s.b[n][0] >> 4, s.b[n][1] >> 4);
-                if ((q4 & 1) == 0) bs[q4 >> 1][row4] = scale(s.bs[n], 1.f);
-            } else {
-                bc[2 * q4 * kBR + row4] = e4m3x8_f16(s.b[n][0], s.b[n][1]), bc[(2 * q4 + 1) * kBR + row4] = e4m3x8_f16(s.b[n][2], s.b[n][3]);
-                if (q4 == 0) bs[0][row4] = scale(s.bs[n] & 0xFFu, kE4m3Scale), bs[1][row4] = scale(s.bs[n] >> 8, kE4m3Scale);
-            }
+                for (int kb = 0; kb < 2; ++kb) as[kb][lr] = ue8m0(s.as, kb) * (W4 ? 0x1p22f : 0x1p16f);
+        }
+        if constexpr (W4) {
+            const int c = 4 * (lq >> 1) + (lq & 1);
+            bc[r3_at(c, lr)] = r3_e2m1x8(s.b[0] << 4, s.b[1] << 4);
+            bc[r3_at(c + 2, lr)] = r3_e2m1x8(s.b[0], s.b[1]);
+            if ((lq & 1) == 0) bs[lr][lq >> 1] = (uint8_t) s.bs;
+        } else {
+            bc[r3_at(2 * lq, lr)] = r3_e4m3x8(s.b[0], s.b[1]);
+            bc[r3_at(2 * lq + 1, lr)] = r3_e4m3x8(s.b[2], s.b[3]);
+            if (lq == 0) *reinterpret_cast<uint16_t*>(bs[lr]) = (uint16_t) s.bs;
         }
     };
-    // The unit takes row 8 hi + e of the left side from lane 2 e + hi + 16 hi, whole rows of 16 K, and the right side's row l & 15
-    // from lane l: its sums land as the FP8 unit's do. The left side's other lanes are not read, so they load nothing.
-    const int a_row = warp_m * 32 + 8 * hi + (id16 >> 1);
-    const bool a_lane = ((lane ^ hi) & 1) == 0;
-    const auto nr = [&](int t) {   // weight tile t's row of this lane
-        const int wn = warp_n0 + (t >> 1);
-        return (SWIGLU ? wn * 16 + (t & 1) * 64 : wn * 32 + (t & 1) * 16) + id16;
-    };
-    const auto row16 = [](const uint4* p, int at, int ld) {
-        struct P { uint4 lo, up; } x = {p[at], p[at + ld]};
-        return __builtin_bit_cast(H16, x);
-    };
-    constexpr int kNT = 2 * kPairs;
-    Stage next;
-    read(next, 0);
-    for (int ks = 0, n = 2 * nkt; ks < n; ++ks) {
-        land(next);
-        __syncthreads();
-        if (ks + 1 < n) read(next, ks + 1);
-        const auto tiles = [&](auto full) {
-#pragma unroll
-            for (int b = 0; b < 2; ++b) {
-                F8 s[2][kNT];
-#pragma unroll
-                for (int t = 0; t < kNT; ++t) s[0][t] = s[1][t] = F8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-                for (int k = 0; k < 2; ++k) {
-                    const int c = (4 * b + 2 * k) * kBT;
-                    H16 x[2];
-#pragma unroll
-                    for (int mt = 0; mt < 2; ++mt) {
-                        uint4 lo, up;
-                        asm("" : "=v"(lo), "=v"(up));
-                        if (a_lane) lo = ac[c + a_row + 16 * mt], up = ac[c + kBT + a_row + 16 * mt];
-                        struct P { uint4 lo, up; } v = {lo, up};
-                        x[mt] = __builtin_bit_cast(H16, v);
-                    }
-#pragma unroll
-                    for (int t = 0; t < kNT; ++t) {
-                        const H16 y = row16(bc, c + nr(t), kBR);
-                        s[0][t] = wmma_f16(x[0], y, s[0][t]);
-                        if (decltype(full)::value || mts > 1) s[1][t] = wmma_f16(x[1], y, s[1][t]);
-                    }
-                }
-#pragma unroll
-                for (int mt = 0; mt < 2; ++mt) {
-                    if (!decltype(full)::value && mt >= mts) break;
-#pragma unroll
-                    for (int t = 0; t < kNT; ++t) {
-                        const float f = bs[b][nr(t)];
-                        F8& o = accs[t >> 1][mt][t & 1];
-#pragma unroll
-                        for (int i = 0; i < 8; ++i) o[i] = fmaf(s[mt][t][i], f, o[i]);
-                    }
-                }
-            }
-        };
-        if (mts == 2) tiles(std::true_type{});
-        else if (mts > 0) tiles(std::false_type{});
-        __syncthreads();
-    }
 #else
-    const int warp_n = warp_n0, nr0 = (SWIGLU ? warp_n * 16 : warp_n * 32) + id16, nr1 = nr0 + (SWIGLU ? 64 : 16);
-    F8 (&acc)[2][2] = accs[0];
     // A stage's reads go out to registers before the stage ahead of it is computed, and land once that is done.
     constexpr int kAReads = kBT * 8 / kThreads, kBReads = kBR * (W4 ? 4 : 8) / kThreads;
     struct Stage {
@@ -569,8 +449,46 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
             }
         }
     };
+#endif
     Stage next;
     read(next, 0);
+#if defined(MX_R3)
+    int at_a[4], at_b[4];   // A: row r in lane 2 r, or 2 r + 1 from row 8
+#pragma unroll
+    for (int k = 0; k < 4; ++k) at_a[k] = (warp >> 2) * 32 + (((lane >> 1) + 4 * k) & 15), at_b[k] = nr0 - id16 + ((id16 + 4 * k) & 15);
+    for (int h = 0; h < 2 * nkt; ++h) {
+        {
+            land(next);
+            __syncthreads();
+            if (h + 1 < 2 * nkt) read(next, h + 1);
+            const uint32_t v0 = *reinterpret_cast<const uint16_t*>(bs[nr0]), v1 = *reinterpret_cast<const uint16_t*>(bs[nr1]);
+            const uint32_t sb0 = v0 & ~__vcmpeq4(v0, 0xffffffffu), sb1 = v1 & ~__vcmpeq4(v1, 0xffffffffu);
+#pragma unroll
+            for (int kb = 0; kb < 2; ++kb) {   // the 32-K blocks, each summed on its own
+                asm volatile("" ::: "memory");
+                const int c = 4 * kb, ks = kb;
+                const H16 b00 = r3_row(bc, at_b, c, 0), b01 = r3_row(bc, at_b, c + 2, 0), b10 = r3_row(bc, at_b, c, SWIGLU ? 64 : 16), b11 = r3_row(bc, at_b, c + 2, SWIGLU ? 64 : 16);
+                const float f0 = ue8m0(sb0, ks), f1 = ue8m0(sb1, ks);
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    if (mt >= mts) break;
+                    const H16 a0 = r3_row(ac, at_a, c, mt * 16), a1 = r3_row(ac, at_a, c + 2, mt * 16);
+                    const F8 fa = *reinterpret_cast<const F8L*>(&as[ks][base_m + mt * 16]);
+                    const F8 zero{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                    const auto mul = [](H16 x, H16 y, F8 z) { return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(x, y, z); };
+                    const F8 s0 = mul(a1, b01, mul(a0, b00, zero));
+                    const F8 s1 = mul(a1, b11, mul(a0, b10, zero));
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        acc[mt][0][i] = fmaf(s0[i] * fa[i], f0, acc[mt][0][i]);
+                        acc[mt][1][i] = fmaf(s1[i] * fa[i], f1, acc[mt][1][i]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+#else
     for (int kt = 0; kt < nkt; ++kt) {
         land(next);
         __syncthreads();
@@ -616,21 +534,13 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
         else a.dst[row * a.ld_dst + col] = v;
     };
 #pragma unroll
-    for (int p = 0; p < kPairs; ++p)
-#pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
-        const int warp_n = warp_n0 + p;
-        const F8 (&acc)[2][2] = accs[p];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             const int lr = base_m + mt * 16 + i;
             if (lr >= n_rows) continue;   // every lane of the row's group alike
             const int64_t row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
             float v0 = acc[mt][0][i], v1 = acc[mt][1][i];
-#if defined(BASALT_GFX11)
-            const float fa = ue8m0((uint32_t) as[lr], 0) * kE4m3Scale;
-            v0 *= fa, v1 *= fa;
-#endif
             if constexpr (SWIGLU) {
                 const float cg = a.gate_softcap, cu = a.up_softcap;
                 float v;
@@ -670,6 +580,367 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
         }
     }
 }
+// RDNA3's plain product: 16 waves take 128 tokens by 16 weight rows each. The weights stay in registers: a wave reads its own 16 rows
+// straight from memory, a block of 32 K ahead, widens them once and multiplies every token tile by them. Only the tokens' rows go through
+// shared memory, 64 K at a time in two buffers, so a stage costs one barrier. Both sides' block scales go into the FP16 values, powers
+// of two that leave the codes exact; a weight row's are taken against its own first blocks', put back when the sums are done.
+// Two blocks share a WGP (8 waves a SIMD hide the reads' waits), which takes at most 192 VGPRs: each epilogue is a kernel of its own, and
+// addresses are 32-bit offsets from uniform bases.
+enum class R3End { Store, Conv, Relu2 };
+// ONE: one matrix for every row, which needs no search of the plan, and every tile of a last block is multiplied, used or not.
+template <bool ONE, bool GATHER, bool W4, R3End END>
+__global__ __launch_bounds__(512, 1) void gemm_r3_kernel(const GemmArgs a, const ConvOut cv) {
+#if defined(MX_R3)
+    constexpr int kN = 512, NW = kN / 32, kCols = NW * 16, kK = 64, kStride = kK + 8;   // 8 values of padding turn each row's banks against the row before
+    __shared__ __align__(16) uint4 lds[END == R3End::Relu2 ? 2560 : 2 * kBT * kStride / 8];
+    _Float16* const xs = reinterpret_cast<_Float16*>(lds);   // [2][kBT][kStride]
+    int bx = blockIdx.x, y = blockIdx.y;
+    if (a.panel > 0) {
+        const int cols = gridDim.x, id = y * cols + bx, p0 = id / (a.panel * cols) * a.panel, wide = min(a.panel, (int) gridDim.y - p0);
+        const int in = id - p0 * cols;
+        bx = in / wide, y = p0 + in % wide;
+    }
+    int lo = 0, row0 = 0, cnt = a.rows, first = y * kBT;
+    if constexpr (!ONE) {
+        // What the tables hold is the same for every lane, which the compiler cannot tell: it would keep it all in VGPRs and the way
+        // through the kernel, and with it a second copy of the sums, per lane. No loop here for the same reason.
+        const auto same = [](int v) { return (int) __builtin_amdgcn_readfirstlane(v); };
+        if (a.blk_at) {
+            const int4 v = a.blk_at[y];
+            lo = same(v.x), row0 = same(v.y), cnt = same(v.z), first = same(v.w);
+        } else {
+#pragma unroll
+            for (int step = 512; step; step >>= 1)   // n <= 1024
+                lo += lo + step < a.n && same(a.blk_off[min(lo + step, a.n)]) <= y ? step : 0;
+            row0 = same(a.bounds[lo]), cnt = same(a.bounds[lo + 1]) - row0, first = (y - same(a.blk_off[lo])) * kBT;
+        }
+    }
+    if (first >= cnt) return;
+    const int n_rows = min(kBT, cnt - first), brow0 = row0 + first, nc = a.w_cols / kK;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, ln = lane & 15, hi = lane >> 4;
+    const auto fence = [] { asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory"); };   // shared memory only
+
+    const int q = tid & 3, row = brow0 + min(tid >> 2, n_rows - 1);
+    const uint32_t src = GATHER ? a.ids[row] : row;
+    const uint32_t code0 = src * (uint32_t) a.w_cols + q * 16, scale0 = src * (uint32_t) (a.w_cols >> 5) + (q >> 1);
+    const int at = (tid >> 2) * kStride + q * 16;
+    const int c0 = bx * kCols, col = c0 + wave * 16 + ln;
+    constexpr int kRowBlock = W4 ? kB4Row : kBlockBytes;
+    const uint8_t* wb = a.base + (size_t) lo * a.stride + a.w_off;
+    if (a.blobs) {
+        const uint64_t v = a.blobs[lo];
+        wb = (const uint8_t*) ((uint64_t) __builtin_amdgcn_readfirstlane((uint32_t) (v >> 32)) << 32 | (uint32_t) __builtin_amdgcn_readfirstlane((uint32_t) v)) + a.w_off;
+    }
+    const uint32_t w0 = (uint32_t) min(col, a.w_rows - 1) * (uint32_t) (a.w_cols / kBK * kRowBlock);
+
+    const auto half4 = [](uint4 v, uint32_t f) {   // 8 values times a scale's FP16 bits
+        typedef _Float16 H8 __attribute__((ext_vector_type(8)));
+        const _Float16 s = __builtin_bit_cast(_Float16, (uint16_t) f);
+        return __builtin_bit_cast(uint4, __builtin_bit_cast(H8, v) * (H8{s, s, s, s, s, s, s, s}));
+    };
+    const auto pow2 = [](int e) { return (uint32_t) min(max(e, 0), 30) << 10; };   // FP16's exponent field
+
+    U4 av;
+    uint32_t sv;
+    const auto load_a = [&](int c) {
+        c = min(c, nc - 1);
+        av = load16(a.a_codes + code0 + c * kK), sv = load_global<uint8_t>(a.a_scales + scale0 + c * 2);
+    };
+    const auto store_a = [&](int from) {   // a stage's rows from this row of shared memory on
+        const uint32_t f = pow2((int) sv - 127 + 8 + 15);
+        uint4* o = reinterpret_cast<uint4*>(xs + from * kStride + at);
+        o[0] = half4(r3_e4m3x8(av[0], av[1]), f), o[1] = half4(r3_e4m3x8(av[2], av[3]), f);
+    };
+    struct WB { U4 q[W4 ? 1 : 2]; uint32_t e; };
+    const auto load_w = [&](int b, WB& x) {   // a row's block of 32 K
+        b = min(b, 2 * nc - 1);
+        const uint8_t* s = wb + w0 + (W4 ? b * kB4Block : (b >> 2) * kBlockBytes);
+        if constexpr (W4) x.q[0] = load16(s + 1), x.e = load_global<uint8_t>(s);
+        else x.q[0] = load16(s + 4 + (b & 3) * 32), x.q[1] = load16(s + 20 + (b & 3) * 32), x.e = load_global<uint8_t>(s + (b & 3));
+    };
+    // The row's own exponent: its first 4 blocks' largest. A code of a block up to 2^11 larger (MXFP4: 2^8) or 2^10 (2^16) smaller is exact.
+    constexpr int kUp = W4 ? 7 : 3;
+    int bias = 0;
+    const uint32_t first4 = W4 ? 0 : load_global<uint32_t>(wb + w0);
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const int e = W4 ? load_global<uint8_t>(wb + w0 + b * kB4Block) : first4 >> (8 * b) & 255;
+        bias = max(bias, e == 255 ? 0 : e);
+    }
+    if (bias == 0) bias = 115;
+
+    F8 acc[8];
+#pragma unroll
+    for (int m = 0; m < 8; ++m) acc[m] = F8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    struct Frag { H16 v; };
+    typedef _Float16 H16L __attribute__((ext_vector_type(16), aligned(16)));
+    const auto block = [&](int from, int k, const WB& x, auto tiles) {
+        constexpr int T = decltype(tiles)::value;
+        struct P { uint4 a, b; };
+        Frag b0, b1;
+        if constexpr (W4) {
+            // E2M1 has 8 magnitudes, and each times the block's power of two is an FP16 value whose low byte is 0: a byte table of the
+            // high ones, 4 codes a look-up. Exact where the code 1 (0.5, exponent field f) is normal; below that the block is 0.
+            const int f = min((int) x.e - bias + kUp + 15, 30) - 5;
+            uint32_t t = (uint32_t) f << 2;
+            t |= t << 8, t |= t << 16;
+            const bool none = f < 1 || x.e == 255 || x.e == 0;
+            const uint32_t lo4 = none ? 0u : (t & 0xffffff00u) + 0x06040000u, hi4 = none ? 0u : t + 0x0e0c0a08u;
+            const auto four = [&](uint32_t mag, uint32_t sign) {   // the magnitudes in the bytes' low 3 bits, the signs in their top bit
+                const uint32_t v = __builtin_amdgcn_perm(hi4, lo4, mag & 0x07070707u), y = (v & 0x7f7f7f7fu) | (sign & 0x80808080u);
+                return make_uint2(__builtin_amdgcn_perm(y, y, 0x010c000cu), __builtin_amdgcn_perm(y, y, 0x030c020cu));
+            };
+            const U4 c = x.q[0];
+            b0.v = __builtin_bit_cast(H16, (P{r3_cat(four(c[0], c[0] << 4), four(c[1], c[1] << 4)), r3_cat(four(c[2], c[2] << 4), four(c[3], c[3] << 4))}));
+            b1.v = __builtin_bit_cast(H16, (P{r3_cat(four(c[0] >> 4, c[0]), four(c[1] >> 4, c[1])), r3_cat(four(c[2] >> 4, c[2]), four(c[3] >> 4, c[3]))}));
+        } else {
+            const uint32_t f = x.e == 255 || x.e == 0 ? 0u : pow2((int) x.e - bias + kUp + 15);
+            b0.v = __builtin_bit_cast(H16, (P{half4(r3_e4m3x8(x.q[0][0], x.q[0][1]), f), half4(r3_e4m3x8(x.q[0][2], x.q[0][3]), f)}));
+            b1.v = __builtin_bit_cast(H16, (P{half4(r3_e4m3x8(x.q[1][0], x.q[1][1]), f), half4(r3_e4m3x8(x.q[1][2], x.q[1][3]), f)}));
+        }
+#pragma unroll
+        for (int m = 0; m < T; m += 2) {   // two token tiles at a time: one's reads and products hide the other's wait
+            Frag a0[2], a1[2];
+#pragma unroll
+            for (int u = 0; u < 2; ++u) {
+                if (m + u >= T) break;
+                const _Float16* p = xs + (from + (m + u) * 16 + ln) * kStride + k;
+                a0[u].v = *reinterpret_cast<const H16L*>(p), a1[u].v = *reinterpret_cast<const H16L*>(p + 16);
+            }
+#pragma unroll
+            for (int u = 0; u < 2; ++u)
+                if (m + u < T) acc[m + u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a0[u].v, b0.v, acc[m + u]);
+#pragma unroll
+            for (int u = 0; u < 2; ++u)
+                if (m + u < T) acc[m + u] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a1[u].v, b1.v, acc[m + u]);
+#pragma unroll   // the sums stay where they are: left alone the compiler writes them to new registers, 64 more
+            for (int u = 0; u < 2; ++u)
+                if (m + u < T) asm volatile("" : "+v"(acc[m + u]));
+        }
+    };
+    const auto stages = [&](auto tiles) {
+        WB wa, wc;
+        load_w(0, wa), load_w(1, wc), load_a(0);
+        store_a(0);
+        fence();
+        for (int c = 0; c < nc; ++c) {
+            load_a(c + 1);
+            block((c & 1) * kBT, 0, wa, tiles);
+            load_w(2 * c + 2, wa);
+            block((c & 1) * kBT, 32, wc, tiles);
+            load_w(2 * c + 3, wc);
+            store_a(((c + 1) & 1) * kBT);
+            fence();
+        }
+    };
+    // Up to 64 rows: most of the time is the weights' way here. The rows leave shared memory for kAhead stages at once and the sums leave
+    // registers for as many of the weights', so that the card's memory always has the next ones to fetch.
+    const auto ahead = [&](auto tiles, auto depth) {
+        constexpr int kAhead = decltype(depth)::value, kFew = kBT / kAhead;
+        WB w[kAhead][2];
+        U4 in[kAhead];
+        uint32_t ins[kAhead];
+        const auto rows_of = [&](int c) {
+#pragma unroll
+            for (int u = 0; u < kAhead; ++u) load_a(c + u), in[u] = av, ins[u] = sv;
+        };
+        const auto put = [&](int half) {
+            if (tid < 4 * kFew)
+#pragma unroll
+                for (int u = 0; u < kAhead; ++u) av = in[u], sv = ins[u], store_a(half * kBT + u * kFew);
+            fence();
+        };
+        rows_of(0);
+#pragma unroll
+        for (int u = 0; u < kAhead; ++u) load_w(2 * u, w[u][0]), load_w(2 * u + 1, w[u][1]);
+        put(0);
+        int half = 0;
+#pragma unroll 1
+        for (int c = 0; c < nc; c += kAhead) {
+            const bool more = c + kAhead < nc;
+            if (more) rows_of(c + kAhead);   // first, so that they wait for none of the weights
+#pragma unroll
+            for (int u = 0; u < kAhead; ++u) {
+                const int from = half * kBT + u * kFew;
+                block(from, 0, w[u][0], tiles);
+                block(from, 32, w[u][1], tiles);
+                if (more) load_w(2 * (c + kAhead + u), w[u][0]), load_w(2 * (c + kAhead + u) + 1, w[u][1]);
+            }
+            half ^= 1;
+            if (more) put(half);
+            else fence();   // what comes next writes over the rows
+        }
+    };
+    // a loop of its own for each size of a last block
+    const bool deep = !ONE && nc % 4 == 0;
+    using D2 = std::integral_constant<int, 2>;
+    using D4 = std::integral_constant<int, 4>;
+    if (n_rows > 96) stages(std::integral_constant<int, 8>{});
+    else if (n_rows > 64) stages(std::integral_constant<int, 6>{});
+    else if (!deep) {
+        if (n_rows > 32) stages(std::integral_constant<int, 4>{});
+        else stages(std::integral_constant<int, 2>{});
+    } else if (n_rows > 48) ahead(std::integral_constant<int, 4>{}, D2{});
+    else if (n_rows > 32) ahead(std::integral_constant<int, 3>{}, D2{});
+    else if (n_rows > 16) ahead(std::integral_constant<int, 2>{}, D4{});
+    else ahead(std::integral_constant<int, 1>{}, D4{});
+    const float back = __uint_as_float((uint32_t) max(1, bias + (W4 ? 4 : 8) - kUp) << 23);
+    const auto across = [](float v, auto o) {   // the lane o away in the row's 16
+        return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, v), 0x160 | decltype(o)::value, 0xf, 0xf, false));
+    };
+    const auto out_row = [&](int r) { return a.dst_ids ? (int64_t) a.dst_ids[brow0 + r] : (int64_t) (brow0 + r); };
+    float* const sq = reinterpret_cast<float*>(lds);
+    if constexpr (END == R3End::Conv) {
+        // Column col's rows 2 q + hi are this lane's, the ones between its partner's in the other half. From the last row up, so that
+        // a row's result takes its input's place once no row needs that. sq: a row's sum of squares by wave, then its 128s' scales.
+        const float4 cw = *reinterpret_cast<const float4*>(cv.w + 4 * (size_t) col);
+        float* const raw = a.dst + (size_t) brow0 * a.ld_dst + col;
+        const bool norm = c0 + (wave >> 3) * 128 < cv.norm_cols;
+        const auto other = [](float v) {
+            return __builtin_bit_cast(float, __builtin_amdgcn_permlanex16(0, __builtin_bit_cast(int, v), 0x76543210, 0xfedcba98, false, false));
+        };
+#pragma unroll
+        for (int m = 7; m >= 0; --m) {
+            if (m * 16 >= n_rows) continue;
+#pragma unroll
+            for (int i = 7; i >= 0; --i) {
+                const int p = 8 * m + i, r = 2 * p + hi, q1 = max(p - 1, 0), q2 = max(p - 2, 0);
+                const float x0 = acc[m][i] * back, b1 = acc[q1 >> 3][q1 & 7] * back, b2 = acc[q2 >> 3][q2 & 7] * back;
+                const float p0 = other(x0), p1 = other(b1), p2 = other(b2);
+                if (r < n_rows && (r < 3 || r >= n_rows - 3)) raw[(size_t) r * a.ld_dst] = x0;
+                const float y = fmaf(x0, cw.w, fmaf(hi ? p0 : p1, cw.z, fmaf(b1, cw.y, (hi ? p1 : p2) * cw.x)));
+                float v = y * __builtin_amdgcn_rcpf(1.0f + __builtin_amdgcn_exp2f(-1.44269504f * y));
+                acc[m][i] = v;
+                if (norm) {
+                    v *= v;
+                    v += across(v, std::integral_constant<int, 8>{}), v += across(v, std::integral_constant<int, 4>{});
+                    v += across(v, std::integral_constant<int, 2>{}), v += across(v, std::integral_constant<int, 1>{});
+                    if (ln == 0) sq[r * NW + wave] = v;
+                }
+            }
+        }
+        float* const scale = sq + 32 * kCols;
+        if (c0 < cv.norm_cols) {
+            fence();
+            if (tid < 2 * kBT) {
+                float s = 0.0f;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) s += sq[(tid >> 1) * NW + (tid & 1) * 8 + k];
+                scale[tid] = 1.0f / sqrtf(s + 1e-6f);
+            }
+        }
+        // Out by way of shared memory, 32 rows at a time, so that a wave writes whole lines: 16 columns a wave are half of one.
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            if (h * 32 >= n_rows) break;
+            fence();
+#pragma unroll
+            for (int m = 0; m < 2; ++m)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r = m * 16 + 2 * i + hi;
+                    const float v = acc[2 * h + m][i];
+                    sq[r * kCols + wave * 16 + ln] = norm ? v * scale[2 * (32 * h + r) + (wave >> 3)] : v;
+                }
+            fence();
+#pragma unroll
+            for (int k = 0; k < 32 * kCols / 4 / kN; ++k) {
+                const int f = tid + k * kN, r = f / (kCols / 4), c = f % (kCols / 4) * 4, t = 32 * h + r;
+                if (t >= 3 && t < n_rows) *reinterpret_cast<float4*>(cv.out + (size_t) (brow0 + t) * cv.cols + c0 + c) = *reinterpret_cast<const float4*>(&sq[r * kCols + c]);
+            }
+        }
+    } else if constexpr (END == R3End::Relu2) {   // a row's 32 columns, two waves', are one MXFP8 block
+        const float cap = a.relu2_cap, icap = 1.0f / cap;
+        const auto tanh_pos = [](float x) {   // x >= 0: a rational function, within a few FP32 steps of tanhf
+            x = fminf(x, 7.90533f);
+            const float q = x * x;
+            float n = fmaf(q, -2.76076847742355e-16f, 2.00018790482477e-13f);
+            n = fmaf(n, q, -8.60467152213735e-11f), n = fmaf(n, q, 5.12229709037114e-08f), n = fmaf(n, q, 1.48572235717979e-05f);
+            n = fmaf(n, q, 6.37261928875436e-04f), n = fmaf(n, q, 4.89352455891786e-03f);
+            float d = fmaf(q, 1.19825839466702e-06f, 1.18534705686654e-04f);
+            d = fmaf(d, q, 2.26843463243900e-03f), d = fmaf(d, q, 4.89352518554385e-03f);
+            return x * n * __builtin_amdgcn_rcpf(d);
+        };
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m * 16 >= n_rows) break;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                float v = cap * tanh_pos(fmaxf(acc[m][i] * back, 0.0f) * icap);
+                v *= v;
+                acc[m][i] = v;
+                v = fmaxf(v, across(v, std::integral_constant<int, 8>{})), v = fmaxf(v, across(v, std::integral_constant<int, 4>{}));
+                v = fmaxf(v, across(v, std::integral_constant<int, 2>{})), v = fmaxf(v, across(v, std::integral_constant<int, 1>{}));
+                if (ln == 0) sq[(m * 16 + 2 * i + hi) * NW + wave] = v;
+            }
+        }
+        fence();
+        // The codes cross shared memory to leave as 16 bytes of a row a lane: written from here they would go out a byte a lane. A lane
+        // has one column and every other row of a tile: 4 such rows' codes make its word, 4 columns' words turn into 4 rows' words.
+        uint32_t* cw = reinterpret_cast<uint32_t*>(sq + kBT * NW);   // [32 row groups][column]
+        static_assert((kBT * NW + 32 * kCols) * 4 <= 2560 * 16);
+        const auto group = [](int m, int q, int h) { return (m * 4 + q * 2 + h) * kCols; };
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            if (m * 16 >= n_rows) break;
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+                uint32_t word = 0;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int r = m * 16 + 2 * (4 * q + i) + hi;
+                    const float amax = fmaxf(sq[r * NW + wave], sq[r * NW + (wave ^ 1)]);
+                    // the smallest power of two that holds the block's largest value in 448, then E4M3 to even, subnormals too
+                    const int sb = max((int) ((__float_as_uint(amax) + 0x1FFFFFu) >> 23) - 8, 0);
+                    const uint32_t u = __float_as_uint(acc[m][4 * q + i] * __uint_as_float((uint32_t) (134 - sb) << 23));
+                    word |= ((u + 0x7FFFFu + ((u >> 20) & 1u)) >> 20) << (8 * i);
+                    if (ln == 0 && !(wave & 1) && r < n_rows && col < a.w_rows) a.mx_scales[out_row(r) * (int64_t) (a.w_rows >> 5) + (col >> 5)] = (uint8_t) sb;
+                }
+                cw[group(m, q, hi) + wave * 16 + ln] = word;
+            }
+        }
+        fence();
+        const int c16 = (tid & (kCols / 16 - 1)) * 16, g0 = tid / (kCols / 16);   // kN lanes: 32 row groups by kCols / 16 pieces, each once
+        static_assert(kN == 32 * (kCols / 16));
+        const int gm = g0 >> 2, gq = (g0 >> 1) & 1, gh = g0 & 1;
+        if (gm * 16 < n_rows && c0 + c16 < a.w_rows) {
+            uint4 out[4];
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const uint4 x = *reinterpret_cast<const uint4*>(&cw[group(gm, gq, gh) + c16 + 4 * c]);   // 4 columns, a word of 4 rows each
+                const uint32_t l0 = __builtin_amdgcn_perm(x.y, x.x, 0x05010400u), l1 = __builtin_amdgcn_perm(x.w, x.z, 0x05010400u);
+                const uint32_t h0 = __builtin_amdgcn_perm(x.y, x.x, 0x07030602u), h1 = __builtin_amdgcn_perm(x.w, x.z, 0x07030602u);
+                reinterpret_cast<uint32_t*>(&out[0])[c] = __builtin_amdgcn_perm(l1, l0, 0x05040100u);
+                reinterpret_cast<uint32_t*>(&out[1])[c] = __builtin_amdgcn_perm(l1, l0, 0x07060302u);
+                reinterpret_cast<uint32_t*>(&out[2])[c] = __builtin_amdgcn_perm(h1, h0, 0x05040100u);
+                reinterpret_cast<uint32_t*>(&out[3])[c] = __builtin_amdgcn_perm(h1, h0, 0x07060302u);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int r = gm * 16 + 2 * (4 * gq + i) + gh;
+                if (r < n_rows) *reinterpret_cast<uint4*>(a.mx_codes + out_row(r) * a.w_rows + c0 + c16) = out[i];
+            }
+        }
+    } else {
+        if (col >= a.w_rows) return;
+#pragma unroll
+        for (int m = 0; m < 8; ++m)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int r = m * 16 + 2 * i + hi;
+                if (r >= n_rows) continue;
+                const int64_t o = out_row(r) * a.ld_dst + col;
+                const float v = acc[m][i] * back;
+                if (a.dst_f16) *reinterpret_cast<_Float16*>(a.dst_f16 + o) = (_Float16) v;
+                else a.dst[o] = v;
+            }
+    }
+#else
+    (void) a, (void) cv;
+    ::volta::unported(__FILE__, __LINE__);
+#endif
+}
+
 #else
 template <bool GATHER, bool SWIGLU, bool W4>
 __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, const int32_t* tok_s, int ntiles,
@@ -943,7 +1214,7 @@ __global__ __launch_bounds__(kThreads, 1) void gemm_kernel(const GemmArgs a) {
 
 size_t act_bytes(int64_t rows, int64_t cols) { return scale_off(rows, cols) + (size_t) rows * (size_t) (cols >> 5); }
 
-void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream) {
+void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream, void* blk_at, int64_t blocks) {
     if (n <= 0 || n > 1024) {
         basalt::log::error("basalt", "prefill mxfp8: plan_blocks n=%d", n);
         std::exit(1);
@@ -951,6 +1222,7 @@ void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream) {
     int p2 = 1;
     while (p2 < n) p2 <<= 1;
     plan_blocks_kernel<<<1, p2, 0, (hipStream_t) stream>>>(bounds, n, blk_off);
+    if (blk_at) block_table_kernel<<<(unsigned) ((blocks + 255) / 256), 256, 0, (hipStream_t) stream>>>(bounds, blk_off, n, (int) blocks, (int4*) blk_at);
     ck("plan_blocks");
 }
 
@@ -1047,7 +1319,16 @@ void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
     ck("write_table");
 }
 
-void run(const Product& p, void* stream) {
+bool conv_fits(int64_t w_rows, const ConvOut& c) {
+#if defined(BASALT_ROCM)
+    return ::volta::is_gfx11() && w_rows % 128 == 0 && c.cols % 256 == 0 && c.norm_cols % 128 == 0 && c.cols <= w_rows;
+#else
+    (void) w_rows, (void) c;
+    return false;
+#endif
+}
+
+void run(const Product& p, void* stream, const ConvOut* conv) {
     if (p.blocks <= 0 || p.n <= 0) return;
     if (p.w_rows % kBR != 0 || p.w_cols % kBK != 0 || p.n > 1024) {
         basalt::log::error("basalt", "prefill mxfp8: bad shape [%lld x %lld] n=%d",
@@ -1086,6 +1367,7 @@ void run(const Product& p, void* stream) {
     a.a_scales = a.a_codes + scale_off(p.act_rows, p.w_cols);
     a.bounds = p.bounds;
     a.blk_off = p.blk_off;
+    a.blk_at = (const int4*) p.blk_at;
     a.ids = p.ids;
     a.dst_ids = p.dst_ids;
     a.dst = p.dst;
@@ -1106,8 +1388,42 @@ void run(const Product& p, void* stream) {
         a.mx_scales = a.mx_codes + scale_off(p.relu2_rows, p.w_rows);
         a.relu2_cap = p.relu2_cap;
     }
+    if (conv && (p.swiglu || !conv_fits(p.w_rows, *conv))) {
+        basalt::log::error("basalt", "prefill mxfp8: no fused convolution for this product");
+        std::exit(1);
+    }
     const dim3 grid((unsigned) (p.w_rows / kBR), (unsigned) p.blocks);
     hipStream_t s = (hipStream_t) stream;
+#if defined(BASALT_ROCM)
+    if (::volta::is_gfx11() && !p.swiglu) {
+        const ConvOut cv = conv ? *conv : ConvOut{};
+        a.w_rows = (int) p.w_rows, a.rows = (int) p.act_rows;
+        const dim3 g((unsigned) ((p.w_rows + 255) / 256), (unsigned) p.blocks);
+        if (p.n == 1 && !p.ids && !p.w_mxfp4) {
+            a.panel = 16;
+            if (conv) {   // the columns past the convolution's are only stored
+                const unsigned cols = (unsigned) (cv.cols / 256);
+                gemm_r3_kernel<true, false, false, R3End::Conv><<<dim3(cols, g.y), 512, 0, s>>>(a, cv);
+                if (cv.cols < p.w_rows) {
+                    a.w_off += (size_t) cv.cols * (size_t) (a.w_cols / kBK * kBlockBytes), a.w_rows -= cv.cols, a.dst += cv.cols;
+                    gemm_r3_kernel<true, false, false, R3End::Store><<<dim3(g.x - cols, g.y), 512, 0, s>>>(a, cv);
+                }
+            } else if (a.mx_codes) gemm_r3_kernel<true, false, false, R3End::Relu2><<<g, 512, 0, s>>>(a, cv);
+            else gemm_r3_kernel<true, false, false, R3End::Store><<<g, 512, 0, s>>>(a, cv);
+            ck("run");
+            return;
+        }
+        const auto go = [&](auto gather, auto w4) {
+            constexpr bool G = decltype(gather)::value, W4 = decltype(w4)::value;
+            if (a.mx_codes) gemm_r3_kernel<false, G, W4, R3End::Relu2><<<g, 512, 0, s>>>(a, cv);
+            else gemm_r3_kernel<false, G, W4, R3End::Store><<<g, 512, 0, s>>>(a, cv);
+        };
+        if (p.w_mxfp4) p.ids ? go(std::true_type{}, std::true_type{}) : go(std::false_type{}, std::true_type{});
+        else p.ids ? go(std::true_type{}, std::false_type{}) : go(std::false_type{}, std::false_type{});
+        ck("run");
+        return;
+    }
+#endif
     if (p.w_mxfp4) {
         if (p.swiglu) {
             basalt::log::error("basalt", "prefill mxfp8: MXFP4 weights take the plain product");

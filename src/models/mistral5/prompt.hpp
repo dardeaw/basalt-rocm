@@ -38,6 +38,7 @@ struct Work;
 struct ExpertBufs {
     void* sort_scr = nullptr;
     int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 3, [n_expert + 1]
+    void* blk_at = nullptr;   // 16 bytes a GEMM block
     void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
     /// Their bytes (each buffer allocated on its own): moe_sort walks every choice, so its scratch is sized for all
     /// `choices` (rows * n_used of the call) even when max_pairs is fewer.
@@ -84,7 +85,7 @@ public:
     /// The work's rows are part p's; `more`: the layers' staging waits for the parts after it.
     void take(int p, bool more);
     /// The room back to the tier (its copies refilled); before a window decodes.
-    bool end(hipStream_t st, std::string& err);
+    bool end(hipStream_t st, std::string& err, bool release = true);
     bool began() const { return began_; }
     Work& work() { return *w_; }
 
@@ -92,8 +93,19 @@ public:
     void stage(const int32_t* tokens, int rows, int64_t pos0, hipStream_t st);
     /// The first two MoE layers' staging copies, at a chunk's start.
     void start(hipStream_t st);
+    /// stream_step for the chunk's rows, its reads written as the products after it take them: xf and xa as MXFP8 planes, xa also
+    /// as BF16 (and FP32 with `xa_f32`), xr as its BF16 split. mlp, mx8, bf16 and route given the same pointer next use those.
+    struct StepWrite {
+        const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
+    };
+    struct StepIn {
+        const float *logit = nullptr, *norm = nullptr;
+        float* x = nullptr;   // the Work's xf, xa or xr: names the rows; written only with f32, or by the split
+        bool f32 = false, bf16 = false, split = false;
+    };
+    void step(const StepWrite& wr, const StepIn* in, int n, int rows, hipStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
-    void mx8(const Mx8& m, const float* x, int rows, float* y, hipStream_t st);
+    void mx8(const Mx8& m, const float* x, int rows, float* y, hipStream_t st, const prefill::mxfp8::ConvOut* conv = nullptr);
     /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
     /// product's epilogue to MXFP8 planes, never to FP32 rows.
     void mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, hipStream_t st);
@@ -112,7 +124,7 @@ public:
     void experts(int l, const int32_t* ids, int rows, float* out, hipStream_t st);
 
 private:
-    void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
+    void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* xb, int rows, float* y, int64_t ld_y, bool accumulate,
                  hipStream_t st);
     void plan_rows(int rows, hipStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
@@ -121,6 +133,7 @@ private:
     bool restore_tier(hipStream_t st, std::string& err);
     void free_all();
     uint64_t work_bytes(int R, int parts) const;
+    bool roomy() const;
 
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
@@ -129,6 +142,8 @@ private:
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     std::vector<void*> bufs_;
     bool began_ = false;
+    bool spare_ = false;                // the card held the buffers, and as much again, with every expert on it: they stay after a read
+    std::vector<const void*> homes_;    // the up matrices the tables name
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     std::vector<Part> parts_;           // [0]: the work's own rows
@@ -138,6 +153,8 @@ private:
     int plan_rows_ = 0;
     void* xq_ = nullptr;                             // MXFP8 planes of a product's input
     uint16_t* xb_ = nullptr;                         // a BF16 product's input rows
+    const float *xq_of_ = nullptr, *xb_of_ = nullptr, *split_of_ = nullptr;   // the rows step() left in xq_, in xb_, and as a split
+    void planes(const float* x, int rows, int64_t K, hipStream_t st);         // xq_ = x's, unless step() wrote them
     void* blas_ = nullptr;                           // hipblasHandle_t
     void* blas_ws_ = nullptr;
     ExpertBufs eb_;

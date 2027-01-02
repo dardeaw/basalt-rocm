@@ -15,6 +15,8 @@
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
+#include "basalt/kernels/head_bound.hpp"
+#include "basalt/kernels/sparse_down.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_rows.hpp"
@@ -362,7 +364,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             !moe(b, g.n_moe, reads, file, m.moe, err))
             return fail(err);
         mtp_ = true;
-        drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
+        drafts_ = g.mtp_depth > 0 ? std::min(req.spec - 1, kMaxDrafts) : 0;
+        drafted_rows_ = std::max(drafts_ + 1, std::min(req.spec, kLookupRows));
         if (!draft_vocab(err)) return fail(err);
         // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
         const int64_t dv = dmap_ ? dhead_.rows : V;
@@ -412,6 +415,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                                                             " MiB, " + std::to_string(free_b >> 20) +
                                                             " MiB available; lower --max-context or use --kv int8")};
     ctx_ = want;
+    need_ = need;
     if (!open_tier(req, need, free_b, reads, err)) return fail(err);
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
@@ -495,6 +499,62 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     return true;
 }
 
+// The down matrices after a squared ReLU by columns as well, where the card shares the host's memory, holds every expert and
+// has the room: a window then reads the columns of its nonzero inputs alone.
+void Mistral5Model::sparse_downs() {
+#if defined(BASALT_ROCM)
+    namespace bk = basalt::kernels;
+    const Geometry& g = pack_.geo;
+    int integrated = 0;
+    if (hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, device_) != hipSuccess || !integrated) return;
+    std::vector<Mx8*> downs;
+    for (BlockWeights& b : blocks_) {
+        if (b.b.kind == Kind::Mlp) downs.push_back(&b.down);
+        else if (b.moe.layer >= 0) downs.push_back(&b.moe.sh_down);
+    }
+    if (mtp_) downs.push_back(&mtp_w_.moe.sh_down);
+    bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
+    bk::native_expert_gateless(L, g.clamp);
+    const size_t layers = pack_.experts.size(), layer_b = bk::sparse_expert_bytes(L) * (size_t) g.n_expert;
+    uint64_t dense = 0;
+    for (const Mx8* m : downs) dense += bk::sparse_mxfp8_bytes((int) m->K, (int) m->rows);
+    const auto room = [&](uint64_t bytes) {
+        size_t free_b = 0, total_b = 0;
+        basalt::core::gpu_mem_info(&free_b, &total_b);
+        return bytes + need_ + (uint64_t) reserve_mib_ * kMiB + 8 * kGiB <= free_b;
+    };
+    const uint64_t bound = bk::head_bound_supported((int) head_.K, head_.rows) ? bk::head_bound_bytes((int) head_.K, head_.rows) : 0;
+    if (!room(dense + bound)) return;
+    if (bound && (head_bound_scr_ = device_buf(bk::head_bound_scratch_bytes(head_.rows))) &&
+        (head_bound_ = static_cast<uint8_t*>(device_buf(bound))))
+        bk::head_bound_pack(head_.w, (int) head_.K, head_.rows, head_bound_, nullptr);
+    for (Mx8* m : downs) {
+        if (m->K % 512 || m->rows % 128) continue;
+        auto* p = static_cast<uint8_t*>(device_buf(bk::sparse_mxfp8_bytes((int) m->K, (int) m->rows)));
+        if (!p) return;
+        bk::sparse_mxfp8_pack(m->w, (int) m->K, (int) m->rows, p, nullptr);
+        m->cols = p;
+    }
+    std::vector<unsigned long long> tab((size_t) g.n_expert);
+    bool all = bk::sparse_expert_usable(L) && room(layer_b * layers);
+    for (size_t l = 0; all && l < layers; ++l) {
+        all = hipMemcpy(tab.data(), experts_->tab((int) l), tab.size() * 8, hipMemcpyDeviceToHost) == hipSuccess;
+        for (const unsigned long long t : tab) all &= t != 0;
+    }
+    std::vector<const uint8_t*> cols;
+    for (size_t l = 0; all && l < layers; ++l) {
+        auto* p = static_cast<uint8_t*>(device_buf(layer_b));
+        if (!p) break;
+        bk::sparse_expert_pack(L, experts_->tab((int) l), g.n_expert, p, nullptr);
+        cols.push_back(p);
+    }
+    if (cols.size() == layers) expert_cols_ = std::move(cols);
+    hipDeviceSynchronize();
+    basalt::log::info("basalt mistral5", "down matrices by columns: %.2f GiB, the experts' %.2f GiB; the head's 4-bit copy %.2f GiB", (double) dense / (double) kGiB,
+                      expert_cols_.empty() ? 0.0 : (double) (layer_b * layers) / (double) kGiB, head_bound_ ? (double) bound / (double) kGiB : 0.0);
+#endif
+}
+
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
@@ -508,6 +568,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);
         if (hipDeviceSynchronize() != hipSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
     }
+    sparse_downs();
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
     for (int i = 0; i < slots_; ++i) {
         auto s = make_session(*this, err);

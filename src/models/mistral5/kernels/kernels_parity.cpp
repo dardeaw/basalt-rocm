@@ -9,6 +9,9 @@
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/mx_screen.hpp"
+#include "basalt/kernels/head_bound.hpp"
+#include "basalt/kernels/sparse_down.hpp"
+#include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 
 #include <hip/hip_runtime.h>
@@ -738,6 +741,42 @@ void test_sdsa(KvFmt fmt) {
                     time_us([&] { idx_scores(b_qf, b_qw, d_bp, BR, ih, 2048, bc, BK, b_sc, BK, nullptr); }, 3));
         std::printf("bench idx_topk 2048 rows x 16384 keys: %.0f us\n",
                     time_us([&] { idx_topk(b_sc, BK, d_bp, BR, 2048, BK, b_sel, nullptr, nullptr); }, 3));
+        if (idx_short_list_bytes(BK)) {   // the picks without the scores, over keys of their own
+            SdsaCache rc = bc;
+            rc.idx = zeros<uint8_t>((size_t) BK * kIdxRowBytes);
+            std::vector<uint8_t> codes((size_t) BK * kIdxRowBytes);
+            const auto u = rnd(codes.size(), 0, 1, 53);
+            for (size_t i = 0; i < codes.size(); ++i) codes[i] = (uint8_t) ((int) (u[i] * 96.f) | (u[i] * 1024.f - std::floor(u[i] * 1024.f) < 0.5f ? 0x80 : 0));
+            for (int64_t k = 0; k < BK; ++k) {
+                const float sc = 0.01f * (1.f + (float) (k % 7));
+                std::memcpy(codes.data() + (size_t) k * kIdxRowBytes + kIdxDim, &sc, 4);
+            }
+            hipMemcpy(rc.idx, codes.data(), codes.size(), hipMemcpyHostToDevice);
+            int32_t* b_sel2 = zeros<int32_t>((size_t) BR * 2048);
+            void* b_ls = zeros<uint8_t>((size_t) BR * idx_short_list_bytes(BK));
+            // the last rows, a context's first ones, and keys that all score the same, whose lists overflow
+            const auto run = [&](const char* what, const SdsaCache& kc, int first, int rows) {
+                std::vector<int32_t> at(rows);
+                for (int r = 0; r < rows; ++r) at[r] = first + r;
+                int32_t* d_at = dev(at);
+                hipMemset(b_sel, 0, (size_t) BR * 2048 * 4), hipMemset(b_sel2, 0, (size_t) BR * 2048 * 4);
+                const double u0 = time_us([&] { idx_scores(b_qf, b_qw, d_at, rows, ih, 2048, kc, BK, b_sc, BK, nullptr); }, 1);
+                const double u1 = time_us([&] { idx_topk(b_sc, BK, d_at, rows, 2048, BK, b_sel, nullptr, nullptr); }, 1);
+                const double us = time_us([&] { idx_short_list(b_qf, b_qw, d_at, rows, 2048, kc, BK, b_ls, b_sel2, nullptr); }, 1);
+                const auto s1 = host(b_sel, (size_t) rows * 2048), s2 = host(b_sel2, (size_t) rows * 2048);
+                int off = 0;
+                for (int r = 0; r < rows; ++r) off += !std::equal(s1.begin() + (size_t) r * 2048, s1.begin() + (size_t) (r + 1) * 2048, s2.begin() + (size_t) r * 2048);
+                std::printf("idx_short_list %s, %d rows x 16384 keys: %.0f us (scores %.0f, top-k %.0f), %d rows pick other keys\n", what, rows, us, u0, u1, off);
+                expect(off == 0, "idx_short_list");
+                hipFree(d_at);
+            };
+            run("equal scores", bc, (int) BK - 64, 64);
+            run("equal scores", bc, (int) BK - BR, BR);
+            run("first rows", rc, 1024, BR);
+            run("first rows", rc, 4096, BR);
+            run("last rows", rc, (int) BK - BR, BR);
+            for (void* q : {(void*) rc.idx, (void*) b_sel2, b_ls}) hipFree(q);
+        }
         std::printf("bench sdsa_attend 2048 rows x 2048 keys x 16 heads: %.0f us\n",
                     time_us([&] { sdsa_attend(b_q, (int64_t) heads * D, d_bp, b_sel, BR, heads, 2048, scale, bc, BK, b_scr, b_o, nullptr); }, 3));
         for (const int dk : {1024, 2048}) {   // a decode window's row: the last position, its dk chosen keys
@@ -991,6 +1030,40 @@ void test_head_screen() {
         expect(same, "mx_screen_pack_rows: the bytes of a whole pack");
         for (void* p : {(void*) d_h2, (void*) d_s2, (void*) d_s3}) hipFree(p);
     }
+#if defined(BASALT_ROCM)
+    {   // the bounded head: the full head's argmax, the confident and the random
+        namespace bk = basalt::kernels;
+        uint8_t *d_c = zeros<uint8_t>(bk::head_bound_bytes(K, N)), *d_s = zeros<uint8_t>(bk::head_bound_scratch_bytes(N)),
+                *d_q = zeros<uint8_t>((size_t) 4 * K / 32 * 36);
+        float *d_f = zeros<float>((size_t) 4 * N), *d_w = zeros<float>((size_t) 4 * N);
+        int32_t* d_p = zeros<int32_t>(4);
+        bk::head_bound_pack(d_head, K, N, d_c, st);
+        int same = 0, full = 0, n = 0;
+        for (int t = 0; t < 24; ++t) {
+            auto x = rnd((size_t) 4 * K, -1, 1, 1500 + t);
+            for (int c = 0; c < 4; ++c)
+                if ((t + c) % 4) for (int i = 0; i < K; ++i) x[(size_t) c * K + i] += deq[(size_t) ((t * 977 + c * 131) % N) * K + i] * (float) (5 * (c + 1));
+            float* d_x = dev(x);
+            const int nc = 1 + t % 4;
+            bk::native_quantize_q8_1(d_x, d_q, K, nc, st);
+            bk::native_mxfp8_mmvq(d_head, d_q, d_f, K, N, nc, st);
+            bk::head_bound_top1(d_c, d_head, d_q, K, N, nc, d_w, d_s, d_p, st);
+            hipStreamSynchronize(st);
+            const auto y = host(d_f, (size_t) nc * N);
+            const auto p = host(d_p, 4);
+            for (int c = 0; c < nc; ++c, ++n) {
+                const int b = (int) (std::max_element(y.begin() + (size_t) c * N, y.begin() + (size_t) (c + 1) * N) - y.begin() - (size_t) c * N);
+                same += p[c] == b, full += p[c] < 0;
+            }
+            hipFree(d_x);
+        }
+        for (const int nc : {1, 2, 3, 4})
+            std::printf("bench bounded head, %d columns x %lld rows: %.0f us\n", nc, (long long) N, time_us([&] { bk::head_bound_top1(d_c, d_head, d_q, K, N, nc, d_w, d_s, d_p, st); }, 20));
+        std::printf("bounded head: %d/%d picks the full head's, %d left to it\n", same, n, full);
+        expect(same + full == n && full < n / 2, "head_bound_top1: the full head's argmax");
+        for (void* p : {(void*) d_c, (void*) d_s, (void*) d_q, (void*) d_f, (void*) d_w, (void*) d_p}) hipFree(p);
+    }
+#endif
     for (void* p : {(void*) d_head, (void*) d_screen, (void*) d_scr, (void*) d_y, (void*) d_xq, (void*) d_id, (void*) d_lp,
                     (void*) d_list, (void*) d_cnt, (void*) d_ex})
         hipFree(p);
@@ -1000,7 +1073,88 @@ void test_head_screen() {
 
 }  // namespace
 
+#if defined(BASALT_ROCM)
+// The products over the column copies (sparse_down.hpp) against the row-major kernels', bit for bit, on mostly zero inputs.
+void test_sparse_down() {
+    namespace bk = basalt::kernels;
+    hipStream_t st;
+    hipStreamCreate(&st);
+    std::mt19937 g(5);
+    for (const int K : {4096, 12288}) {
+        constexpr int N = 3072;
+        std::vector<uint8_t> w((size_t) N * (K / 128) * 132);
+        for (size_t i = 0; i < w.size(); ++i) {
+            w[i] = (uint8_t) (i % 132 < 4 ? 118 + g() % 4 : g() & 0xff);
+            if (i % 132 >= 4 && (w[i] & 0x7f) == 0x7f) w[i] = 0;
+        }
+        auto x = rnd((size_t) 8 * K, -3, 1, 11);
+        for (float& v : x) v = v > 0 ? v * v : 0.0f;
+        uint8_t *d_w = dev(w), *d_c = zeros<uint8_t>(bk::sparse_mxfp8_bytes(K, N)), *d_q = zeros<uint8_t>((size_t) 8 * K / 32 * 36);
+        float *d_x = dev(x), *d_a = zeros<float>((size_t) 8 * N), *d_b = zeros<float>((size_t) 8 * N);
+        bk::native_quantize_q8_1(d_x, d_q, K, 8, st);
+        bk::sparse_mxfp8_pack(d_w, K, N, d_c, st);
+        std::vector<float> first;
+        for (int n = 1; n <= 8; ++n) {
+            bk::native_mxfp8_mmvq(d_w, d_q, d_a, K, N, n, st);
+            bk::sparse_mxfp8_mmvq(d_c, d_q, d_b, K, N, n, st);
+            hipStreamSynchronize(st);
+            const auto a = host(d_a, (size_t) n * N), b = host(d_b, (size_t) n * N);
+            float top = 0, off = 0;
+            for (size_t i = 0; i < a.size(); ++i) top = std::max(top, std::fabs(a[i])), off = std::max(off, std::fabs(a[i] - b[i]));
+            expect(off <= 2e-6f * top, "sparse_mxfp8_mmvq: native_mxfp8_mmvq's within rounding");
+            if (n == 1) first = b;
+            expect(std::equal(first.begin(), first.end(), b.begin()), "sparse_mxfp8_mmvq: a row's bits at every number of rows");
+        }
+        for (void* p : {(void*) d_w, (void*) d_c, (void*) d_q, (void*) d_x, (void*) d_a, (void*) d_b}) hipFree(p);
+    }
+    {
+        constexpr int LT = 768, FF = 4096, NE = 12, k = 10;
+        bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, FF);
+        bk::native_expert_gateless(L, 10.0f);
+        std::vector<uint8_t> w((size_t) NE * L.bytes);
+        for (size_t i = 0; i < w.size(); ++i) w[i] = (uint8_t) (i % L.bytes % 17 == 0 ? 120 + g() % 4 : g() & 0xff);
+        uint8_t *d_w = dev(w), *d_c = zeros<uint8_t>(bk::sparse_expert_bytes(L) * NE);
+        std::vector<unsigned long long> tab(NE);
+        for (int e = 0; e < NE; ++e) tab[e] = (unsigned long long) (d_w + (size_t) e * L.bytes);
+        auto* d_tab = dev(tab);
+        bk::sparse_expert_pack(L, d_tab, NE, d_c, st);
+        for (int rows = 1; rows <= 6; ++rows) {
+            const int pairs = rows * k;
+            std::vector<int32_t> ids;
+            for (int r = 0; r < rows; ++r) {
+                std::vector<int32_t> p(NE);
+                for (int e = 0; e < NE; ++e) p[e] = e;
+                std::shuffle(p.begin(), p.end(), g);
+                ids.insert(ids.end(), p.begin(), p.begin() + k);
+            }
+            auto x = rnd((size_t) rows * LT, -1, 0.6f, 21 + rows);
+            float *d_x = dev(x), *d_a = zeros<float>((size_t) pairs * LT), *d_b = zeros<float>((size_t) pairs * LT);
+            int32_t *d_ids = dev(ids), *d_st = zeros<int32_t>(NE + 1), *d_ng = zeros<int32_t>(1), *d_dst = zeros<int32_t>(pairs),
+                    *d_tok = zeros<int32_t>(pairs);
+            auto* d_ptr = zeros<unsigned long long>(NE);
+            uint8_t *d_q = zeros<uint8_t>((size_t) rows * LT / 32 * 36), *d_s = zeros<uint8_t>(bk::native_expert_scratch_bytes(pairs, FF));
+            bk::native_quantize_q8_1(d_x, d_q, LT, rows, st);
+            bk::moe_plan(d_ids, rows, k, NE, d_tab, d_ptr, d_st, d_ng, d_dst, d_tok, st);
+            for (const bool sparse : {false, true}) {
+                L.down_cols = sparse ? d_c : nullptr, L.pair_ids = d_ids;
+                bk::native_expert_grouped(L, d_ptr, d_st, d_ng, d_dst, d_tok, std::min(pairs, NE), pairs, d_q, d_s, sparse ? d_b : d_a, st);
+            }
+            hipStreamSynchronize(st);
+            expect(host(d_a, (size_t) pairs * LT) == host(d_b, (size_t) pairs * LT), "sparse_expert_down: the bits of native_expert_grouped");
+            for (void* p : {(void*) d_x, (void*) d_a, (void*) d_b, (void*) d_ids, (void*) d_st, (void*) d_ng, (void*) d_dst, (void*) d_tok,
+                            (void*) d_ptr, (void*) d_q, (void*) d_s})
+                hipFree(p);
+        }
+        for (void* p : {(void*) d_w, (void*) d_c, (void*) d_tab}) hipFree(p);
+    }
+    hipStreamDestroy(st);
+}
+#endif
+
 int main() {
+#if defined(BASALT_ROCM)
+    test_sparse_down();
+#endif
     int n = 0;
     if (hipGetDeviceCount(&n) != hipSuccess || n == 0) {
         std::printf("mistral5_kernels_parity: no GPU\n");

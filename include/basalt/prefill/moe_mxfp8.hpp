@@ -18,8 +18,9 @@ constexpr int kBlockTokens = 128;
 /// then UE8M0 block scales [rows][cols / 32] (padded to 16 bytes).
 size_t act_bytes(int64_t rows, int64_t cols);
 
-/// Plans 128-row GEMM blocks per expert into blk_off[0..n] (n <= 1024).
-void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream);
+/// Plans 128-row GEMM blocks per expert into blk_off[0..n] (n <= 1024), and into blk_at, when given, 16 bytes for each of `blocks`
+/// blocks: which expert's rows it takes (Product::blk_at).
+void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream, void* blk_at = nullptr, int64_t blocks = 0);
 inline int64_t max_blocks(int64_t rows, int n) { return (rows + kBlockTokens - 1) / kBlockTokens + n; }
 
 /// Quantizes `rows` FP32 rows (`ld` floats apart) into MXFP8 activation planes (E4M3 codes + UE8M0 per-32 scales).
@@ -48,6 +49,17 @@ struct BlobTable {
 /// queues behind the copy engine's expert copies (as a host-to-device copy would).
 void write_table(const BlobTable& t, unsigned long long* dst, void* stream);
 
+// What a product's first `cols` columns go on to be in its epilogue (run with conv_fits): each column's causal convolution over its
+// last 4 rows (w [cols][4]) and SiLU, the first `norm_cols` of them L2-normed 128 at a time, into out [rows][cols]. Every kConvTile
+// rows the first 3 are left for the caller, and dst gets only the raw rows those and a later call need: 3 at each end of a tile.
+struct ConvOut {
+    const float* w = nullptr;
+    float* out = nullptr;
+    int cols = 0, norm_cols = 0;
+};
+constexpr int kConvTile = 128;
+bool conv_fits(int64_t w_rows, const ConvOut& c);
+
 struct Product {
     const uint8_t* base = nullptr;      ///< expert 0's blob; expert j is at base + j * stride
     size_t stride = 0;
@@ -59,6 +71,7 @@ struct Product {
     int64_t act_rows = 0;               ///< rows in `act` (tokens for GATHER, pairs otherwise)
     const int32_t* bounds = nullptr;    ///< [n + 1] expert row bounds
     const int32_t* blk_off = nullptr;   ///< [n + 1] from plan_blocks (128-row GEMM blocks per expert)
+    const void* blk_at = nullptr;       ///< optional: plan_blocks' table of the blocks, in place of a search of blk_off
     int64_t blocks = 0;                 ///< max GEMM blocks (max_blocks(pairs, n))
     const int32_t* ids = nullptr;       ///< GATHER: row i reads act row ids[i]; null: row i reads act row i
     const int32_t* dst_ids = nullptr;   ///< optional output scatter: row i writes dst[dst_ids[i] * ld_dst]
@@ -78,6 +91,6 @@ struct Product {
     float relu2_cap = 0.0f;
 };
 
-void run(const Product& p, void* stream);
+void run(const Product& p, void* stream, const ConvOut* conv = nullptr);
 
 }  // namespace basalt::prefill::mxfp8

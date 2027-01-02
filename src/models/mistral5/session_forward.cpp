@@ -12,7 +12,9 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/sparse_down.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/host_wait.hpp"
 #include "models/mistral5/prompt.hpp"
 
 #include <cmath>
@@ -58,11 +60,11 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true);
         } else {
-            const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+            const uint64_t key = ((uint64_t) keys << 17) | ((uint64_t) ex->off_card() << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
-            } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
+            } else if (!replays() || direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                 body(w_, rows, head, keys, true);
             } else {
@@ -106,6 +108,12 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, boo
         return;
     }
     if (quantize) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
+#if defined(BASALT_ROCM)
+    if (m.cols && rows <= 2 * bk::kSparseCols) {
+        bk::sparse_mxfp8_mmvq(m.cols, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
+        return;
+    }
+#endif
     bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
 }
 
@@ -125,7 +133,10 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     const int E = g_.n_embd;
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
-    mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
+    const prefill::mxfp8::ConvOut fused{b.gdp.conv, w.conv, (int) cc, s.q_cols() + s.k_cols()};
+    const bool conv_done = !window && s.conv == 4 && prompt_rows(rows) && prefill::mxfp8::conv_fits(P, fused);
+    if (conv_done) prompt_->mx8(b.gdp.in, w.xa, rows, w.proj, stream_, &fused);
+    else mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
     const bool batch = !segs_.empty();
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
@@ -148,7 +159,11 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
         }
     } else {
-        gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, nullptr, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
+        if (conv_done)
+            gdp_conv_prep_edges(w.proj, P, b.gdp.conv, cst, rows, prefill::mxfp8::kConvTile, s, w.conv, ab, lab, b.gdp.a_log,
+                                b.gdp.dt_bias, stream_);
+        else
+            gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, nullptr, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
         gdp_conv_commit(w.proj, P, 0, cst, 1, rows, s, stream_);
         gdp_gram(w.conv, ab, lab, rows, s, stream_);
         gdp_scan_prompt(w.conv, ab, lab, st, st, rows, s, w.go, stream_);
@@ -196,12 +211,17 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
     const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
-        const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
+        const int64_t lb = prompt_rows(rows) ? (int64_t) idx_short_list_bytes(kb) : 0;   // a row's bytes of the short list, if that serves
+        const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, lb ? w.score_cap * 4 / lb : w.score_cap / std::max<int64_t>(kb, 1)));
         for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {   // the scores' scratch holds a pass
             const int n = std::min(pass, row0 + nrows - r0);
-            idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores,
-                       kb, stream_);
-            idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel, w.top_scr, stream_);
+            if (lb) {
+                idx_short_list(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, g_.top_k, sc, kb, w.scores, w.sel, stream_);
+            } else {
+                idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores,
+                           kb, stream_);
+                idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel, w.top_scr, stream_);
+            }
             if (prompt_rows(rows))   // a prompt chunk: a block per row, no chunk scratch
                 sdsa_attend_rows(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc,
                                  w.att + (size_t) r0 * qd, stream_);
@@ -289,6 +309,7 @@ void Session::decode_experts(Work& w, const MoeWeights& mw, int rows, bool ring)
     bk::moe_plan(w.ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
+    L.down_cols = m_.expert_cols(mw.layer), L.pair_ids = w.ids;
     const int pairs = rows * k;
     bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
                               w.ex_scr, w.ex_rows, stream_);
@@ -322,7 +343,18 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int p
     struct Write {
         const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
     } pend;
-    const auto step = [&](StreamRead a, StreamRead b, int n) {
+    const auto step = [&](StreamRead a, StreamRead b, int n, bool sdsa = false) {
+        if (prompt_rows(rows) && a.out != w.hn) {   // straight into the products' formats; the indexer's norm takes FP32
+            PromptPath::StepIn in[2];
+            const StreamRead* rd[2] = {&a, &b};
+            for (int j = 0; j < n; ++j) {
+                const bool xa = rd[j]->out == w.xa;
+                in[j] = {rd[j]->logit, rd[j]->norm, rd[j]->out, xa && sdsa, xa, rd[j]->out == w.xr};
+            }
+            prompt_->step({pend.u, pend.u2, pend.write, pend.retain}, in, n, rows, stream_);
+            pend = {};
+            return;
+        }
         const StreamRead rd[2] = {a, b};
         stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
         pend = {};
@@ -343,7 +375,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int p
             return;
         }
         if (b.moe.layer >= 0) {
-            step({b.moe.read, b.moe.norm, w.xr, nullptr}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
+            step({b.moe.read, b.moe.norm, w.xr, nullptr}, {b.attn.read, b.attn_norm, w.xa, xq}, 2, b.b.kind != Kind::Gdp);
             if (fork) {   // the routed experts beside the mixer
                 hipEventRecord(fork_ev_, stream_);
                 hipStreamWaitEvent(side_, fork_ev_, 0);
@@ -358,7 +390,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int p
                 moe_start(w, b.moe, w.xr, rows, true);
             }
         } else {
-            step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
+            step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1, b.b.kind != Kind::Gdp);
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);

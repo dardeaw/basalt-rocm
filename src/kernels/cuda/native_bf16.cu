@@ -82,8 +82,50 @@ struct G12Mmv {
     const uint16_t* w[2];
     float* y[2];
     int64_t ldy[2];
-    int n0, n_in, n_tok;
+    int n0, n_in, n_tok, n1;
 };
+
+// The same products with every activation on each lane, R rows a wave: a wave covers a whole 256-weight piece, so each weight
+// is read once, and it starts at its own piece: rows 6 KiB apart read in step would queue at two of the memory's channels.
+template <int NT>
+__global__ void __launch_bounds__(256) bf16_mmv_wide_kernel(const G12Mmv a) {
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    constexpr int R = 4;
+    const int at0 = ((int) blockIdx.x * 8 + wave) * R, m = at0 >= a.n0, r0 = at0 - (m ? a.n0 : 0);
+    if (m && r0 >= a.n1) return;
+    const float* x = a.x + 8 * lane;
+    const uint16_t* w0 = a.w[m] + (size_t) r0 * a.n_in + 8 * lane;
+    float acc[NT][R] = {};
+    const int pieces = a.n_in / 256;
+    for (int s = 0, p = (at0 / R) % pieces; s < pieces; ++s, p = p + 1 == pieces ? 0 : p + 1) {
+        MmvU4 wv[R];
+        MmvF4 xv[NT][2];
+        const size_t at = (size_t) p * 256;
+#pragma unroll
+        for (int r = 0; r < R; ++r) wv[r] = *(const __attribute__((address_space(1))) MmvU4*) (w0 + (size_t) r * a.n_in + at);
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) xv[t][h] = *(const __attribute__((address_space(1))) MmvF4*) (x + (size_t) t * a.ldx + at + 4 * h);
+#pragma unroll
+        for (int i = 0; i < 8; ++i)
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const float v = f32_from_bf16((uint16_t) (wv[r][i >> 1] >> (16 * (i & 1))));
+#pragma unroll
+                for (int t = 0; t < NT; ++t) acc[t][r] = __fmaf_rn(v, xv[t][i >> 2][i & 3], acc[t][r]);
+            }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            float v = acc[t][r];
+#pragma unroll
+            for (int o : {4, 2, 1, 8, 16}) v += __shfl_xor_sync(0xffffffffffffffffULL, v, o);
+            if (lane == 0) a.y[m][(size_t) t * a.ldy[m] + r0 + r] = v;
+        }
+}
 
 // ONE: a single activation, its 32 pieces of 8 weights on one wave; else 4 activations by 8 pieces on each of 4 waves. The
 // pieces' sums add in one order in both, so an activation alone has the bits it has beside others.
@@ -141,7 +183,16 @@ __global__ void __launch_bounds__(ONE ? 32 : 128) g12_bf16_mmv_kernel(const G12M
 bool g12_bf16_mmv(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t ldy0, int64_t n0, const uint16_t* w1, float* y1,
                   int64_t ldy1, int64_t n1, int64_t n_in, int n_tok, hipStream_t st) {
     if (n_tok < 1 || n_tok > 4 || n_in % 256 != 0 || n0 % 4 != 0 || n1 % 4 != 0) return false;
-    const G12Mmv a{x, ldx, {w0, w1}, {y0, y1}, {ldy0, ldy1}, (int) n0, (int) n_in, n_tok};
+    const G12Mmv a{x, ldx, {w0, w1}, {y0, y1}, {ldy0, ldy1}, (int) n0, (int) n_in, n_tok, (int) n1};
+#if defined(BASALT_GFX11)
+    const auto wide = [&](auto nt) {
+        launch_pdl(bf16_mmv_wide_kernel<decltype(nt)::value>, dim3((unsigned) ((n0 + n1 + 31) / 32)), dim3(256), 0, st, a);
+    };
+    if (n_tok == 1) wide(std::integral_constant<int, 1>{});
+    else if (n_tok == 2) wide(std::integral_constant<int, 2>{});
+    else if (n_tok == 3) wide(std::integral_constant<int, 3>{});
+    else wide(std::integral_constant<int, 4>{});
+#else
     const dim3 grid((unsigned) ((n0 + n1) / 4));
     const auto go = [&](auto g) {
         if (n_tok == 1) launch_pdl(g12_bf16_mmv_kernel<true, decltype(g)::value>, grid, dim3(32), 0, st, a);
@@ -150,6 +201,7 @@ bool g12_bf16_mmv(const float* x, int64_t ldx, const uint16_t* w0, float* y0, in
     if (n_in / 256 % 3 == 0) go(std::integral_constant<int, 3>{});
     else if (n_in / 256 % 2 == 0) go(std::integral_constant<int, 2>{});
     else go(std::integral_constant<int, 1>{});
+#endif
     const hipError_t e = hipGetLastError();
     if (e != hipSuccess) throw std::runtime_error(std::string("g12_bf16_mmv launch: ") + hipGetErrorString(e));
     return true;
