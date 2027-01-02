@@ -33,8 +33,17 @@ float from_bf16(uint16_t b) {
     std::memcpy(&f, &u, 4);
     return f;
 }
-uint16_t to_f16(float f) { return __half_as_ushort(__float2half_rn(f)); }
-float from_f16(uint16_t b) { return __half2float(__ushort_as_half(b)); }
+uint16_t to_f16(float f) {
+    const __half h = __float2half_rn(f);
+    uint16_t b;
+    std::memcpy(&b, &h, 2);
+    return b;
+}
+float from_f16(uint16_t b) {
+    __half h;
+    std::memcpy(&h, &b, 2);
+    return __half2float(h);
+}
 
 // a reference for the attention of one row over `cells` of a cache (given as floats)
 std::vector<double> ref_attend(const std::vector<float>& qcur, const std::vector<float>& cache, const std::vector<int>& cells, int h,
@@ -407,6 +416,56 @@ void test_mla_long() {
     hipFree(work);
 }
 
+// A chunk of rows whose cell counts sit on and around the attention's tiles, one row without a cell (the sink alone), one over more
+// cells than a selection holds; and a row's output whatever the rows beside it.
+void test_chunk_edges() {
+    for (int heads : {32, 64}) {
+        MlaArgs a;
+        a.heads = heads;
+        const std::vector<int32_t> counts = {1, 0, 2, 15, 16, 17, 31, 32, 33, 48, 511, 512, 2051};
+        const int W = a.rank + a.rope, T = (int) counts.size(), cap = 2100;
+        std::vector<float> qcur = randn((size_t) T * heads * W, 0.5f), sinks = randn(heads), cache = randn((size_t) cap * W, 0.7f);
+        std::vector<uint16_t> half(cache.size());
+        for (size_t i = 0; i < cache.size(); ++i) {
+            half[i] = to_f16(cache[i]);
+            cache[i] = from_f16(half[i]);
+        }
+        std::vector<int32_t> firsts(T);
+        std::vector<double> ref;
+        for (int t = 0; t < T; ++t) {
+            firsts[t] = std::min(3 * t, cap - counts[t]);
+            std::vector<int> list(counts[t]);
+            for (int j = 0; j < counts[t]; ++j) list[j] = firsts[t] + j;
+            const std::vector<float> qrow(qcur.begin() + (size_t) t * heads * W, qcur.begin() + (size_t) (t + 1) * heads * W);
+            for (int h = 0; h < heads; ++h) {
+                const std::vector<double> o = ref_attend(qrow, cache, list, h, a, sinks[h]);
+                ref.insert(ref.end(), o.begin(), o.end());
+            }
+        }
+        float *dq = dev(qcur), *ds = dev(sinks), *dlat = devf((size_t) T * heads * a.rank);
+        uint16_t* dc = dev(half);
+        int32_t *df = dev(firsts), *dn = dev(counts);
+        void* work = nullptr;
+        hipMalloc(&work, mla_attend_work_bytes(heads, cap, T));
+        hipMemset(work, 0, mla_attend_work_bytes(heads, cap, T));
+        RowSpans rs;
+        rs.firsts = df;
+        rs.counts = dn;
+        mla_attend(dq, dc, rs, T, ds, a, 0, cap, work, dlat, nullptr);
+        const std::vector<float> got = host(dlat, (size_t) T * heads * a.rank);
+        report(heads == 32 ? "mla_attend chunk edges, 32" : "mla_attend chunk edges, 64", got, ref, 1e-3);
+        rs.firsts = df + 2;
+        rs.counts = dn + 2;
+        const size_t row = (size_t) heads * a.rank;
+        mla_attend(dq + (size_t) 2 * heads * W, dc, rs, T - 2, ds, a, 0, cap, work, dlat, nullptr);
+        const std::vector<float> less = host(dlat, (T - 2) * row);
+        const bool same = std::memcmp(less.data(), got.data() + 2 * row, less.size() * 4) == 0;
+        std::printf("%-30s %s\n", "  row independence", same ? "bitwise" : "FAIL");
+        failures += !same;
+        hipFree(dq); hipFree(ds); hipFree(dlat); hipFree(dc); hipFree(df); hipFree(dn); hipFree(work);
+    }
+}
+
 // Microbench of a window's attention kernels at the model's geometry (the weights rotate through more than the L2 holds):
 // time per call and bandwidth over the bytes each must read.
 void bench_mla() {
@@ -482,6 +541,26 @@ void bench_mla() {
             std::printf("bench: attend %d heads, %d cells, %d rows: %.1f us (%.0f GB/s of the cells)\n", heads, n, T, u, bytes / u / 1e3);
         }
         hipFree(work);
+        {   // a prompt's chunk of rows
+            const int R = 256, rows_cap = 4096;
+            float *q = dev(randn((size_t) R * heads * W, 0.3f)), *out = devf((size_t) R * heads * a.rank);
+            std::vector<int32_t> f(R), c(R, n), list((size_t) R * stride);
+            for (int t = 0; t < R; ++t) {
+                f[t] = t;
+                for (int j = 0; j < stride; ++j) list[(size_t) t * stride + j] = (j * 2 + t % 2) % rows_cap;
+            }
+            int32_t *gf = dev(f), *gc = dev(c), *gl = dev(list);
+            RowSpans r;
+            r.firsts = gf;
+            r.counts = gc;
+            if (!ring) {
+                r.cells = gl;
+                r.cells_stride = stride;
+            }
+            const double u = timed(10, [&](int) { mla_attend(q, (const uint16_t*) wp, r, R, sk, a, ring ? rows_cap : 0, maxc, nullptr, out, st); });
+            std::printf("bench: attend %d heads, %d cells, %d rows: %.1f us (%.2f us a row)\n", heads, n, R, u, u / R);
+            hipFree(q); hipFree(out); hipFree(gf); hipFree(gc); hipFree(gl);
+        }
     }
     hipFree(wp);
     hipStreamDestroy(st);

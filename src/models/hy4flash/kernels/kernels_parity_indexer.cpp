@@ -96,8 +96,8 @@ void test_indexer() {
         rsc[p] = t;
     }
     report("idx_scores", sc, rsc, 1e-5);
-    {   // the tensor-core scores of 3 rows (different pool counts) against the same reference
-        const int rows = 3, pc[3] = {NP, NP / 2 + 3, 100};
+    for (const int rows : {3, 11}) {   // the tensor-core scores of a window's and a chunk's rows (different pool counts) against the same reference
+        const int pc[11] = {NP, NP / 2 + 3, 100, 1, 15, 16, 17, 64, 65, NP - 1, 129};
         std::vector<float> q3, w3;
         std::vector<int32_t> meta3;
         for (int r = 0; r < rows; ++r) {

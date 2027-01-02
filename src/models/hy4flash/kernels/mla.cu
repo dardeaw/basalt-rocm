@@ -5,6 +5,7 @@
 #include "basalt/kernels/mma_f16.cuh"
 #include "basalt/kernels/mqa_chunk.cuh"
 #include "basalt/models/hy4flash/kernels.hpp"
+#include "wmma.cuh"
 
 #include <hip/hip_bf16.h>
 #include <hip/hip_fp16.h>
@@ -827,7 +828,16 @@ template <> struct RowOf<uint16_t> { using T = RowF16; };
 template <> struct RowOf<uint8_t> { using T = RowFp8; };
 
 // 16-head groups a block of the tensor-core kernel takes: 2 when the heads come in 32s
-int mma_groups(int heads) { return heads % 32 == 0 ? 2 : 1; }
+// and the card gives a block that much shared memory (two groups' is more than an AMD work group can have)
+int mma_groups(int heads) {
+#if defined(BASALT_ROCM)
+    static_assert(mma_smem<1>() <= 65536, "a work group's shared memory");
+    (void) heads;
+    return 1;
+#else
+    return heads % 32 == 0 ? 2 : 1;
+#endif
+}
 
 int chunks_of(int max_cells) { return std::max(1, (max_cells + mqa::kChunk - 1) / mqa::kChunk); }
 size_t counters_bytes(int heads) { return ((size_t) kAttTok * (heads / 8) * 4 + 255) & ~(size_t) 255; }
@@ -857,6 +867,14 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
     hipStream_t st = (hipStream_t) stream;
     if constexpr (!std::is_same_v<C, float>) {
         if (n_tok > kAttTok && a.heads % 16 == 0) {   // a chunk of rows; a window keeps the kernel below
+#if defined(HY4_WMMA)
+            if (a.heads % kHwHeads == 0) {
+                attend_wmma_kernel<C><<<dim3(a.heads / kHwHeads, n_tok), 256, 0, st>>>(qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride, r.fill,
+                                                                                       sinks, a.heads, a.scale, ring, o_lat);
+                if (!stream) hipStreamSynchronize(nullptr);
+                return;
+            }
+#endif
             const int g = mma_groups(a.heads);
             static std::atomic<bool> raised[64][2];
             int dev = 0;

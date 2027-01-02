@@ -574,6 +574,7 @@ int main() {
     test_fp8();
     test_query();
     test_mla_long();
+    test_chunk_edges();
     test_fp8_chunk();
     test_mmq_dense();
     test_mmq_expert(12, "mmq experts Q4_K");

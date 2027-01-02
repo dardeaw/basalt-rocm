@@ -3,6 +3,7 @@
 // the keys of 4 positions, the rotation of the indexer's heads, the relu score of every pooled key and the selection of
 // the best pools.
 #include "basalt/models/hy4flash/kernels.hpp"
+#include "wmma.cuh"
 #include "volta/volta_compat.cuh"  // basalt-volta
 
 #include <hip/hip_fp16.h>
@@ -664,7 +665,11 @@ void idx_scores_rows(const float* q, const float* w, const uint16_t* pooled, con
         } else {
             const int gy = (rows + 7) / 8;
             const int p_blk = max_pool >= 65536 ? 512 : max_pool >= 16384 ? 256 : 128;
+#if defined(HY4_WMMA)
+            scores_wmma_kernel<<<dim3((max_pool + p_blk - 1) / p_blk, gy), 256, 0, st>>>(q, w, pooled, meta, rows, p_blk, stride, scores);
+#else
             scores_mma_tiled_kernel<8, 64><<<dim3((max_pool + p_blk - 1) / p_blk, gy), 256, 0, st>>>(q, w, ph, meta, rows, p_blk, stride, scores);
+#endif
         }
         if (!stream) hipStreamSynchronize(nullptr);
         return;

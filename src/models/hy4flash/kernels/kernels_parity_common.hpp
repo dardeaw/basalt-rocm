@@ -107,6 +107,7 @@ void test_mla();
 void test_fp8();
 void test_query();
 void test_mla_long();
+void test_chunk_edges();
 void bench_mla();
 void test_fp8_chunk();
 // kernels_parity_indexer.cpp
