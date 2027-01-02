@@ -61,6 +61,16 @@ All notable ROCm/HIP (`gfx1200`/`gfx1201`) port milestones, performance optimiza
 | code | 91 |
 | HTML | 96 |
 
+- 125B: every MTP draft after the first now continues from the one before it. On ROCm they all started from the same row, so most were rejected. With faster hyper-connection reads on RDNA3.5, decode gains up to 74% (Radeon 8060S, ROCm 7.2.4, `basalt serve --kv int8 --drafter mtp --max-running 1 --max-context 32768`, temperature 0, one run, tok/s):
+
+| decode, up to 512 tokens | before | now |
+|---|---:|---:|
+| code | 46.5 | 80.8 |
+| JSON | 44.6 | 68.0 |
+| HTML | 48.0 | 67.3 |
+| Chinese | 40.5 | 56.8 |
+| story | 39.6 | 41.9 |
+
 - Mistral 5 Nano: the recurrence could read a row another wave had already written, on RDNA3 and RDNA4. It no longer can.
 - ROCm: the engine waits for the driver to have released VRAM back before it allocates again. An allocation made too early had the driver move part of the expert cache away while the card still used it, and every later answer was `<unk>`.
 - RDNA3 decode: the DFlash2 drafter's small products have their own kernel, about 7 to 1.8 ms a round.
