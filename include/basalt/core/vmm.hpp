@@ -65,7 +65,10 @@ hipError_t set_async(void* dst, int value, size_t n, hipStream_t stream);
 /// Backs `[va, va + bytes)` with a new physical allocation on the current device, readable and writable by it.
 /// Returns the handle (0 on failure). `out_of_memory`, when given, is set when the failure was the device lacking the
 /// memory and nothing was allocated or mapped; any other failure may leave the range in an unknown state.
-unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory = nullptr);
+/// `visible` false leaves the mapping unseen by the shaders until `make_visible`: a run of mappings calls it once at its end.
+unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory = nullptr, bool visible = true);
+/// Shaders see every mapping made so far. On CUDA they always do.
+void make_visible();
 /// Unmaps what `map` mapped there and frees its physical memory.  The caller has made sure no work reads it.
 bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle);
 /// A physical allocation of `bytes` on the current device, mapped nowhere yet (0 on failure): one backing that
@@ -73,7 +76,7 @@ bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle);
 /// the memory is freed once every mapping of it is gone too.
 unsigned long long create(uint64_t bytes, bool* out_of_memory = nullptr);
 /// Maps the first `bytes` of `handle` at `va`, readable and writable by the current device.
-bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle);
+bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle, bool visible = true);
 /// Unmaps `[va, va + bytes)` without releasing any handle (the mapping's reference goes with it).
 bool unmap_only(uint8_t* va, uint64_t bytes);
 bool release(unsigned long long handle);

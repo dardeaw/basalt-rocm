@@ -1,5 +1,6 @@
 #include "hip/hip_runtime.h"
 #include "experts.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -99,7 +100,7 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
     const bool sent = grp_mapped && experts.chunk.ids_sent;
     if (sent) {}   // copied ahead of the shared expert
     else if (grp_mapped) copy_i32(m.grp_dev, m.ids, T * K, m.cs);
-    else if (hipMemcpyAsync(m.ids_host.data(), m.ids, (size_t) T * K * sizeof(int32_t), hipMemcpyDeviceToHost, m.cs) != hipSuccess) {
+    else if (basalt::core::vmm::copy_async(m.ids_host.data(), m.ids, (size_t) T * K * sizeof(int32_t), hipMemcpyDeviceToHost, m.cs) != hipSuccess) {
         err = "prefill: cannot read expert IDs";
         return false;
     }
@@ -170,8 +171,8 @@ bool Prefill::Run::Chunk::Experts::Group::group() {
         copy_i32(m.src_dev, m.grp_dev + 2 * m.grp_tk, T * K, m.cs);
     } else {
         const size_t bytes = (size_t) T * K * sizeof(int32_t);
-        if (hipMemcpyAsync(m.slot_dev, slot_h, bytes, hipMemcpyHostToDevice, m.cs) != hipSuccess ||
-            hipMemcpyAsync(m.src_dev, src_h, bytes, hipMemcpyHostToDevice, m.cs) != hipSuccess) {
+        if (basalt::core::vmm::copy_async(m.slot_dev, slot_h, bytes, hipMemcpyHostToDevice, m.cs) != hipSuccess ||
+            basalt::core::vmm::copy_async(m.src_dev, src_h, bytes, hipMemcpyHostToDevice, m.cs) != hipSuccess) {
             err = "prefill: cannot submit expert row indexes";
             return false;
         }

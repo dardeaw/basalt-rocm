@@ -156,7 +156,7 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
     size_t mapped = 0;
     for (uint64_t off = start; off < want;) {
         const uint64_t chunk = std::min(step_, want - off);
-        const unsigned long long h = vmm::map(base_ + off, chunk, &out_of_memory_);
+        const unsigned long long h = vmm::map(base_ + off, chunk, &out_of_memory_, false);
         if (!h) {   // any failure but a clean out-of-memory may leave the range mapped untracked
             while (mapped > 0) {
                 const Extent& e = extents_.back();
@@ -172,6 +172,7 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
         ++mapped;
         off += chunk;
     }
+    vmm::make_visible();
     bool idle = false;
     if (!clear_extent(base_ + start, n, idle, (hipStream_t) stream)) {
         err = "cannot initialize the array's new backing";
@@ -230,7 +231,7 @@ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err
             err = out_of_memory_ ? "out of device memory for the array" : "the array's new backing could not be created";
             return false;
         }
-        if (!vmm::map_handle(base_ + start + i * gran_, gran_, h)) {
+        if (!vmm::map_handle(base_ + start + i * gran_, gran_, h, false)) {
             res.give(h);
             undo();
             unusable_ = true;   // a failed map may leave the range in an unknown state
@@ -239,6 +240,7 @@ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err
         }
         extents_.push_back({start + i * gran_, gran_, h});
     }
+    vmm::make_visible();
     bool idle = false;
     if (!clear_extent(base_ + start, n, idle, (hipStream_t) stream)) {
         if (!idle) unusable_ = true;   // work may still touch the pages: they stay mapped and recorded
@@ -248,6 +250,16 @@ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err
     }
     backed_ = start + n;
     return true;
+}
+
+bool ElasticArray::own_mappings() const { return base_ && !plain_ && !borrowed_ && reservoir_ == nullptr; }
+
+bool ElasticArray::trims_whole_only() const {
+#if defined(BASALT_ROCM)
+    return own_mappings();
+#else
+    return false;
+#endif
 }
 
 void ElasticArray::trim(uint64_t bytes, KvReservoir*) {

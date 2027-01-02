@@ -219,6 +219,7 @@ bool KvArena::unmap(int64_t cells, std::string& err) {
         while (keep > 0 && a.extents[keep - 1].off >= want) --keep;
         if (keep == a.extents.size()) continue;
         const uint64_t cut = a.extents[keep].off;
+        if (kept_whole(a, cut)) continue;   // its cells stay backed as they are, as those below a cut inside a mapping do
         if (!flat_) {
             a.range->trim(cut, reservoir_);   // waits for the device first
             if (const uint64_t left = a.range->backed(); left > cut) {
@@ -242,8 +243,19 @@ uint64_t KvArena::unmap_bytes(int64_t cells) const {
     for (const Array& a : arrays_) {
         const uint64_t want = need(a, cells);
         // the same walk as `unmap`: from the back, while a mapping starts at or above the cut
-        for (auto it = a.extents.rbegin(); it != a.extents.rend() && it->off >= want; ++it) b += it->bytes;
+        uint64_t gone = 0, cut = 0;
+        for (auto it = a.extents.rbegin(); it != a.extents.rend() && it->off >= want; ++it) gone += it->bytes, cut = it->off;
+        if (gone > 0 && !kept_whole(a, cut)) b += gone;
     }
+    return b;
+}
+
+bool KvArena::kept_whole(const Array& a, uint64_t cut) const { return !flat_ && cut > 0 && a.range->trims_whole_only(); }
+
+uint64_t KvArena::own_bytes() const {
+    uint64_t b = 0;
+    for (const Array& a : arrays_)
+        if (!flat_ && a.range->own_mappings()) b += a.mapped();
     return b;
 }
 

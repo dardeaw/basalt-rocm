@@ -1,4 +1,5 @@
 #include "run.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -23,8 +24,11 @@ bool Prefill::Run::Chunk::inputs() {
     // inputs) would be ahead of it there - the layer would wait for a whole layer of experts before its first kernel
     // ---- the QSA step records of every position in the chunk
     for (int64_t t = 0; t < T; ++t) basalt::kernels::qsa_step_fill(m.steps_host.data() + t * basalt::kernels::kStepCount, p0 + t, s);
-    hipMemcpyAsync(m.steps_dev, m.steps_host.data(), (size_t) T * basalt::kernels::kStepCount * 4,
-                    hipMemcpyHostToDevice, m.cs);
+    if (basalt::core::vmm::copy_async(m.steps_dev, m.steps_host.data(), (size_t) T * basalt::kernels::kStepCount * 4,
+                                     hipMemcpyHostToDevice, m.cs) != hipSuccess) {
+        err = "prefill: the step records' upload failed";
+        return false;
+    }
     // a chunk whose PLE gather is done (read ahead during the previous chunk) lands its rows here too, ahead of the expert
     // stream's copies: queued after them on the one H2D engine, the rows' upload would wait for all the experts they
     // started (the first chunk's gather is still running: its rows land before layer 1)
@@ -34,7 +38,7 @@ bool Prefill::Run::Chunk::inputs() {
     // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
     // previous stage handed on
     if (owner.hand_in_ != nullptr) {
-        if (hipMemcpyAsync(m.R, owner.hand_in_ + (size_t) c0 * D, (size_t) T * D * 4, hipMemcpyHostToDevice, m.cs) !=
+        if (basalt::core::vmm::copy_async(m.R, owner.hand_in_ + (size_t) c0 * D, (size_t) T * D * 4, hipMemcpyHostToDevice, m.cs) !=
             hipSuccess) {
             err = "prefill: the layer split's hand-off upload failed";
             return false;
@@ -56,7 +60,7 @@ bool Prefill::Run::Chunk::inputs() {
         else m.tok_host[(size_t) t] = (int32_t) tok;
     }
     const auto gather_text_run = [&](int64_t t, int64_t k) -> bool {
-        if (hipMemcpyAsync(m.tok_dev + t, m.tok_host.data() + t, (size_t) k * sizeof(int32_t), hipMemcpyHostToDevice,
+        if (basalt::core::vmm::copy_async(m.tok_dev + t, m.tok_host.data() + t, (size_t) k * sizeof(int32_t), hipMemcpyHostToDevice,
                             m.cs) != hipSuccess) {
             err = "prefill: the token id upload failed";
             return false;
@@ -83,7 +87,7 @@ bool Prefill::Run::Chunk::inputs() {
         if (row) {
             int64_t k = 1;
             while (t + k < T && owner.embd_rows[p0 + t + k] == row + (size_t) k * (size_t) N) ++k;
-            if (hipMemcpyAsync(m.emb + t * N, row, (size_t) k * (size_t) N * 4, hipMemcpyHostToDevice, m.cs) != hipSuccess) {
+            if (basalt::core::vmm::copy_async(m.emb + t * N, row, (size_t) k * (size_t) N * 4, hipMemcpyHostToDevice, m.cs) != hipSuccess) {
                 err = "prefill: the image embedding upload failed";
                 return false;
             }

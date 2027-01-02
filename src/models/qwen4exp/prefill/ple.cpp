@@ -1,5 +1,6 @@
 #include "hip/hip_runtime.h"
 #include "run.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
@@ -87,7 +88,7 @@ bool Prefill::Run::Chunk::ple_land(bool side) {
     };
     if (side && (!check(hipEventRecord(m.ple_go, m.cs), "record start") ||
                  !check(hipStreamWaitEvent(m.copy, m.ple_go), "wait for start"))) return false;
-    if (!check(hipMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], bytes, hipMemcpyHostToDevice, up), "copy") ||
+    if (!check(basalt::core::vmm::copy_async(m.ple_emb, m.ple_emb_host[ple_buf], bytes, hipMemcpyHostToDevice, up), "copy") ||
         !check(hipEventRecord(m.ple_copied[ple_buf], up), "record completion")) return false;
     if (c0 + T < n) {
         // the other buffer's upload (a chunk ago) is done before the SSD thread refills it

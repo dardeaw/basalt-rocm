@@ -1,5 +1,7 @@
 #include "hip/hip_runtime.h"
 // src/models/qwen4exp/serve/memory.cpp - memory operations for the persistent engine.
+#include "../reserve_floor.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
@@ -73,7 +75,7 @@ bool Engine::home_given_up(int64_t live, std::string& e) {
     if (!src.homes_take(give, e, dst)) return false;
     for (size_t k = 0; k < give.size(); ++k) {
         const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(give[k].first, give[k].second);
-        if (hipMemcpyAsync(dst[k], xcache.device_slot(slots[k]), bytes, hipMemcpyDeviceToHost, 0) != hipSuccess) {
+        if (basalt::core::vmm::copy_async(dst[k], xcache.device_slot(slots[k]), bytes, hipMemcpyDeviceToHost, 0) != hipSuccess) {
             e = std::string("copying an expert to RAM failed: ") + hipGetErrorString(hipGetLastError());
             (void) hipDeviceSynchronize();   // queued copies stop writing before their regions are freed
             (void) hipGetLastError();
@@ -104,9 +106,10 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
     const bool bare = cmd.find_first_not_of(' ', 4) == std::string::npos;
     const long long reserve = bare ? (long long) o.vram_reserve_mib : std::strtoll(cmd.c_str() + 4, &end, 10);
     if (!bare && (end == cmd.c_str() + 4 || reserve < 0)) { e = "expected: VRAM [reserve_mib]"; return false; }
-    if (reserve < vram_floor_mib() && !for_sleep) {
-        e = "VRAM: a reserve below " + std::to_string(vram_floor_mib()) + " MiB is too small for what is allocated "
-            "after loading; the smallest safe value is " + std::to_string(vram_floor_mib());
+    const int floor = bare ? vram_floor_mib() : reserve_floor_mib(vram_floor_mib());   // the start's own may be a small card's
+    if (reserve < floor && !for_sleep) {
+        e = "VRAM: a reserve below " + std::to_string(floor) + " MiB is too small for what is allocated "
+            "after loading; the smallest safe value is " + std::to_string(floor);
         return false;
     }
     // a layer split: each card's cache and its rows of the residency table are its own, and this command walks CUDA0's

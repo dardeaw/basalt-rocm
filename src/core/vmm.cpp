@@ -366,7 +366,13 @@ bool release_range(uint8_t* va, uint64_t bytes) {
     return false;
 }
 
-unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
+void make_visible() {
+#if defined(BASALT_ROCM)
+    flush_tlb();
+#endif
+}
+
+unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory, bool visible) {
     if (out_of_memory) *out_of_memory = false;
     const Fns& v = fns();
     if (!v.ok) return 0;
@@ -400,9 +406,7 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
 #endif
         return 0;
     }
-#if defined(BASALT_ROCM)
-    flush_tlb();
-#endif
+    if (visible) make_visible();
     return (unsigned long long) h;
 }
 
@@ -441,7 +445,7 @@ unsigned long long create(uint64_t bytes, bool* out_of_memory) {
     return r == hipSuccess ? (unsigned long long) h : 0;
 }
 
-bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {
+bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle, bool visible) {
     const Fns& v = fns();
     if (!v.ok || handle == 0) return false;
     const hipDeviceptr_t p = reinterpret_cast<hipDeviceptr_t>(va);
@@ -451,9 +455,7 @@ bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     access.location.id = current_device();
     access.flags = hipMemAccessFlagsProtReadWrite;
     if (v.set_access(p, (size_t) bytes, &access, 1) == hipSuccess) {
-#if defined(BASALT_ROCM)
-        flush_tlb();
-#endif
+        if (visible) make_visible();
         return true;
     }
     v.unmap(p, (size_t) bytes);

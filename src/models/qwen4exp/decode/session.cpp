@@ -1,5 +1,6 @@
 #include "hip/hip_runtime.h"
 // src/models/qwen4exp/decode/session.cpp - the session's state layout, KV mapping, zeroing and copying.
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "session_internal.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
@@ -288,12 +289,20 @@ bool session_kv_map(SessionState& s, int64_t cells, std::string& err) {
 }
 
 bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err) {
-    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
-        if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena)
-            if (!a->unmap(cells, err)) return false;
-    for (KvArena* a : s.kv_extra)
-        if (!a->unmap(cells, err)) return false;
-    return true;
+    const VramRelease released;
+    uint64_t gone = 0;
+    const auto cut = [&](KvArena& a) {
+        const uint64_t before = a.own_bytes();
+        const bool ok = a.unmap(cells, err);
+        gone += before - std::min(before, a.own_bytes());
+        return ok;
+    };
+    bool ok = true;
+    for (int64_t j = 0; ok && s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) ok = cut(*a);
+    for (KvArena* a : s.kv_extra) ok = ok && cut(*a);
+    if (gone > 0) released.wait(gone);   // what is allocated next must not find the card full
+    return ok;
 }
 
 uint64_t session_kv_unmap_bytes(const SessionState& s, int64_t cells) {

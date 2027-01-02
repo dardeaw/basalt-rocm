@@ -1,5 +1,6 @@
 #include "hip/hip_runtime.h"
 // src/models/qwen4exp/serve/prompt_split.cpp - request prompt_split operations.
+#include "basalt/core/vmm.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -127,7 +128,7 @@ bool PromptRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool&
         std::fill(st.res.begin(), st.res.end(), basalt::core::kNotResident);
         std::copy(r.begin() + (std::ptrdiff_t) (st.l0 * rt_.g.n_expert), r.begin() + (std::ptrdiff_t) (st.l1 * rt_.g.n_expert),
                   st.res.begin() + (std::ptrdiff_t) (st.l0 * rt_.g.n_expert));
-        if (hipMemcpyAsync(w_at, st.image, (size_t) st.image_bytes, hipMemcpyHostToDevice, st.stream) !=
+        if (basalt::core::vmm::copy_async(w_at, st.image, (size_t) st.image_bytes, hipMemcpyHostToDevice, st.stream) !=
             hipSuccess) {
             e = std::string("prompt split: the weights' upload: ") + hipGetErrorString(hipGetLastError());
             give_back_all();

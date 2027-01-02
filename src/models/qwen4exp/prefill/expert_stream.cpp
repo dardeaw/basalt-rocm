@@ -1,5 +1,6 @@
 #include "hip/hip_runtime.h"
 #include "experts.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -71,6 +72,10 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     const uint8_t* b = pinned ? m.src->blob(l, e) : nullptr;
     if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
     const size_t ebytes = (size_t) lay.blob_size(l, e);
+    const auto upload_failed = [&] {
+        err = std::string("prefill: an expert's upload failed: ") + hipGetErrorString(hipGetLastError());
+        return false;
+    };
     if (via != nullptr) {
         if (m.stage_live[sl]) wait_event(m.copy, m.used[m.used_of[sl]], 0);
         if (peer_async) m.peer_stage.copy(m.stage_dev[sl], via, ebytes, m.copy);
@@ -79,14 +84,15 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     } else if (pinned) {
         // DMA straight from the page-locked arena: the copy stream only waits for the slot
         if (m.stage_live[sl]) wait_event(m.copy, m.used[m.used_of[sl]], 0);
-        hipMemcpyAsync(m.stage_dev[sl], b, ebytes, hipMemcpyHostToDevice, m.copy);
+        if (basalt::core::vmm::copy_async(m.stage_dev[sl], b, ebytes, hipMemcpyHostToDevice, m.copy) != hipSuccess) return upload_failed();
         ++owner.stats_.experts_dma;
     } else {
         // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
         const uint8_t* hb = m.stager->wait(job_of[j]);
         if (m.stage_live[sl]) wait_event(m.copy, m.used[m.used_of[sl]], 0);
-        hipMemcpyAsync(m.stage_dev[sl], hb, ebytes, hipMemcpyHostToDevice, m.copy);
+        const bool sent = basalt::core::vmm::copy_async(m.stage_dev[sl], hb, ebytes, hipMemcpyHostToDevice, m.copy) == hipSuccess;
         m.stager->issued_one(job_of[j], m.copy);
+        if (!sent) return upload_failed();
     }
     hipEventRecord(m.copied[sl], m.copy);
     m.stage_live[sl] = true;

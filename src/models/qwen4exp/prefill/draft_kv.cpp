@@ -1,6 +1,7 @@
 #include "hip/hip_runtime.h"
 #include "state.hpp"
 #include "layout.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -126,12 +127,12 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
         const int64_t nb = std::min(B, n - b0), c0 = cell0 + b0;
         for (int64_t i = 0; i < nb; ++i) tk[(size_t) i] = next_tokens[b0 + i];
         const int32_t bh[4] = {0, (int32_t) nb, 0, (int32_t) (nb * g.hc)};
-        if (q8 && hipMemcpyAsync(bnd, bh, sizeof bh, hipMemcpyHostToDevice, m.cs) != hipSuccess) {
+        if (q8 && basalt::core::vmm::copy_async(bnd, bh, sizeof bh, hipMemcpyHostToDevice, m.cs) != hipSuccess) {
             hipStreamSynchronize(m.cs);
             err = "prefill: the draft bounds' upload failed";
             return false;
         }
-        if (hipMemcpyAsync(tok, tk.data(), (size_t) nb * 4, hipMemcpyHostToDevice, m.cs) != hipSuccess) {
+        if (basalt::core::vmm::copy_async(tok, tk.data(), (size_t) nb * 4, hipMemcpyHostToDevice, m.cs) != hipSuccess) {
             hipStreamSynchronize(m.cs);
             err = "prefill: the draft tokens' upload failed";
             return false;
@@ -152,7 +153,11 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
         rms_rows(emb, w_ne, nb, Nn, Nn, EPS, m.cs);
         if (!q8) to_f16(emb, en16, nb * Nn, m.cs);
         proj(emb, en16, w_fe, e2, nb, Nn, Nn, 0);
-        hipMemcpyAsync(hn, R_rows + (size_t) b0 * HCN, (size_t) nb * HCN * 4, hipMemcpyDefault, m.cs);   // (or pinned host rows)
+        if (basalt::core::vmm::copy_async(hn, R_rows + (size_t) b0 * HCN, (size_t) nb * HCN * 4, hipMemcpyDefault, m.cs) != hipSuccess) {   // (or pinned host rows)
+            hipStreamSynchronize(m.cs);
+            err = "prefill: copying the draft layer's rows failed";
+            return false;
+        }
         rms_rows(hn, w_nh, nb, HCN, HCN, EPS, m.cs);
         if (!q8) to_f16(hn, hn16, nb * HCN, m.cs);
         proj(hn, hn16, w_fh, h2, nb * g.hc, Nn, Nn, 1);   // every stream through fc_hidden

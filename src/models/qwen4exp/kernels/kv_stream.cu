@@ -368,12 +368,12 @@ void kv_ring_save(const QsaAttnPools& slots, const KvHostPools& host, int fmt, i
 }
 
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
-                        const QsaShapes& s, void* stream) {
+                        const QsaShapes& s, void* stream, KvStageCopy copy) {
     if (n_blocks <= 0) return;
     const Runs r = runs_of(stage, host, fmt, s);
     for (int a = 0; a < r.n; ++a)
-        if (hipMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), hipMemcpyDefault,
-                            (hipStream_t) stream) != hipSuccess)
+        if ((copy != nullptr ? copy : hipMemcpyAsync)(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), hipMemcpyDefault,
+                                                      (hipStream_t) stream) != hipSuccess)
             check("stage");
 }
 

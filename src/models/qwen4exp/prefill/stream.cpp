@@ -1,5 +1,6 @@
 #include "hip/hip_runtime.h"
 #include "run.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -22,7 +23,7 @@ using namespace detail;
 bool Prefill::Run::Chunk::publish_route(int64_t layer) {
     if (!route_snapshot.counts) return true;
     const size_t stride = (size_t) g.n_expert, offset = (size_t) layer * stride;
-    if (hipMemcpyAsync(route_snapshot.counts + offset, m.hist + offset, stride * sizeof(uint32_t),
+    if (basalt::core::vmm::copy_async(route_snapshot.counts + offset, m.hist + offset, stride * sizeof(uint32_t),
                         hipMemcpyDeviceToHost, cs) != hipSuccess) {
         err = "prefill: could not read routing counts";
         return false;
@@ -144,14 +145,14 @@ bool Prefill::Run::Chunk::start_stream() {
                         else hipMemcpyPeerAsync(m.stage_dev[sl], m.device, en.pdev, remote_device, bytes, m.copy);
                         ++iss_dma;
                     } else if (en.job < 0) {
-                        hipMemcpyAsync(m.stage_dev[sl], en.blob, bytes, hipMemcpyHostToDevice, m.copy);
+                        if (basalt::core::vmm::copy_async(m.stage_dev[sl], en.blob, bytes, hipMemcpyHostToDevice, m.copy) != hipSuccess) a_failed.store(true);
                         ++iss_dma;
                     } else {
                         const uint8_t* hb = m.stager->wait(en.job);
 #if defined(BASALT_ROCM)
                         if (!m.stager->dropped(en.job))
 #endif
-                        hipMemcpyAsync(m.stage_dev[sl], hb, bytes, hipMemcpyHostToDevice, m.copy);
+                        if (basalt::core::vmm::copy_async(m.stage_dev[sl], hb, bytes, hipMemcpyHostToDevice, m.copy) != hipSuccess) a_failed.store(true);
                         m.stager->issued_one(en.job, m.copy);
                     }
                 }

@@ -35,6 +35,7 @@
 //   - hands out items through an atomic counter (items differ in size: their routed rows), and prefetches the next
 //     item's first weights into L2 while the current one runs.
 // Same math as above, rounded in another order: the products agree to the last bits, H's int8 codes almost always.
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
 #include "volta/volta_compat.cuh"  // basalt-volta
 
@@ -296,7 +297,7 @@ void experts_native(const Batch& b, const NativeGeom& g_in, int n_expert, int64_
     int* ctr = nullptr;
     if (v2_gu || v2_d) {
         ctr = v2_counters(scratch, n, n_expert);
-        ck(hipMemsetAsync(ctr, 0, 2 * sizeof(int), s), "v2 counters");
+        ck(basalt::core::vmm::set_async(ctr, 0, 2 * sizeof(int), s), "v2 counters");
         static std::atomic<bool> said{false};
         if (!said.exchange(true))
             basalt::log::info("basalt", "prompt experts on the v2 native kernels");

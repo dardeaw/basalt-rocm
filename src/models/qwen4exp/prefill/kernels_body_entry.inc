@@ -134,7 +134,7 @@ bool gr_up_mix_h(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, 
     int* bad = (int*) (b + o_bad);
     const hipStream_t st = (hipStream_t) stream;
     static const bool cmp = [] { const char* e = std::getenv("BASALT_UPMIX_CMP"); return e && e[0] == '1'; }();
-    hipMemsetAsync(bad, 0, 4 * sizeof(int), st);
+    basalt::core::vmm::set_async(bad, 0, 4 * sizeof(int), st);
     uh_code_kernel<<<(unsigned) ((T + 7) / 8), 256, 0, st>>>(lo16, T, lh, ls, bad, cmp ? bad + 2 : nullptr);
     uh_code_kernel<<<(unsigned) ((D + 7) / 8), 256, 0, st>>>(w_up, (int64_t) D, wh, ws, bad + 1, cmp ? bad + 3 : nullptr);
     check("uh_code");
@@ -151,7 +151,7 @@ bool gr_up_mix_h(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, 
             cap = T * N;
         }
         if (!stats) hipMalloc(&stats, 64);
-        hipMemsetAsync(stats, 0, 64, st);
+        basalt::core::vmm::set_async(stats, 0, 64, st);
         gr_up_mix_h_hmma_kernel<<<g8, UV::kThreads, UV_SMEM, st>>>(lh, ls, wh, ws, bad, true, R, rs, w_norm, buf, nullptr,
                                                                    nullptr, T);
         gr_up_mix_kernel<uint16_t><<<grid, 256, UM_SMEM, st>>>(lo16, w_up, R, rs, w_norm, buf + T * N, nullptr, nullptr,
@@ -159,8 +159,8 @@ bool gr_up_mix_h(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R, 
         uh_cmp_kernel<<<320, 256, 0, st>>>(buf, buf + T * N, T * N, stats);
         unsigned h[16];
         int hb[4] = {0, 0, 0, 0};
-        hipMemcpyAsync(h, stats, 64, hipMemcpyDeviceToHost, st);
-        hipMemcpyAsync(hb, bad, 4 * sizeof(int), hipMemcpyDeviceToHost, st);
+        basalt::core::vmm::copy_async(h, stats, 64, hipMemcpyDeviceToHost, st);
+        basalt::core::vmm::copy_async(hb, bad, 4 * sizeof(int), hipMemcpyDeviceToHost, st);
         hipStreamSynchronize(st);
         double sd[2];
         unsigned long long nd;

@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -10,7 +11,7 @@ using namespace detail;
 bool Prefill::Run::Chunk::Experts::finish() {
     if (cpu_fut.valid()) {   // CPU share: its rows into Dm's tail
         const bool ready = cpu_fut.get();
-        if (!ready || hipMemcpyAsync(m.Dm + (size_t) (T * K - rows_cpu) * N, m.cpu_rows,
+        if (!ready || basalt::core::vmm::copy_async(m.Dm + (size_t) (T * K - rows_cpu) * N, m.cpu_rows,
                                       (size_t) rows_cpu * N * sizeof(float), hipMemcpyHostToDevice, m.cs) != hipSuccess) {
             if (peer_now) {
                 std::string jerr;

@@ -1,5 +1,6 @@
 #include "hip/hip_runtime.h"
 #include "experts.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -66,7 +67,7 @@ bool Prefill::Run::Chunk::Experts::Group::prepare_products() {
             int32_t* bh = m.grp_host + 3 * m.grp_tk;
             std::memcpy(bh, m.bounds_host.data(), m.bounds_host.size() * 4);
             copy_i32(m.bounds_dev, m.grp_dev + 3 * m.grp_tk, (int64_t) m.bounds_host.size(), m.cs);
-        } else if (hipMemcpyAsync(m.bounds_dev, m.bounds_host.data(), m.bounds_host.size() * sizeof(int32_t),
+        } else if (basalt::core::vmm::copy_async(m.bounds_dev, m.bounds_host.data(), m.bounds_host.size() * sizeof(int32_t),
                                    hipMemcpyHostToDevice, m.cs) != hipSuccess) {
             err = "prefill: cannot submit expert row bounds";
             return false;
@@ -187,12 +188,12 @@ bool Prefill::Run::Chunk::Experts::Group::compute_mmq(size_t j, const uint8_t* b
     if (!in_place) {   // the zeroed tail after the group's last expert (see MMQ_TAIL)
 #if defined(BASALT_ROCM)
         if (mmq::read_past_bytes(mmq_gt, N) > 0 || mmq::read_past_bytes(mmq_ut, N) > 0)
-            hipMemsetAsync(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, m.cs);
+            basalt::core::vmm::set_async(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, m.cs);
         if (mmq::read_past_bytes(mmq_dt, FF) > 0)
-            hipMemsetAsync(m.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, m.cs);
+            basalt::core::vmm::set_async(m.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, m.cs);
 #else
-        hipMemsetAsync(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, m.cs);
-        hipMemsetAsync(m.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, m.cs);
+        basalt::core::vmm::set_async(m.grp_gu + (size_t) ngx * mmq_gub, 0, MMQ_TAIL, m.cs);
+        basalt::core::vmm::set_async(m.grp_d + (size_t) ngx * mmq_db, 0, MMQ_TAIL, m.cs);
 #endif
     }
     // GU is indexed by the layer's absolute row (the gate/up product's bounds), H by the group's.  Without GU and H

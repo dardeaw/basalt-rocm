@@ -1,6 +1,7 @@
 #include "hip/hip_runtime.h"
 // src/models/qwen4exp/serve/prompt_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
+#include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -120,7 +121,8 @@ void PromptRead::free_own(PfPart& p) {
     if (p.own == nullptr) return;
     const basalt::core::OnDevice on(p.dev);
     (void) hipDeviceSynchronize();
-    (void) hipFree(p.own);
+    const basalt::core::VramRelease released;
+    if (hipFree(p.own) == hipSuccess) released.wait(p.own_bytes);   // what is allocated next must not find the card full
     rt_.repro_prompt_note(p.cache, 0);
     p.own = nullptr;
     p.own_bytes = 0;
@@ -604,7 +606,7 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
                         const size_t nbytes = (size_t) (n * HCN) * sizeof(float);
                         {
                             const basalt::core::OnDevice on(rt_.stages.back()->dev);
-                            if (hipMemcpy(rt_.rows_host_, R_rows_in + (size_t) (off * HCN), nbytes, hipMemcpyDeviceToHost) != hipSuccess) {
+                            if (basalt::core::vmm::copy(rt_.rows_host_, R_rows_in + (size_t) (off * HCN), nbytes, hipMemcpyDeviceToHost) != hipSuccess) {
                                 (void) hipGetLastError();
                                 ce = "mtp prefill: copying the rows off the last stage failed";
                                 return false;

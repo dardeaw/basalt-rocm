@@ -153,6 +153,7 @@ struct Prefill::Run::Chunk {
     // the compute stream has recorded that it is done with it: the same results.
     std::atomic<size_t> a_issued{0}, a_consumed{0};
     std::atomic<bool> a_stop{false};
+    std::atomic<bool> a_failed{false};   // a copy was refused: the chunk read stale experts and finish() fails it
     double iss_ms = 0;
     int64_t iss_streamed = 0, iss_dma = 0;
     struct RouteSnapshot {

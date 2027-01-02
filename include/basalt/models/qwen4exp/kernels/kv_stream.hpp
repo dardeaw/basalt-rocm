@@ -92,9 +92,11 @@ void kv_ring_save(const QsaAttnPools& slots, const KvHostPools& host, int fmt, i
                   const QsaShapes& s, void* stream);
 
 /// Copy the first `n_blocks` blocks of the host copy into a fully resident (identity-layout) pool: the prompt
-/// path's staging of one layer. Not capturable (DMA).
+/// path's staging of one layer. Not capturable (DMA). `copy`: what copies a run, for a pool that may cross separately
+/// reserved memory (core::vmm::copy_async); null is hipMemcpyAsync.
+using KvStageCopy = hipError_t (*)(void* dst, const void* src, size_t n, hipMemcpyKind kind, hipStream_t stream);
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
-                        const QsaShapes& s, void* stream);
+                        const QsaShapes& s, void* stream, KvStageCopy copy = nullptr);
 
 struct KvStreamCounters {
     uint64_t misses = 0, lookups = 0, calls = 0;

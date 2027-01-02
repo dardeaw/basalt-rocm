@@ -9,6 +9,7 @@
 #pragma once
 #if defined(BASALT_ROCM)
 
+#include "basalt/core/vmm.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_source.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -91,7 +92,7 @@ public:
             uint8_t* dst = src.spare_take(l, off, e);
             if (dst != nullptr && off >= src.homes_from()) { src.spare_return(l, off); dst = nullptr; }   // a region that may go
             if (dst == nullptr) { ++free_; continue; }
-            if (hipMemcpyAsync(dst, cache.device_slot(slot), (size_t) bytes, hipMemcpyDeviceToHost, s) != hipSuccess) {
+            if (basalt::core::vmm::copy_async(dst, cache.device_slot(slot), (size_t) bytes, hipMemcpyDeviceToHost, s) != hipSuccess) {
                 src.spare_return(l, off);
                 ++free_;
                 ok = false;

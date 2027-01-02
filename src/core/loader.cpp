@@ -1,5 +1,6 @@
 #include "hip/hip_runtime.h"
 // src/core/loader.cpp - see loader.hpp.
+#include "basalt/core/vmm.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/direct_staging.hpp"
 
@@ -754,7 +755,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 const uint8_t* src = it.from + t.off;
                 hipError_t e = hipSetDevice(it.from_device);
                 if (e == hipSuccess)
-                    e = it.host != nullptr ? hipMemcpyAsync(it.host + t.off, src, (size_t) t.len, hipMemcpyDeviceToHost, ds->stream)
+                    e = it.host != nullptr ? vmm::copy_async(it.host + t.off, src, (size_t) t.len, hipMemcpyDeviceToHost, ds->stream)
                                            : hipMemcpyPeerAsync((uint8_t*) it.dev + t.off, it.device, src, it.from_device,
                                                                  (size_t) t.len, ds->stream);
                 if (e != hipSuccess) { fail(std::string("copy from device ") + std::to_string(it.from_device) + ": " + hipGetErrorString(e)); break; }
@@ -786,7 +787,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 }
                 const hipError_t e = hipSetDevice(it.device) != hipSuccess
                                           ? hipErrorInvalidDevice
-                                          : hipMemcpyAsync((uint8_t*) it.dev + out_off, src, (size_t) out_len,
+                                          : vmm::copy_async((uint8_t*) it.dev + out_off, src, (size_t) out_len,
                                                             hipMemcpyHostToDevice, ds->stream);
                 if (e != hipSuccess) { fail(std::string("copy to device ") + std::to_string(it.device) + ": " + hipGetErrorString(e)); break; }
                 (void) hipEventRecord(ds->ev[s], ds->stream);

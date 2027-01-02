@@ -31,7 +31,7 @@ inline constexpr VramReserveDefault kQwen4A3bReserve = {
     "qwen4exp-a3b", 544, 544,
     "the graphs, the hit scratch and the head beside an expert cache that already counts what loads after it, where a "
     "full card fails an allocation; a driver that pages device memory keeps qwen4exp's",
-    "544 on Qwen4-35B-A3B (700 on Windows and WSL2, which page device memory), also lowered to 300 on a card with too few slots"};
+    "544 on Qwen4-35B-A3B (700 on Windows, WSL2 and a discrete AMD card, whose drivers move device memory), also lowered to 300 on a card with too few slots"};
 
 /// The reserve an unset value shrinks to on a card the default leaves too few expert slots (qwen4exp).
 inline constexpr int kQwen4expSmallCardReserveMib = 300;

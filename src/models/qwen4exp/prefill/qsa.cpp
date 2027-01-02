@@ -1,5 +1,6 @@
 #include "hip/hip_runtime.h"
 #include "run.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -79,7 +80,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (staged) {
         basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
                                             core::qsa_kv_format(st),
-                                            (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+                                            (p0 + s.page_size - 1) / s.page_size, s, m.cs, basalt::core::vmm::copy_async);
     }
     const basalt::kernels::KvHostPools* host_w = &st.host;
     if (m.qsa_bf16) {   // the default int8 / FP16 KV or NVFP4
@@ -255,7 +256,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (const char* dump = std::getenv("BASALT_QSA_DUMP")) {
         std::vector<int32_t> ids((size_t) (T * m.cap));
         hipStreamSynchronize((hipStream_t) m.cs);
-        if (hipMemcpy(ids.data(), m.sel_ids, ids.size() * sizeof(int32_t), hipMemcpyDeviceToHost) == hipSuccess) {
+        if (basalt::core::vmm::copy(ids.data(), m.sel_ids, ids.size() * sizeof(int32_t), hipMemcpyDeviceToHost) == hipSuccess) {
             if (FILE* f = std::fopen(dump, "ab")) {
                 const int64_t head[4] = {(int64_t) qsa_index, p0, (int64_t) T, (int64_t) m.cap};
                 std::fwrite(head, sizeof head, 1, f);

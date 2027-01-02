@@ -455,7 +455,7 @@ int cache_size(Context& context) {
                 return fatal_start_error(err);
             }
             if (!auto_cache || attempt - failed >= 6) break;
-            hipMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());
+            (void) basalt::core::vmm::set_async(xcache.device_slot(0), 0, (size_t) xcache.bytes(), nullptr);
             hipDeviceSynchronize();
             const int64_t want = (int64_t) o.vram_reserve_mib << 20;
             const size_t rt_floor = std::min((size_t) want, basalt::core::kPagedRuntimeFloor);

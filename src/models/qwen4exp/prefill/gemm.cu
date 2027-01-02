@@ -2,6 +2,7 @@
 #include <vector>
 #include "volta/volta_compat.cuh"  // basalt-volta
 // src/models/qwen4exp/prefill/gemm.cu - see include/basalt/models/qwen4exp/prefill/gemm.hpp.
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
@@ -480,7 +481,7 @@ void Gemm::warm_ple_products(int64_t rows) {
             void *W = tmp, *X = tmp + plan.wb, *ws = tmp + plan.wb + plan.xb + plan.yb;
             float* Y = (float*) (tmp + plan.wb + plan.xb);
             const float alpha = 1.0f, beta = 0.0f;
-            hipMemsetAsync(tmp, 0, plan.wb + plan.xb, st);
+            basalt::core::vmm::set_async(tmp, 0, plan.wb + plan.xb, st);
             hipblasSetStream(h, st);
             hipblasSetWorkspace(h, ws, plan.wsb);
             for (const int64_t n : {HD, E})

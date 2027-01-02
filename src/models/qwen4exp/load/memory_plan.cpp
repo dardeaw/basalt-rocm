@@ -3,6 +3,8 @@
 // the main card before it sizes the expert cache, the cache from what is left, the elastic KV's tail, the peers' experts as
 // the start deals them, or each card's layers and cache at the start's layer split, and the host's share, all from the
 // pack's metadata and small sections.
+#include "../reserve_floor.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/core/expert_cache.hpp"
@@ -475,9 +477,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.role = "main";
     c.free = ask.cards[0].free;
     c.total = ask.cards[0].total;
-    const bool a3b = shape_of(g) == kA3bShape && !platform::gpu_memory_pages();
+    const bool a3b = shape_of(g) == kA3bShape && !core::device_memory_moves();
     const program::VramReserve reserve = program::resolve_vram_reserve(
-        o.vram_reserve_given, o.vram_reserve_mib, a3b ? kQwen4A3bReserve.mib : kQwen4expReserve.mib, 0);
+        o.vram_reserve_given, o.vram_reserve_mib, a3b ? kQwen4A3bReserve.mib : kQwen4expReserve.mib, reserve_floor_mib(0));
     c.reserve = (uint64_t) reserve.mib * kMiB;
 
     // the weights the start lays out before the cache (read_pack)

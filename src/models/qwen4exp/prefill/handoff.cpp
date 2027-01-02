@@ -1,4 +1,5 @@
 #include "run.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
@@ -17,6 +18,10 @@ int Prefill::Run::Chunk::finish() {
         owner.stats_.ms_experts_host += iss_ms;
         owner.stats_.experts_streamed += iss_streamed;
         owner.stats_.experts_dma += iss_dma;
+        if (a_failed.load()) {
+            err = "prefill: an expert's upload failed";
+            return -1;
+        }
     }
     owner.stats_.tokens += T;
     // the rows leave the chunk in FP32: to the next stage, to the chunk callback, or kept for the next run
@@ -31,7 +36,7 @@ int Prefill::Run::Chunk::finish() {
         }
         // The current hand-off slot was used two chunks ago.
         float* h = m.hand[owner.hand_buf_];
-        if (hipMemcpyAsync(h, m.R, (size_t) T * D * 4, hipMemcpyDeviceToHost, m.cs) != hipSuccess ||
+        if (basalt::core::vmm::copy_async(h, m.R, (size_t) T * D * 4, hipMemcpyDeviceToHost, m.cs) != hipSuccess ||
             hipStreamSynchronize(m.cs) != hipSuccess) {
             err = std::string("prefill: the layer split's hand-off: ") + hipGetErrorString(hipGetLastError());
             return -1;

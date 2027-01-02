@@ -1,4 +1,5 @@
 #include "hip/hip_runtime.h"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
@@ -187,7 +188,7 @@ int decode(Context& context) {
             if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
             const auto copy_back = [&](int32_t layer, int32_t out, int32_t slot, uint8_t* dst) -> bool {
                 const size_t nbytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(layer, out);
-                return hipMemcpyAsync(dst, xcache.device_slot(slot), nbytes,
+                return basalt::core::vmm::copy_async(dst, xcache.device_slot(slot), nbytes,
                                        hipMemcpyDeviceToHost, adapt_stream) == hipSuccess;
             };
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, copy_back,
@@ -201,7 +202,7 @@ int decode(Context& context) {
                 const uint8_t* b = srcp->blob(s.layer, s.in);
                 // asynchronous: the copies run while the MTP drafts; the next window waits for them
                 if (slot < 0 || b == nullptr ||
-                    hipMemcpyAsync(xcache.device_slot(slot), b, (size_t) basalt::kernels::cpu::expert_layout().blob_size(s.layer, s.in),
+                    basalt::core::vmm::copy_async(xcache.device_slot(slot), b, (size_t) basalt::kernels::cpu::expert_layout().blob_size(s.layer, s.in),
                                     hipMemcpyHostToDevice, adapt_stream) != hipSuccess) {
                     if (!pending.empty()) {
                         hipEventRecord(adapt_ev, adapt_stream);

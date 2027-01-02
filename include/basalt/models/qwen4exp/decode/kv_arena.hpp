@@ -91,10 +91,13 @@ public:
     /// mapped stays and `err` says why.
     bool map(int64_t cells, std::string& err);
     /// Gives back the backing past the first `cells` cells, as far as whole mappings allow (a mapping that also holds
-    /// cells below `cells` stays).  Waits for the device first.
+    /// cells below `cells` stays).  Waits for the device first.  An array whose memory the driver frees only as a whole
+    /// (ElasticArray::trims_whole_only) keeps its cells unless `cells` is 0.
     bool unmap(int64_t cells, std::string& err);
     /// The bytes `unmap(cells)` would release: whole mappings only, the same cut as `unmap`. 0: it changes nothing.
     uint64_t unmap_bytes(int64_t cells) const;
+    /// The mapped bytes that go to the driver, not to a reservoir or another arena's range, when they are given back.
+    uint64_t own_bytes() const;
 
 private:
     struct Extent { uint64_t off, bytes; };   // one mapping: what a `map` backed up to a grid line, the unit `unmap` gives back
@@ -109,6 +112,7 @@ private:
     };
     uint64_t need(const Array& a, int64_t cells) const;
     void recount();
+    bool kept_whole(const Array& a, uint64_t cut) const;
     std::vector<Array> arrays_;
     int64_t pages_ = 0;
     int64_t page_cells_ = 0;

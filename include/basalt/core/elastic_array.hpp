@@ -40,6 +40,10 @@ public:
     /// Nothing is released when the device cannot be confirmed idle or the array's backing is uncertain.
     /// With an active `reservoir` the pages go back to it (the floor first, the driver above it).
     void trim(uint64_t bytes, KvReservoir* reservoir = nullptr);
+    /// The backing is the array's own mappings in a range of its own: trim(0) gives it to the driver.
+    bool own_mappings() const;
+    /// A trim to more than 0 bytes gives nothing back: the driver frees this array's memory only with its whole range.
+    bool trims_whole_only() const;
     /// False once a new extent's map, clear or release could not be confirmed: the array is not grown or trimmed again.
     bool usable() const { return !unusable_; }
     /// The last ensure failed only because the device lacked the memory (nothing was mapped).

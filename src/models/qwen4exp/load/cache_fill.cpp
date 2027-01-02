@@ -316,7 +316,7 @@ int cache_fill(Context& context) {
                 return 1;
             }
             if (attempt - failed >= 6) break;
-            hipMemset(st.cache.device_slot(0), 0, (size_t) st.cache.bytes());
+            (void) basalt::core::vmm::set_async(st.cache.device_slot(0), 0, (size_t) st.cache.bytes(), nullptr);
             hipDeviceSynchronize();
             size_t fb_after = 0, tb_after = 0;
             basalt::core::gpu_mem_info(&fb_after, &tb_after);

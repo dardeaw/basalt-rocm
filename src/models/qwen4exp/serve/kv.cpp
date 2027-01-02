@@ -1,5 +1,6 @@
 #include "hip/hip_runtime.h"
 // src/models/qwen4exp/serve/kv.cpp - kv operations.
+#include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -244,7 +245,7 @@ bool Engine::move_routed_below(int64_t first, const char* why, std::string& e,
                 kind = hipMemcpyHostToDevice;
                 ++from_ram;
             }
-            if (hipMemcpyAsync(xcache.device_slot(t.to), from, (size_t) lay.blob_size(l, t.hot), kind, adapt_stream) !=
+            if (basalt::core::vmm::copy_async(xcache.device_slot(t.to), from, (size_t) lay.blob_size(l, t.hot), kind, adapt_stream) !=
                 hipSuccess) {
                 e = std::string("moving an expert out of the cache's tail: ") + hipGetErrorString(hipGetLastError());
                 return false;

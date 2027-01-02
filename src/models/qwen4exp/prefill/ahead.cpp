@@ -1,4 +1,5 @@
 #include "run.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -53,7 +54,10 @@ void Prefill::Run::Chunk::copy_ahead(int64_t L) {
         if (bl == nullptr) continue;
         const int sl = STAGE + b * ahead_n + k++;
         if (m.stage_live[sl]) hipStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-        hipMemcpyAsync(m.stage_dev[sl], bl, (size_t) lay0.blob_size(L, e), hipMemcpyHostToDevice, m.copy);
+        if (basalt::core::vmm::copy_async(m.stage_dev[sl], bl, (size_t) lay0.blob_size(L, e), hipMemcpyHostToDevice, m.copy) != hipSuccess) {
+            (void) hipGetLastError();   // not ahead: copied after the routing
+            continue;
+        }
         hipEventRecord(m.copied[sl], m.copy);
         m.stage_live[sl] = true;
         slot_of[(size_t) e] = sl;

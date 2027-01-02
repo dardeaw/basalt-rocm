@@ -2,6 +2,8 @@
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
 #include <hip/hip_runtime.h>
 
+#include "../reserve_floor.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/diag.hpp"
@@ -254,10 +256,11 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     constexpr int kPairMib0 = serve::kPipeReserveMib;
     {   // the unset value is the model's default spare: Qwen4-35B-A3B's own where a full card fails an allocation (a
         // driver that pages device memory stalls well above the floor, so it keeps qwen4exp's)
-        const bool a3b_default = a3b_pack && !basalt::platform::gpu_memory_pages();
+        const bool a3b_default = a3b_pack && !basalt::core::device_memory_moves();
         const basalt::program::VramReserve reserve = basalt::program::resolve_vram_reserve(
             o.vram_reserve_given, o.vram_reserve_mib,
-            a3b_default ? basalt::models::kQwen4A3bReserve.mib : basalt::models::kQwen4expReserve.mib, vram_floor_mib());
+            a3b_default ? basalt::models::kQwen4A3bReserve.mib : basalt::models::kQwen4expReserve.mib,
+            basalt::models::qwen4exp::reserve_floor_mib(vram_floor_mib()));
         basalt::program::log_vram_reserve("basalt generate", reserve);
         o.vram_reserve_mib = reserve.mib;
     }

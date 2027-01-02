@@ -1,5 +1,6 @@
 #include "hip/hip_runtime.h"
 // src/models/qwen4exp/serve/tiers.cpp - tiers operations for the persistent engine.
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
@@ -389,7 +390,7 @@ bool Engine::adapt() {
         const basalt::core::OnDevice on(gs ? gs->dev : -1);
         staged_on.push_back(gs ? gs->dev : -1);
         const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(layer, out);
-        if (hipMemcpyAsync(dst, c.device_slot(slot), bytes,
+        if (basalt::core::vmm::copy_async(dst, c.device_slot(slot), bytes,
                             hipMemcpyDeviceToHost, gs ? gs->adapt_stream : adapt_stream) != hipSuccess) return false;
         if (timing) adapt_out_bytes.fetch_add(bytes, std::memory_order_relaxed);
         return true;
@@ -416,7 +417,7 @@ bool Engine::adapt() {
         const basalt::core::OnDevice on(gs ? gs->dev : -1);
         const size_t bytes = (size_t) basalt::kernels::cpu::expert_layout().blob_size(s.layer, s.in);
         if (slot < 0 || b == nullptr ||
-            hipMemcpyAsync(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b, bytes,
+            basalt::core::vmm::copy_async(gs ? gs->cache.device_slot(slot) : xcache.device_slot(slot), b, bytes,
                             hipMemcpyHostToDevice, gs ? gs->adapt_stream : adapt_stream) != hipSuccess) {
             basalt::log::error("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
                          (int) s.layer, (int) slot, hipGetErrorString(hipGetLastError()));
@@ -535,7 +536,7 @@ bool Engine::xq_round() {
             uint8_t* dst = src.spare_take(s.lout, off, s.out);
             if (dst == nullptr) { ++n_noplace; return true; }   // no free place: a later round
             const size_t bytes = (size_t) lay.blob_size(s.lout, s.out);
-            if (hipMemcpyAsync(dst, xcache.device_slot(slot), bytes,
+            if (basalt::core::vmm::copy_async(dst, xcache.device_slot(slot), bytes,
                                 hipMemcpyDeviceToHost, adapt_stream) != hipSuccess) {
                 basalt::log::error("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
                              (int) s.lout, (int) slot, hipGetErrorString(hipGetLastError()));
@@ -688,7 +689,7 @@ bool Engine::xq_advance(bool wait) {
                     const XSwap& x = xq[idx];
                     const uint8_t* b = srcp->blob(x.layer, x.in);
                     const size_t bytes = (size_t) lay2.blob_size(x.layer, x.in);
-                    if (b == nullptr || hipMemcpyAsync(xcache.device_slot(x.slot), b, bytes,
+                    if (b == nullptr || basalt::core::vmm::copy_async(xcache.device_slot(x.slot), b, bytes,
                                                         hipMemcpyHostToDevice, adapt_stream) != hipSuccess) {
                         xq_copy_ok[idx] = 0;
                         basalt::log::warn("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",

@@ -71,6 +71,17 @@ inline bool kernel_device_memory(size_t& free_bytes, size_t& total_bytes) {
 #endif
 }
 
+/// Whether the driver makes room on a full card by moving buffers out of device memory, instead of failing the allocation:
+/// Windows and WSL2, and amdgpu on a discrete card (VramRelease says what such a move costs there).
+inline bool device_memory_moves() {
+    if (basalt::platform::gpu_memory_pages()) return true;
+#if defined(BASALT_ROCM)
+    return !current_device_integrated();
+#else
+    return false;
+#endif
+}
+
 /// Made before a large release of VRAM; `wait(bytes)` after it returns once the driver has those bytes back (0: once the card
 /// is as free as it was), or after two seconds.
 ///

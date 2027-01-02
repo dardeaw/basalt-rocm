@@ -386,7 +386,10 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
     const int groups = (int) ((n_q + UQ - 1) / UQ);
     RowQ rq{q_codes, q_scales, reinterpret_cast<int*>(tiles + groups), nullptr};
     rq.pamax = reinterpret_cast<float*>(rq.count + n_q);
-    if (q_codes) hipMemsetAsync(rq.count, 0, (size_t) n_q * sizeof(int), st);
+    if (q_codes && hipMemsetAsync(rq.count, 0, (size_t) n_q * sizeof(int), st) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
     const bool gate = q_full != nullptr;
 #ifdef BASALT_GFX12
     // The union walk in f16 WMMA with whole tiles, for NVFP4 and FP16 KV; BASALT_GFX12_QSA_UNION=0 turns it off

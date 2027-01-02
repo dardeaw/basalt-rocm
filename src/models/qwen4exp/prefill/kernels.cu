@@ -1,5 +1,6 @@
 #include "hip/hip_runtime.h"
 // src/models/qwen4exp/prefill/kernels.cu - see include/basalt/models/qwen4exp/prefill/kernels.hpp.
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "volta/volta_compat.cuh"  // basalt-volta
 #include "volta/fp8_hmma_volta.cuh"  // basalt-volta
