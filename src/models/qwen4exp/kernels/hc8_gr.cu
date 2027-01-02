@@ -35,7 +35,11 @@ constexpr int HC8_DOWN_X = MAX_HC;
 #endif
 constexpr int MAX_LR = 512;
 constexpr int G8 = 32;
+#if defined(BASALT_GFX11)
+constexpr int DOWN_ROWS = 6;      // rows a workgroup takes: each reads the whole window
+#else
 constexpr int DOWN_ROWS = 4;      // rows per cluster (even)
+#endif
 constexpr int DOWN_THREADS = 256;   // two halves of one stream's columns
 constexpr int UP_THREADS = 256;
 // basalt-volta: the up CTAs an SM must hold at once (a register cap; 256 CTAs then run in one wave on 80 SMs at T <= 2,
@@ -156,6 +160,9 @@ __device__ void hc8_down_v1(const Hc8Gr& p, int c, int grp, float (&part)[DOWN_R
                         float d = wq[r][0] * v.x;
                         d = fmaf(wq[r][1], v.y, d); d = fmaf(wq[r][2], v.z, d); d = fmaf(wq[r][3], v.w, d);
                         acc[r][t] += d;
+#if defined(BASALT_GFX11)
+                        asm volatile("" : "+v"(acc[r][t]));   // in place: no second copy of the sums
+#endif
                     }
                 }
             }
@@ -163,6 +170,26 @@ __device__ void hc8_down_v1(const Hc8Gr& p, int c, int grp, float (&part)[DOWN_R
     }
     const int warp = tid >> 5, lane = tid & 31;
     {   // the rows' dot products (value r * TT + t), then the sums of squares (value t), as reduce-scatters
+#if defined(BASALT_GFX11)
+        constexpr int HR = DOWN_ROWS / 2;   // half of the rows at a time; a total does not depend on how many share the tree
+        constexpr int P1 = pow2_at_least(HR * TT), P2 = pow2_at_least(TT), S1 = 5 - log2_of(P1), S2 = 5 - log2_of(P2);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float v1[P1];
+#pragma unroll
+            for (int i = 0; i < P1; ++i) v1[i] = i < HR * TT ? acc[h * HR + i / TT][i % TT] : 0.0f;
+            const float t1 = warp_reduce_scatter<P1>(v1, lane);
+            const int i1 = lane >> S1;
+            if ((lane & ((1 << S1) - 1)) == 0 && i1 < HR * TT) red[warp][h * HR + i1 / TT][i1 % TT] = t1;
+        }
+        float v2[P2];
+#pragma unroll
+        for (int i = 0; i < P2; ++i) v2[i] = i < TT ? acc[DOWN_ROWS][i] : 0.0f;
+        const float t2 = warp_reduce_scatter<P2>(v2, lane);
+        const int i2 = lane >> S2;
+        if ((lane & ((1 << S2) - 1)) == 0 && i2 < TT) red[warp][DOWN_ROWS][i2] = t2;
+    }
+#else
         constexpr int P1 = pow2_at_least(DOWN_ROWS * TT), P2 = pow2_at_least(TT);
         static_assert(P1 <= 32, "a warp holds every row's dot products");
         float v1[P1], v2[P2];
@@ -176,6 +203,7 @@ __device__ void hc8_down_v1(const Hc8Gr& p, int c, int grp, float (&part)[DOWN_R
         if ((lane & ((1 << S1) - 1)) == 0 && i1 < DOWN_ROWS * TT) red[warp][i1 / TT][i1 % TT] = t1;
         if ((lane & ((1 << S2) - 1)) == 0 && i2 < TT) red[warp][DOWN_ROWS][i2] = t2;
     }
+#endif
     __syncthreads();
     if (tid < (DOWN_ROWS + 1) * TT) {
         const int r = tid / TT, t = tid % TT;
@@ -616,14 +644,24 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
 #ifdef BASALT_VOLTA
     static int d3_slot = 0;
     // the CTA per (stream, row group) down read where it is faster (T <= 5: its registers fit several CTAs an SM)
+#if defined(BASALT_GFX11)
+    constexpr bool d3 = false;
+#else
     const bool d3 = p.n % 4 == 0 && p.n <= 8 * DOWN_THREADS && rows <= (unsigned) D3_GROUPS;
+#endif
     const int slot = d3_slot;
     d3_slot ^= 1;
+#if defined(BASALT_GFX11)
+    (void) slot;
+#define HC8_DOWN_LAUNCH(tt, gy, gz)                                                                                          \
+    hc8_down_kernel<tt><<<dim3((unsigned) HC8_DOWN_X, gy, (unsigned) (gz)), HC8_DOWN_T(tt), 0, st>>>(p)
+#else
 #define HC8_DOWN_LAUNCH(tt, gy, gz)                                                                                          \
     do {                                                                                                                      \
         if (d3 && (tt) <= 5) hc8_down3_kernel<tt><<<dim3((unsigned) p.hc, gy, (unsigned) (gz)), 2 * DOWN_THREADS, 0, st>>>(p, slot);     \
         else hc8_down_kernel<tt><<<dim3((unsigned) HC8_DOWN_X, gy, (unsigned) (gz)), HC8_DOWN_T(tt), 0, st>>>(p);            \
     } while (0)
+#endif
 #else
 #define HC8_DOWN_LAUNCH(tt, gy, gz) hc8_down_kernel<tt><<<dim3((unsigned) HC8_DOWN_X, gy, (unsigned) (gz)), HC8_DOWN_T(tt), 0, st>>>(p)
 #endif
