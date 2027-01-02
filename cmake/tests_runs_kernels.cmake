@@ -506,10 +506,13 @@ add_executable(mid_chain_parity tests/models/qwen4exp/kernels/mid_chain_parity.c
     tests/models/qwen4exp/kernels/mid_chain_parity_a3b_bench.cpp)
 target_include_directories(mid_chain_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(mid_chain_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+if(NOT BASALT_ROCM)   # the ROCm kernel takes the 2048-wide layer only
 basalt_gpu_test(NAME mid_chain_parity COMMAND mid_chain_parity 20)
 set_tests_properties(mid_chain_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+endif()
 basalt_gpu_test(NAME mid_chain_parity_a3b COMMAND mid_chain_parity --a3b-parity)
 set_tests_properties(mid_chain_parity_a3b PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+if(NOT BASALT_ROCM)   # the ROCm kernel does not need every block resident
 # mid_chain with one SM held (mid_chain_parity --hold), built with a short wait bound: below it the launch waits for the
 # release and is bitwise, past it the waits give up through the abort word instead of trapping
 add_executable(mid_chain_hold tests/models/qwen4exp/kernels/mid_chain_parity.cpp
@@ -520,6 +523,7 @@ target_link_libraries(mid_chain_hold PRIVATE model_qwen4exp_kernels ${_gpu_runti
 basalt_gpu_test(NAME mid_chain_hold COMMAND mid_chain_hold 1 --hold 50)
 basalt_gpu_test(NAME mid_chain_hold_abort COMMAND mid_chain_hold 1 --hold 600)
 set_tests_properties(mid_chain_hold mid_chain_hold_abort PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+endif()
 add_executable(qsa_mid_parity tests/models/qwen4exp/kernels/qsa_mid_parity.cpp)
 target_include_directories(qsa_mid_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(qsa_mid_parity PRIVATE model_qwen4exp_kernels ggml_quants ${_gpu_runtime_target})

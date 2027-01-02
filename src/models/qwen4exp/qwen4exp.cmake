@@ -61,6 +61,12 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/hc8_gr.cu
   src/models/qwen4exp/kernels/dmtp_ops.cu
 )
+if(BASALT_ROCM)   # mid_chain.cu needs more shared memory a block than HIP has: the ROCm kernel behind the same header
+  get_target_property(_mid_sources model_qwen4exp_kernels SOURCES)
+  list(FILTER _mid_sources EXCLUDE REGEX "kernels/mid_chain(_a3b)?\\.cu$")
+  set_target_properties(model_qwen4exp_kernels PROPERTIES SOURCES "${_mid_sources}")
+  target_sources(model_qwen4exp_kernels PRIVATE src/models/qwen4exp/kernels/mid_chain_rocm.cu)
+endif()
 # the v3 prompt attention and the decode attention (its NVFP4 tile decode) build in their own small static library for the arch-specific target, so its NVFP4 codes
 # convert with cvt.rn.f16x2.e2m1x2 (the pattern of the kernels_tile arch-specific target); model_qwen4exp_kernels
 # links it PUBLIC, so qsa_prompt_attn_parity and the engine still find it. It links kernels and kernels_cpu;

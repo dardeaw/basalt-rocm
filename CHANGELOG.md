@@ -12,6 +12,7 @@ All notable ROCm/HIP (`gfx1200`/`gfx1201`) port milestones, performance optimiza
 ### Experimental (built, not yet run on a GPU)
 
 - Hy4.1: the attention and the indexer scores have RDNA3/RDNA4 matrix kernels that stay within a work group's 64 KiB of shared memory.
+- The 35B: a layer's recurrence and its projections can run as one kernel instead of four, sized from what the card reports. Off by default; `--exp mid_chain=1` turns it on.
 
 ### RDNA3 support
 
@@ -175,7 +176,7 @@ Tried and reverted:
 - `GPU_MAX_HW_QUEUES=12`: Mistral 5's decode became unsteady (79 to 95 tok/s).
 - The copy stream at high priority: the slow starts stayed.
 
-Not ported: `mid_chain` (the GDN layer's middle as one kernel). It asks for 101376 B of shared memory a block, over HIP's 65536, and its body is built for `__CUDA_ARCH__ >= 900` only; the separate kernels run.
+`mid_chain` (the GDN layer's middle as one kernel) has a ROCm version for the 35B, see Experimental.
 
 Known: `elastic KV: the KV pools did not shrink` is logged after a conversation ends (HIP keeps a partly released mapping); the memory is reused.
 

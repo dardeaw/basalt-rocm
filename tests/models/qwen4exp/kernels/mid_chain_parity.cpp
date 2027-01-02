@@ -19,6 +19,7 @@
 // leave, the last one runs on an SM they free, the launch ends cleanly, and the next launch is bitwise again.  The mid_chain_hold build has a short bound for this.
 #include "mid_chain_parity.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
@@ -280,6 +281,36 @@ static int a3b_parity() {
                     ++stamped;
                 }
             }
+            {   // a one-row launch in place: the state after the row, and the conv history moved on by it
+                const size_t ns = (size_t) S * HV * S, nf = ns + (size_t) C * 3;
+                std::vector<float> h0(nf), want(nf), got(nf), raw(C);
+                CK(cudaMemcpy(h0.data(), l.rec.state, nf * 4, cudaMemcpyDeviceToHost));
+                float *ref_state = upload(h0), *chain_state = upload(h0);
+                K::MidChainArgs a = margs(1, grid);
+                a.rec.state = chain_state;
+                a.in_place = true;
+                K::DecRecArgs r = l.rec;
+                r.state = ref_state;
+                r.single_in_place = true;
+                {
+                    K::PdlScope ps(false);
+                    K::dense_tc_pair(l.ty, l.wq, qkv, NQ, l.ty, l.wz, z, NZ, xq, N, 1, s);
+                    K::dec_gdn_rec(r, 1, s);
+                    K::mid_chain(a, s);
+                }
+                CK(cudaStreamSynchronize(s));
+                CK(cudaMemcpy(want.data(), ref_state, nf * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(raw.data(), qkv, raw.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(got.data(), chain_state, nf * 4, cudaMemcpyDeviceToHost));
+                for (int c = 0; c < C; ++c) {
+                    want[ns + 3 * c] = h0[ns + 3 * c + 1];
+                    want[ns + 3 * c + 1] = h0[ns + 3 * c + 2];
+                    want[ns + 3 * c + 2] = raw[c];
+                }
+                ++runs;
+                if (std::memcmp(want.data(), got.data(), nf * 4) != 0) { std::printf("  type %d grid %d: the state in place differs\n", l.ty, grid); ++bad; }
+                CK(cudaFree(ref_state)); CK(cudaFree(chain_state));
+            }
             // a row's outputs do not depend on the window width: the widest launch against each shorter launch's rows
             size_t prefix = 0;
             for (int T = 1; T < TM; ++T)
@@ -325,6 +356,7 @@ static int a3b_parity() {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    basalt::core::diagnostics().exp["mid_chain"] = 1;   // the ROCm kernel is behind the gate
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--a3b-bench") == 0) {
             bool i8 = false;
